@@ -186,15 +186,15 @@ function find_blocks(Z, vp, vs; jump=0.05, own=axes(vp, 1), red=nothing)
     return rows, [[J[i, r] for i in 1:nx] for r in rows]
 end
 """
-Is a block fluid (vs = 0)? Blocks are fluid or solid as a whole: fluid–solid interfaces must be interfaces of the mesh (`vs` of
-the columns of this process; with MPI: of all).
+Is a block fluid (vs = 0)? A block that is all fluid couples to its neighbours by slip (fluid–solid interfaces of the mesh:
+oceans, lakes). A block that is partly fluid (a magma body inside a solid layer) is a solid block whose fluid nodes have
+μ = 0: the stress update gives them σxx = σzz (= σyy) = λ div and no shear stress, without a boundary condition at the
+fluid–solid boundary inside the block (`vs` of the columns of this process; with MPI: of all).
 """
 function block_fluid(vs, b, par)
     r = (Int(any(iszero, vs)), Int(any(>(0), vs)))
     f, s = par === nothing ? r : (MPI.Allreduce(r[1], max, par.comm), MPI.Allreduce(r[2], max, par.comm))
-    f == 1 && s == 1 && error("curvilinear grids: block $b is part fluid (vs = 0), part solid: fluid regions must be whole layers " *
-                              "of the mesh, between two of its surfaces (fluid–solid interfaces: interfaces of the mesh)")
-    return f == 1
+    return f == 1 && s == 0
 end
 "The reductions over the processes of `find_blocks` (nothing: one process)."
 block_reducer(par) = par === nothing ? nothing : (; and=v -> MPI.Allreduce(Int.(v), min, par.comm) .== 1,
