@@ -193,7 +193,8 @@ function block_fluid(vs, b, par)
     r = (Int(any(iszero, vs)), Int(any(>(0), vs)))
     f, s = par === nothing ? r : (MPI.Allreduce(r[1], max, par.comm), MPI.Allreduce(r[2], max, par.comm))
     f == 1 && s == 1 && error("curvilinear grids: block $b is part fluid (vs = 0), part solid: fluid regions must be whole layers " *
-                              "of the mesh, between two of its surfaces (fluid–solid interfaces: interfaces of the mesh)")
+                              "of the mesh, between two of its surfaces (fluid–solid interfaces: interfaces of the mesh). Fluid " *
+                              "pockets (melt, a magma lens) need grid = :staggered")
     return f == 1
 end
 "The reductions over the processes of `find_blocks` (nothing: one process)."
@@ -831,7 +832,9 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
     ρ = f.rho .* (density_unit === :g_cm3 ? 1e3 : 1.0)
     vp, vs = 1e3 .* f.vp, 1e3 .* f.vs
-    minimum(vp) > 0 && minimum(vs) >= 0 || error("curvilinear grids: vp > 0 and vs >= 0 (vs = 0: fluid) everywhere")
+    minimum(vs) >= 0 || error("curvilinear grids: vs >= 0 everywhere (vs = 0: fluid)")
+    minimum(vp) > 0 || error("curvilinear grids: vp > 0 everywhere: no air (vp = 0) inside the mesh, whose top is the free " *
+                             "surface. Cavities (tunnels, caves) need grid = :staggered")
     qp = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, nw, nzt)
     qs = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, nw, nzt)
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation

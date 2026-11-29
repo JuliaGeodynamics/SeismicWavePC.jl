@@ -366,7 +366,9 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
     ρ = f.rho .* (density_unit === :g_cm3 ? 1e3 : 1.0)
     vp, vs = 1e3 .* f.vp, 1e3 .* f.vs
-    minimum(vp) > 0 && minimum(vs) >= 0 || error("curvilinear grids: vp > 0 and vs >= 0 (vs = 0: fluid) everywhere")
+    minimum(vs) >= 0 || error("curvilinear grids: vs >= 0 everywhere (vs = 0: fluid)")
+    minimum(vp) > 0 || error("curvilinear grids: vp > 0 everywhere: no air (vp = 0) inside the mesh, whose top is the free " *
+                             "surface. Cavities (tunnels, caves) need grid = :staggered")
     qp = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, size(Zw))
     qs = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, size(Zw))
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
