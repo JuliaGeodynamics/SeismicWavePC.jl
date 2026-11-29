@@ -759,7 +759,7 @@ function cv_exchange!(par, arrays)
             nbr == MPI.PROC_NULL && continue
             dest = view(A, sel(r)...)
             d = similar(A, length(dest))
-            copyto!(d, view(buf, (q-1)*m+1:q*m))
+            copyto!(d, 1, buf, (q - 1) * m + 1, m)      # (not a view of `buf`: GPU arrays copy host memory by range)
             dest .= reshape(d, size(dest))
         end
     end
