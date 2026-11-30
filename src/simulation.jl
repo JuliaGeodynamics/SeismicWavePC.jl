@@ -131,12 +131,15 @@ Keyword arguments
 - `wavefield = true`: return the velocity field at the end (collected on rank 0) in the result; `false` by default for a
   `DistributedModel`.
 - `verbose = true`: print a summary and the progress (on rank 0).
+- `check_resolution = true`: warn if the grid has fewer than 5 points per wavelength at the highest frequency of the sources
+  (see [`max_frequency`](@ref), [`points_per_wavelength`](@ref)); not for a `DistributedModel`.
 - `derivatives = false`: also the divergence and curl of the velocity at the stations (`div`, `curl` of the result), from
   4th-order centred differences over `dh` [km] (default: the grid spacing in x) between auxiliary stations around each
   station; at stations on the surface the vertical derivatives are one-sided from below.
 """
 function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolation=:cell, free_surface=:openswpc, grid=:auto,
-                  derivatives=false, dh=nothing, kwargs...)
+                  derivatives=false, dh=nothing, check_resolution=true, kwargs...)
+    check_resolution && model isa CartData && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
     derivatives && return simulate_derivatives(model, dh; wave, interpolation, free_surface, grid, kwargs...)
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
     if (model isa CartData && (grid === :curvilinear || (grid === :auto && is_curvilinear(model)))) || (model isa DistributedModel && is_curvilinear(model))

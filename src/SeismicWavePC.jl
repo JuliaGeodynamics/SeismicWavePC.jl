@@ -38,6 +38,7 @@ include("curvilinear3d.jl")
 include("curvilinear_snapshots.jl")
 include("files.jl")
 include("layered.jl")
+include("model_helpers.jl")
 include("green.jl")
 include("randommedium.jl")
 include("misfits.jl")
@@ -56,6 +57,7 @@ export curvilinear_mesh
 export ReciprocalGreen, reciprocal_green, seismogram, Snapshots, random_medium, perturb, read_random_medium, misfit_gradient, born,
        L2Misfit, TravelTimeMisfit, EnvelopeMisfit, PhaseMisfit, TFPhaseMisfit, Filtered, bandpass, geographic_weights, garvin, tf_misfits, ModelParameters, initial_parameters, to_model, WaveformProblem, objective,
        objective_and_gradient, fg!
-export read_netcdf, write_sac, read_sac, write_su, read_su, read_lhm, read_lgm, read_grd, flatten_earth, flatten_depth, read_snapshots, SnapshotSeries
+export read_netcdf, write_sac, read_sac, write_su, read_su, read_lhm, read_lgm, read_grd, flatten_earth, flatten_depth, reference_model, add_attenuation,
+       max_frequency, points_per_wavelength, grid_spacing, read_snapshots, SnapshotSeries
 
 end
