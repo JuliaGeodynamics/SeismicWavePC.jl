@@ -266,6 +266,62 @@ model = perturb(model, xi)
 makes fluctuations with a Gaussian, exponential or von Kármán spectrum (anisotropic with `a=(ax, ay, az)`) and applies them as
 OpenSWPC does (vp, vs × (1 + ξ), ρ × (1 + 0.8 ξ) in solid rock). `read_random_medium(file)` reads OpenSWPC's random media.
 
+## Reference Earth models (1D)
+
+`reference_model` builds a model whose properties depend on depth only, on any grid. It accepts a global reference model
+(`:ak135`, i.e. ak135-f with density and Q; `:iasp91`, without Q; `:prem`, isotropic and without the ocean layer; each
+down to the core-mantle boundary) or a table of your own with one row per depth: depth [km], `rho` [g/cm³], `vp`, `vs`
+[km/s] and optionally `Qp`, `Qs`. Properties vary linearly between rows, and a depth given twice is a discontinuity:
+
+```julia
+x, z = range(-100, 100, step=0.5), range(-80, 2, step=0.5)
+m = reference_model(:ak135, x, 0.0, z)                        # 2D; above z = 0 air
+crust = [0  2.4 4.0 2.0 100  50                               # 2 km of sediments ...
+         2  2.4 4.0 2.0 100  50
+         2  2.7 6.0 3.5 600 300                               # ... over a crust whose velocities increase to 30 km
+         30 2.9 6.8 3.9 600 300
+         30 3.3 8.0 4.5 400 200]
+m = reference_model(crust, x, 0.0, z)
+```
+
+The crust of the global models is an average of one or two layers. For regional studies, use a local crust, or start from a
+reference model and add structure with GMG (e.g. a magma chamber with `add_ellipsoid!`). For models that reach deep,
+`earth_flattening = true` gives the flattened Earth (as OpenSWPC).
+
+## Attenuation from the velocities
+
+`Qp` and `Qs` are fields of the model, so they can vary from cell to cell (e.g. a low Q in a magma chamber).
+`add_attenuation(model)` computes them from the S velocity. The defaults are the relation of Olsen et al. (2003),
+Qs = 50 vs (vs in km/s) and Qp = 2 Qs. This gives Qs = 25 in a magma chamber with vs = 0.5 km/s, and Qs = 175 in rock with
+vs = 3.5 km/s. Other relations are functions of your own:
+
+```julia
+m = add_attenuation(m)                                                    # Qs = 50 vs, Qp = 2 Qs
+m = add_attenuation(m; Qs = vs -> clamp(50vs, 10, 300), Qp = Qs -> 1.5Qs)
+```
+
+Water and air get no attenuation (`Q = Inf`). Q is constant between `fq_min` and `fq_max` (keywords of `simulate`), which
+should cover the frequency band of the sources.
+
+## Grid spacing and frequency content
+
+The highest frequency the grid must resolve comes from the sources: their source time function `stf` and rise time
+`trise` (see [Sources and stations](@ref)). Waves are resolved with about 5 grid points per shortest wavelength, which is
+the slowest velocity in the model (vs, or vp in water) divided by the highest frequency. Waves that travel many wavelengths
+need more points (8–10). `simulate` checks this and warns when the grid is too coarse (`check_resolution = false` turns
+the check off). Three helpers choose the spacing:
+
+```julia
+src = DoubleCoupleSource(0.0, 0.0, -5.0; Mw=4, strike=0, dip=60, rake=90, trise=0.5)
+fmax = max_frequency(src)              # 4.25 Hz: 5 % of the spectral peak (:kupper, the default: 2.1/trise)
+h = grid_spacing(model, fmax)          # the largest spacing for the slowest wave in the model (5 points per wavelength)
+ppw, at = points_per_wavelength(model, fmax)   # the fewest points per wavelength, and where
+```
+
+Slow regions such as sediments or a magma chamber therefore set the spacing (vs = 0.5 km/s and 2 Hz need h ≤ 50 m). To save
+cells, use [finer cells near the surface](@ref "Finer cells near the surface") (a grid stretched in depth), or limit the
+frequency with a longer `trise`.
+
 ## Layered models and OpenSWPC files
 
 `read_lhm`, `read_lgm` and `read_grd` build models from layered descriptions (with OpenSWPC's options `vcut`, `munk` and

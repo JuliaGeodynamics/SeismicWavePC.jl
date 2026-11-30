@@ -72,9 +72,11 @@ function layer_properties(L, depth, gradient; munk=false, earth_flattening=false
         return (w[1], cv * w[2], w[3], w[4], w[5])
     end
     l = findlast(r -> r[1] <= zs, L)
-    p = (!gradient || l == length(L)) ? Tuple(L[l][2:6]) : Tuple(L[l][2:6] .+ (zs - L[l][1]) / (L[l+1][1] - L[l][1]) .* (L[l+1][2:6] .- L[l][2:6]))
+    p = (!gradient || l == length(L)) ? Tuple(L[l][2:6]) : Tuple(lerp.(L[l][2:6], L[l+1][2:6], (zs - L[l][1]) / (L[l+1][1] - L[l][1])))
     return (p[1], cv * p[2], cv * p[3], p[4], p[5])
 end
+"Linear interpolation; equal values (also Q = Inf: no attenuation) stay as they are."
+lerp(a, b, w) = a == b ? a : a + w * (b - a)
 
 function layered_model(L, x, y, z, gradient; kwargs...)
     X, Y, Z = xyz_grid(x, y, z)

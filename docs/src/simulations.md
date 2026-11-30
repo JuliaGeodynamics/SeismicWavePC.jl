@@ -7,6 +7,9 @@ result = simulate(model; dt, nt, sources, stations, stf=:kupper, absorber=:pml, 
 ```
 
 - **Time step:** `dt` and `nt`. The Courant number is checked: an unstable `dt` gives an error with the largest stable value.
+- **Grid spacing:** `simulate` warns if the grid has fewer than 5 points per shortest wavelength at the highest frequency of
+  the sources (`check_resolution = false` turns this off). See [Grid spacing and frequency content](@ref) for how to choose
+  the spacing.
 - **Absorbing boundary:** `absorber = :pml` (default; perfectly matched layer, as recommended for OpenSWPC), `:mpml`
   (multiaxial PML) or `:cerjan` (sponge), `na = 20` cells thick at the sides and the bottom. The PML absorbs much better; it
   costs 15–100 % more time, depending on how much of the model lies in the absorbing layers. Where a soft surface layer (high

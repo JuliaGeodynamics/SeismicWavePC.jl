@@ -45,6 +45,11 @@ read_lgm
 read_grd
 flatten_earth
 flatten_depth
+reference_model
+add_attenuation
+max_frequency
+points_per_wavelength
+grid_spacing
 ```
 
 ## Output and Green's functions
