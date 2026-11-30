@@ -5,22 +5,33 @@
 # values; the files are written as on the staggered grid (by rank 0, or in pieces by every process: `write_planes`).
 
 """
+The node fields `Fs` (arrays of one block) at plane point `n`: Lagrange interpolation in η over 6 nodes. `N`: the velocity
+components (1 SH, 2 P-SV: 2D arrays; 3: 3D arrays).
+"""
+Base.@propagate_inbounds function plane_values(Fs::Tuple, P, ::Type{T}, ::Val{N}, n) where {T,N}
+    v = map(_ -> zero(T), Fs)
+    for q in 1:6
+        w = P.w[q, n]
+        I = N <= 2 ? CartesianIndex(P.i[n], P.k0[n] + q - 1) : CartesianIndex(P.i[n], P.j[n], P.k0[n] + q - 1)
+        v = v .+ map(A -> w * A[I], Fs)
+    end
+    return v
+end
+
+"""
 Velocity (Lagrange in η), displacement and peaks at plane point `n`; the row of `B` at snapshot steps, with the divergence and
 rotation of the node fields `D` (per block: div, rot (2D) or div, rot_x, rot_y, rot_z; `nothing` without `:ps`). (They are
-stored × 1e3: the writer of the staggered grid converts its 1/km to 1/s.)
+stored × 1e3: the writer of the staggered grid converts its 1/km to 1/s.) A kernel of GPU backends: type-stable (no
+variable that a closure captures is assigned twice).
 """
 Base.@propagate_inbounds function plane_cv!(B, U, PK, blocks, D, P, dt, store, ::Val{N}, n) where {N}
     b = P.b[n]
     T = eltype(U)
-    v = ntuple(_ -> zero(T), Val(N))
-    if b > 0
+    v = if b > 0
         Bk = blocks[b]
-        Vs = N == 1 ? (Bk.V1,) : N == 2 ? (Bk.V1, Bk.V2) : (Bk.V1, Bk.V2, Bk.V3)
-        for q in 1:6
-            w = P.w[q, n]
-            I = N <= 2 ? CartesianIndex(P.i[n], P.k0[n] + q - 1) : CartesianIndex(P.i[n], P.j[n], P.k0[n] + q - 1)
-            v = v .+ map(A -> w * A[I], Vs)
-        end
+        plane_values(N == 1 ? (Bk.V1,) : N == 2 ? (Bk.V1, Bk.V2) : (Bk.V1, Bk.V2, Bk.V3), P, T, Val(N), n)
+    else
+        ntuple(_ -> zero(T), Val(N))                 # (a point above the topography)
     end
     u = ntuple(c -> U[n, c] + v[c] * dt, Val(N))
     for c in 1:N
@@ -32,15 +43,7 @@ Base.@propagate_inbounds function plane_cv!(B, U, PK, blocks, D, P, dt, store, :
         if D === nothing
             store_row!(B, n, (v..., u...))
         else
-            T = eltype(U)
-            q = ntuple(_ -> zero(T), Val(2N - 2))
-            if b > 0
-                for c in 1:6
-                    w = P.w[c, n]
-                    I = N == 2 ? CartesianIndex(P.i[n], P.k0[n] + c - 1) : CartesianIndex(P.i[n], P.j[n], P.k0[n] + c - 1)
-                    q = q .+ map(A -> w * A[I], D[b])
-                end
-            end
+            q = b > 0 ? plane_values(D[b], P, T, Val(N), n) : ntuple(_ -> zero(T), Val(2N - 2))
             store_row!(B, n, (v..., u..., (q .* T(1e3))...))
         end
     end

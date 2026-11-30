@@ -30,6 +30,24 @@ function test_source()
     return MomentTensorSource(dc.x, dc.y, dc.z, dc.M0, (m[2], m[1], m[3], m[5], m[4], m[6]); t0=dc.t0, trise=dc.trise)
 end
 
+"""
+Curvilinear test model (`dim` = 2 or 3; the checks of examples/check_cuda*.jl): a hill, a curved interface below it (two SBP
+blocks) and Q, on a mesh of `curvilinear_mesh`.
+"""
+function curvilinear_test_model(dim)
+    topo, moho = dim == 2 ? (x -> 1.2 * exp(-x^2 / 12), x -> -4.0 + 0.6 * sin(2π * x / 10)) :
+                 ((x, y) -> exp(-(x^2 + (y - 1)^2) / 18), (x, y) -> -5.5 + 0.6 * sin(2π * x / 16) * cos(2π * y / 20))
+    mesh = dim == 2 ? curvilinear_mesh(range(-10, 10, length=81), [topo, moho]; dz=0.25, bottom=-14) :
+           curvilinear_mesh(range(-10, 10, length=41), range(-8, 8, length=33), [topo, moho]; dz=0.4, bottom=-19)
+    X, Z = mesh.x.val, mesh.z.val
+    low = dim == 2 ? Z .< moho.(X) : Z .< moho.(X, mesh.y.val)
+    o = ones(size(Z))
+    return addfield(mesh, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=100 .* o, Qs=50 .* o))
+end
+"Source and stations (one on the topography) of `curvilinear_test_model(dim)`."
+curvilinear_test_source(dim) = MomentTensorSource(1.0, dim == 2 ? 0.0 : -2.0, -3.0, 1e15, (1.0, 1.0, 0.5, 0.3, 0.3, 0.2); trise=0.8)
+curvilinear_test_stations(dim) = [Station("a", 3.0, dim == 2 ? 0.0 : 2.0, 0.0; surface=true), Station("d", -2.0, dim == 2 ? 0.0 : 1.0, -7.0)]
+
 test_stations(mode) = [Station("A", mode === :p3d ? -1.2 : -2.0, 0.3, -0.3), Station("B", 1.5, -0.4, -0.3), Station("C", 0.6, 0.2, -0.3)]
 
 const DT, NT = 0.004, 600

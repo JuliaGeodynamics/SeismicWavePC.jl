@@ -40,3 +40,25 @@ using Test, JET
     foreach(r -> println(sprint(show, r)), hot)
     @test isempty(hot)
 end
+
+# The plane kernel of the curvilinear solver runs on GPUs, which cannot compile runtime dispatch (CUDA, Metal): SH, P-SV and
+# 3D, without and with the divergence and rotation (:ps)
+# (behind a function barrier: Julia 1.10's @allocated also counts the dynamic call with splatted arguments, 48 bytes)
+plane_allocated(args) = (SeismicWavePC.plane_cv!(args..., 1); @allocated SeismicWavePC.plane_cv!(args..., 1))
+@testset "type stability: plane kernel of the curvilinear solver" begin
+    for T in (Float64, Float32), N in (1, 2, 3), ps in (false, true)
+        ps && N == 1 && continue
+        dims = N <= 2 ? (5, 12) : (5, 4, 12)
+        fields(m) = ntuple(_ -> rand(T, dims...), m)
+        blk = NamedTuple{(:V1, :V2, :V3)[1:N]}(fields(N))
+        D = ps ? (fields(2N - 2), fields(2N - 2)) : nothing
+        P = (; b=Int32[1, 2, 0], i=Int32[2, 3, 1], j=Int32[1, 2, 1], k0=Int32[1, 3, 1], w=rand(T, 6, 3))
+        args = (zeros(T, 3, 2N + ps * (2N - 2)), zeros(T, 3, N), zeros(T, 3, 3), (blk, blk), D, P, T(0.01), true, Val(N))
+        for n in 1:3                                   # (points in two blocks and one above the topography)
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SeismicWavePC.plane_cv!(args..., n))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+        @test plane_allocated(args) == 0
+    end
+end
