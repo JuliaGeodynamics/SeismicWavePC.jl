@@ -43,6 +43,8 @@ end
 
 # The plane kernel of the curvilinear solver runs on GPUs, which cannot compile runtime dispatch (CUDA, Metal): SH, P-SV and
 # 3D, without and with the divergence and rotation (:ps)
+# (behind a function barrier: Julia 1.10's @allocated also counts the dynamic call with splatted arguments, 48 bytes)
+plane_allocated(args) = (SeismicWavePC.plane_cv!(args..., 1); @allocated SeismicWavePC.plane_cv!(args..., 1))
 @testset "type stability: plane kernel of the curvilinear solver" begin
     for T in (Float64, Float32), N in (1, 2, 3), ps in (false, true)
         ps && N == 1 && continue
@@ -57,7 +59,6 @@ end
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
         end
-        SeismicWavePC.plane_cv!(args..., 1)
-        @test (@allocated SeismicWavePC.plane_cv!(args..., 1)) == 0
+        @test plane_allocated(args) == 0
     end
 end
