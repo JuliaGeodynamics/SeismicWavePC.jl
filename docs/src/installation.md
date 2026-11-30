@@ -28,7 +28,8 @@ Add `MPI` and install the launcher once with `using MPI; MPI.install_mpiexecjl()
 mpiexecjl -n 4 julia script.jl
 ```
 On a cluster, use its MPI library with [`MPIPreferences.use_system_binary()`](https://juliaparallel.org/MPI.jl/stable/configuration/)
-(needed for CUDA-aware MPI; then also set `IGG_CUDAAWARE_MPI=1`). See [Running simulations](@ref) for `nproc`.
+(needed for CUDA-aware MPI; then also set `IGG_CUDAAWARE_MPI=1`, and `SWPC_GPUAWARE_MPI=1` for curvilinear grids: the halos
+then go from GPU to GPU without copies through host memory). See [Running simulations](@ref) for `nproc`.
 
 ## Optional packages
 

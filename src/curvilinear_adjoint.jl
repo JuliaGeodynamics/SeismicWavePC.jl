@@ -232,14 +232,15 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     withpml(blk, b) = pml ? merge(blk, (; pml=scratch[b])) : blk
     AblkF = Tuple(withpml(merge(Ablk[b], NamedTuple{sn}(comps(blocks[b], sn))), b) for b in 1:nb)       # A σ of the forward
     GblkP = Tuple(withpml(Gblk[b], b) for b in 1:nb)                                                 # its strains
+    exW, exY = cv_exchanger(par, backend, Win), cv_exchanger(par, backend, Yin)      # the halo exchanges of the inputs
     "G w: the strains of the velocities in Win (exchanged first); shear strains in Gout halved"
     function Gop!(blk=Gblk)
-        foreach(b -> cv_exchange!(par, Win[b]), 1:nb)
+        cv_exchange!(exW)
         foreach(g -> foreach(A -> fill!(A, 0), g), Gout)
         stress!(nothing, one(FT), blk)
     end
     function Aop!(blk)
-        blk === AblkF || foreach(b -> cv_exchange!(par, Yin[b]), 1:nb)
+        blk === AblkF || cv_exchange!(exY)
         foreach(a -> foreach(A -> fill!(A, 0), a), Aout)
         momentum!(one(FT), false, blk)
     end

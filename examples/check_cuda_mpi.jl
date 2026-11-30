@@ -3,6 +3,9 @@
 #
 #   mpiexecjl -n 2 julia --project=examples examples/check_cuda_mpi.jl
 #
+# With a CUDA-aware MPI library, also with IGG_CUDAAWARE_MPI=1 (staggered grid) and SWPC_GPUAWARE_MPI=1 (curvilinear grids):
+# the halos then go from GPU to GPU.
+#
 using MPI
 MPI.Init()
 using SeismicWavePC, GeophysicalModelGenerator, CUDA, Printf
