@@ -235,8 +235,31 @@ if runs("curvilinear") || runs("curvilinear3d")
     srcdiff(a, b) = maximum(k -> maximum(abs, collect(a[k]) .- collect(b[k])) / maximum(abs, collect(a[k])), (:x, :z, :M, :t0, :stf))
     topo3(x, y) = 1.0 * exp(-(x^2 + y^2) / 18)
     moho3(x, y) = -5.0 + 0.6 * sin(2π * x / 16) * cos(2π * y / 20)
+    # the halo exchange itself: arrays of two blocks (of different heights) with a value per global node; after the exchange
+    # every halo node inside the model (also the corners, through two exchanges) has the value of its node, with MPI on the
+    # buffers and on host copies of them (as on GPUs without GPU-aware MPI)
+    function check_exchange(nproc, n)
+        S, N = SeismicWavePC, length(n)
+        h, par = S.CV_HALO, S.cv_mpi(nproc, N)
+        g = ntuple(a -> (r = S.part_range(n[a], par.dims[a], par.coords[a]); first(r)-h:last(r)+h), N)      # global nodes of the local ones
+        val(q, I) = q + sum(I[d] * 1000.0^d for d in 1:N+1)                # (one value per array and node)
+        for hostcopy in (false, true)
+            sets = Tuple(Tuple(zeros(length.(g)..., nz) for _ in 1:na) for (nz, na) in ((5, 3), (8, 2)))
+            expect = map(sets, (1, 2)) do s, b
+                map(s, Tuple(1:length(s))) do A, q
+                    [all(a -> 1 <= g[a][I[a]] <= n[a], 1:N) ? val(10b + q, (ntuple(a -> g[a][I[a]], N)..., I[N+1])) : 0.0 for I in CartesianIndices(A)]
+                end
+            end
+            own = (ntuple(a -> h+1:length(g[a])-h, N)..., :)
+            foreach((s, e) -> foreach((A, E) -> (A[own...] .= E[own...]), s, e), sets, expect)
+            S.cv_exchange!(S.cv_exchanger(par, CPU(), sets; hostcopy))
+            all(all(s .== e) for (s, e) in zip(sets, expect)) || error("MPI curvilinear halo exchange $(N + 1)D (hostcopy = $hostcopy) differs on rank $rank")
+        end
+        rank == 0 && println("MPI curvilinear halo exchange $(N + 1)D nproc=$nproc: all halo nodes exact, on the buffers and on host copies")
+    end
 end
 if runs("curvilinear")
+    check_exchange(4, (97,))
     topo(x) = 1.5 * exp(-x^2 / 18)
     moho(x) = -5.0 + 0.8 * sin(2π * x / 16)
     mesh = curvilinear_mesh(range(-12, 12, length=97), [topo, moho]; dz=0.4, bottom=-15)
@@ -322,6 +345,7 @@ if runs("curvilinear")
 end
 MPI.Barrier(MPI.COMM_WORLD)
 if runs("curvilinear3d")
+    check_exchange((2, 2), (31, 29))
     # 3D
     mesh = curvilinear_mesh(range(-8, 8, length=31), range(-7, 7, length=29), [topo3, moho3]; dz=0.6, bottom=-10)
     X, Y, Z = mesh.x.val, mesh.y.val, mesh.z.val

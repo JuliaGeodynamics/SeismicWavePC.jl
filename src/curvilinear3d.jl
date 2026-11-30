@@ -526,8 +526,10 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         foreach_region!(backend, stress3_cv!, (blks[b], neighbour3(b > 1 ? blks[b-1] : nothing), neighbour3(b < nb ? blks[b+1] : nothing), vc, dtT), regions[b])
     end
     fields(B) = (B.V1, B.V2, B.V3, B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)
-    exchange_v!() = foreach(B -> cv_exchange!(par, (B.V1, B.V2, B.V3)), blocks)
-    exchange_s!() = foreach(B -> cv_exchange!(par, (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)), blocks)
+    exv = cv_exchanger(par, backend, map(B -> (B.V1, B.V2, B.V3), blocks))
+    exs = cv_exchanger(par, backend, map(B -> (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12), blocks))
+    exchange_v!() = cv_exchange!(exv)
+    exchange_s!() = cv_exchange!(exs)
     owned(A) = view(A, hx+1:hx+nox, hx+1:hx+noy, :)
     vnorm2() = cv_sum(par, value(sum(B -> sum(abs2, owned(B.V1)) + sum(abs2, owned(B.V2)) + sum(abs2, owned(B.V3)), blocks)))
     if dt === nothing

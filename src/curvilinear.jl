@@ -727,7 +727,7 @@ const CV_WINDOW = 8                     # host columns beyond the nodes of a pro
 part_range(n, p, c) = fld((c - 1) * n, p)+1:fld(c * n, p)
 
 "MPI for the curvilinear solver: `nothing` on one process, else the Cartesian communicator, rank, dims, coordinates (1-based)
-and neighbours (left, right) of the `N` decomposed directions."
+and neighbours (left, right) of the `N` decomposed directions; `gpu_aware`: MPI sends from device memory (`cv_gpu_aware`)."
 function cv_mpi(nproc, N)
     dims = ntuple(a -> a <= length(nproc) ? Int(nproc[a]) : 1, N)
     prod(dims) == 1 && return nothing
@@ -738,33 +738,118 @@ function cv_mpi(nproc, N)
     me = MPI.Comm_rank(comm)
     coords = Tuple(Int.(MPI.Cart_coords(comm, me))) .+ 1
     nb = ntuple(a -> MPI.Cart_shift(comm, a - 1, 1), N)
-    return (; comm, me, dims, coords, nb)
+    return (; comm, me, dims, coords, nb, gpu_aware=cv_gpu_aware())
+end
+"""
+Is the MPI library GPU-aware? Only the user knows (MPI.jl cannot tell for every library, e.g. Cray MPICH): the environment
+variable `SWPC_GPUAWARE_MPI=1` says so. The halo buffers of the curvilinear solver then go to MPI as device arrays; otherwise
+(the default) through host memory.
+"""
+function cv_gpu_aware()
+    v = get(ENV, "SWPC_GPUAWARE_MPI", "0")
+    v in ("0", "1") || error("SWPC_GPUAWARE_MPI must be 0 or 1, got \"$v\"")
+    return v == "1"
 end
 
-"Exchange the halos (width CV_HALO) of the decomposed directions of `arrays` (all the same size) with the neighbours."
-function cv_exchange!(par, arrays)
+# The halo exchange. Buffers are allocated once per set of arrays (`cv_exchanger`): per decomposed direction and side one
+# send and one receive buffer on the device, holding the halos of all arrays of all blocks, so that a neighbour gets one
+# message per exchange. Packing and unpacking are kernels on the device; MPI reads and writes the device buffers when it is
+# GPU-aware (and on the CPU), else host copies of them (one contiguous copy per neighbour). No array is allocated per exchange.
+
+"The node `I` of a halo slab (origin `lo`, size `ndr`) of the arrays of a block ↔ the buffer, array after array from `off`."
+@inline halo_pack!(buf, arrays, off, lo, ndr, I::Vararg{Int,N}) where {N} = halo_put!(buf, arrays, off + halo_index(lo, ndr, I), prod(ndr), I)
+@inline halo_unpack!(buf, arrays, off, lo, ndr, I::Vararg{Int,N}) where {N} = halo_get!(arrays, buf, off + halo_index(lo, ndr, I), prod(ndr), I)
+# (GPUs: node `n` of the slab, one thread each; the tiles of `foreach_cell!` would be nearly empty on a slab of 4 nodes)
+@inline halo_pack_item!(buf, arrays, off, lo, ndr, n) = halo_put!(buf, arrays, off + n, prod(ndr), Tuple(CartesianIndices(ndr)[n]) .+ lo)
+@inline halo_unpack_item!(buf, arrays, off, lo, ndr, n) = halo_get!(arrays, buf, off + n, prod(ndr), Tuple(CartesianIndices(ndr)[n]) .+ lo)
+@inline halo_index(lo::NTuple{2,Int}, ndr, I) = I[1] - lo[1] + ndr[1] * (I[2] - lo[2] - 1)
+@inline halo_index(lo::NTuple{3,Int}, ndr, I) = I[1] - lo[1] + ndr[1] * (I[2] - lo[2] - 1 + ndr[2] * (I[3] - lo[3] - 1))
+@inline halo_put!(buf, ::Tuple{}, p, m, I) = nothing
+@inline function halo_put!(buf, arrays::Tuple, p, m, I)
+    @inbounds buf[p] = first(arrays)[I...]
+    return halo_put!(buf, Base.tail(arrays), p + m, m, I)
+end
+@inline halo_get!(::Tuple{}, buf, p, m, I) = nothing
+@inline function halo_get!(arrays::Tuple, buf, p, m, I)
+    @inbounds first(arrays)[I...] = buf[p]
+    return halo_get!(Base.tail(arrays), buf, p + m, m, I)
+end
+const HALO_PACK, HALO_UNPACK = (halo_pack!, halo_pack_item!), (halo_unpack!, halo_unpack_item!)
+halo_launch!(backend, f, args, lo, ndr) = foreach_item!(backend, f[2], args, prod(ndr))
+halo_launch!(backend::CPU, f, args, lo, ndr) = foreach_cell!(backend, f[1], args, lo, ndr)
+
+"""
+    ex = cv_exchanger(par, backend, sets)
+
+The halo exchange (`cv_exchange!`) of the arrays `sets = (arrays of block 1, arrays of block 2, …)` (a tuple of
+arrays per block, e.g. its velocities; in a block all of one size): the buffers and their layout. Per decomposed direction and
+side: the neighbour, the send and receive buffers on the device (all arrays of all blocks: one message), the buffers MPI
+uses (`hostcopy`: host copies of them; by default not on the CPU and not if MPI is GPU-aware, `par.gpu_aware`), and per
+block the offset in the buffers, the origins of the slabs sent and received and their size. `nothing` on one process.
+"""
+function cv_exchanger(par, backend, sets; hostcopy=nothing)
     par === nothing && return nothing
-    nd, h = ndims(arrays[1]), CV_HALO
-    for a in 1:length(par.dims)
-        left, right = par.nb[a]
-        n = size(arrays[1], a)
-        sel(r) = ntuple(b -> b == a ? r : Colon(), nd)
-        pack(r) = reduce(vcat, (vec(Array(view(A, sel(r)...))) for A in arrays))    # one message per neighbour
-        sl, sr = pack(h+1:2h), pack(n-2h+1:n-h)
-        rl, rr = similar(sl), similar(sr)
-        MPI.Waitall([MPI.Irecv!(rl, par.comm; source=left, tag=0), MPI.Irecv!(rr, par.comm; source=right, tag=1),
-                     MPI.Isend(sl, par.comm; dest=left, tag=1), MPI.Isend(sr, par.comm; dest=right, tag=0)])
-        m = length(sl) ÷ length(arrays)
-        for (q, A) in enumerate(arrays), (buf, r, nbr) in ((rl, 1:h, left), (rr, n-h+1:n, right))
-            nbr == MPI.PROC_NULL && continue
-            dest = view(A, sel(r)...)
-            d = similar(A, length(dest))
-            copyto!(d, 1, buf, (q - 1) * m + 1, m)      # (not a view of `buf`: GPU arrays copy host memory by range)
-            dest .= reshape(d, size(dest))
+    hostcopy = something(hostcopy, !(par.gpu_aware || backend isa CPU))
+    h, A1 = CV_HALO, sets[1][1]
+    nd, FT = ndims(A1), eltype(A1)
+    dirs = ntuple(length(par.dims)) do a
+        n = size(A1, a)
+        all(S -> all(A -> size(A, a) == n && eltype(A) == FT && size(A) == size(S[1]), S), sets) || error("cv_exchanger: arrays of different sizes or types")
+        ndrs = map(S -> ntuple(d -> d == a ? h : size(S[1], d), nd), sets)
+        offs = cumsum((0, map((S, ndr) -> length(S) * prod(ndr), sets, ndrs)...))
+        at(o) = ntuple(d -> d == a ? o : 0, nd)
+        # left and right: the slabs sent (the outermost own nodes) and received (the halo nodes); tag 1: a message going left
+        sides = map(par.nb[a], (h, n - 2h), (0, n - h), (1, 0), (0, 1)) do nbr, so, ro, stag, rtag
+            len = nbr == MPI.PROC_NULL ? 0 : offs[end]
+            send, recv = KernelAbstractions.allocate(backend, FT, len), KernelAbstractions.allocate(backend, FT, len)
+            hostcopy || applicable(MPI.Buffer, send) ||
+                error("SWPC_GPUAWARE_MPI=1: MPI.jl cannot send from a $(typeof(send)) (no MPI.Buffer for it); unset the variable")
+            msend, mrecv = hostcopy ? (Vector{FT}(undef, len), Vector{FT}(undef, len)) : (send, recv)
+            (; nbr, stag, rtag, send, recv, msend, mrecv, sbuf=MPI.Buffer(msend), rbuf=MPI.Buffer(mrecv),
+               blk=map((off, ndr) -> (; off, slo=at(so), rlo=at(ro), ndr), Base.front(offs), ndrs))
+        end
+        (; sides)
+    end
+    return (; par, backend, sets, dirs, hostcopy, reqs=MPI.UnsafeMultiRequest(4))      # (the exchanger keeps the buffers of the requests)
+end
+
+"""
+    cv_exchange!(ex)
+
+Exchange the halos (width CV_HALO) of the arrays of the exchanger `ex` (`cv_exchanger`) with the neighbours: the
+decomposed directions one after the other (x, then y over the full width: corners arrive through the two exchanges), in each
+one message per neighbour. Waits for the device (the kernels that wrote the arrays) before MPI reads the buffers.
+"""
+function cv_exchange!(ex)
+    (; par, backend, sets, hostcopy, reqs) = ex
+    for D in ex.dirs
+        for (s, S) in enumerate(D.sides)
+            S.nbr == MPI.PROC_NULL || MPI.Irecv!(S.rbuf, S.nbr, S.rtag, par.comm, reqs[s])
+        end
+        for S in D.sides
+            S.nbr == MPI.PROC_NULL && continue
+            for (arrays, q) in zip(sets, S.blk)
+                halo_launch!(backend, HALO_PACK, (S.send, arrays, q.off, q.slo, q.ndr), q.slo, q.ndr)
+            end
+        end
+        KernelAbstractions.synchronize(backend)
+        for (s, S) in enumerate(D.sides)
+            S.nbr == MPI.PROC_NULL && continue
+            hostcopy && copyto!(S.msend, S.send)
+            MPI.Isend(S.sbuf, S.nbr, S.stag, par.comm, reqs[2+s])
+        end
+        MPI.Waitall(reqs)
+        for S in D.sides
+            S.nbr == MPI.PROC_NULL && continue
+            hostcopy && copyto!(S.recv, S.mrecv)
+            for (arrays, q) in zip(sets, S.blk)
+                halo_launch!(backend, HALO_UNPACK, (S.recv, arrays, q.off, q.rlo, q.ndr), q.rlo, q.ndr)
+            end
         end
     end
     return nothing
 end
+cv_exchange!(::Nothing) = nothing
 cv_sum(par, x) = par === nothing ? x : MPI.Allreduce(x, +, par.comm)
 cv_max(par, x) = par === nothing ? x : MPI.Allreduce(x, max, par.comm)
 
@@ -992,8 +1077,9 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     end
     vel(B) = sh ? (B.V1,) : (B.V1, B.V2)                       # the velocities and stresses of a block
     str(B) = sh ? (B.S1, B.S2) : (B.S11, B.S22, B.S12)
-    exchange_v!() = foreach(B -> cv_exchange!(par, vel(B)), blocks)
-    exchange_s!() = foreach(B -> cv_exchange!(par, str(B)), blocks)
+    exv, exs = cv_exchanger(par, backend, map(vel, blocks)), cv_exchanger(par, backend, map(str, blocks))
+    exchange_v!() = cv_exchange!(exv)
+    exchange_s!() = cv_exchange!(exs)
     owned(A) = view(A, hx+1:hx+no, :)
     # the time step: power iteration for the largest eigenvalue λ of v -> M(S(v)); leapfrog is stable for dt < 2/√λ
     if dt === nothing
