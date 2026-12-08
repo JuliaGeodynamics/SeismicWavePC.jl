@@ -24,7 +24,8 @@ boundaries take out. Use it in `sources`, also for `misfit_gradient` (the gradie
 
 The model must be horizontally layered (elastic, no water) along the box boundary and below: that is the background in which
 the wave is computed exactly (on curvilinear grids it may be VTI or TTI: the incoming quasi-P, quasi-SV or quasi-SH wave,
-`angle` that of its phase direction in the half-space). The box must keep 4 cells from the absorbing layers. On curvilinear grids the box is made of
+`angle` that of its phase direction in the half-space; on the staggered grid it must be isotropic, VTI is allowed inside the
+box, for simulations only). The box must keep 4 cells from the absorbing layers. On curvilinear grids the box is made of
 the nodes inside it (and the mesh row nearest to its bottom); the topography must be flat along its sides, and its bottom
 5 nodes away from block interfaces.
 """
@@ -188,6 +189,8 @@ function background_layers(med, g::Grid{N}, box) where {N}
         (med.rho[J...] ≈ ρ[k] && med.lam[J...] ≈ λ[k] && med.mu[J...] ≈ μ[k]) ||
             error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the cell $(J .- H))")
         iszero(med.taup[J...]) && iszero(med.taus[J...]) || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
+        haskey(med, :wx) && !(med.wx[J...] ≈ med.wz[J...] && med.s13[J...] ≈ -2med.mu[J...] && med.mu66[J...] ≈ med.mu[J...]) &&
+            error("TeleseismicWave: the model must be isotropic along the box boundary (VTI only inside the box; at the cell $(J .- H))")
     end
     ks = findfirst(k -> μ[k] > 0, H+1:H+nz)
     ks === nothing && error("TeleseismicWave: no solid rock below the box")
