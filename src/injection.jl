@@ -241,10 +241,11 @@ end
 
 """
 Time series (columns: depths) from the spectra `G[q, depth]` at the frequencies `keep[q]` of a real FFT of length `N` (the
-others are zero): the first `nτ` samples, divided by `scale`. (Only the frequencies of the source are stored: a full
-spectrum per depth needs tens of GB for long simulations.)
+others are zero): the first `nτ` samples, divided by `scale` and multiplied by `undamp` (the inverse of the damping of the
+source spectrum: `source_spectrum`). (Only the frequencies of the source are stored: a full spectrum per depth needs tens of
+GB for long simulations.)
 """
-function time_table(G::Matrix{ComplexF64}, keep, N, nτ, scale, ::Type{T})::Matrix{T} where {T}
+function time_table(G::Matrix{ComplexF64}, keep, N, nτ, scale, undamp, ::Type{T})::Matrix{T} where {T}
     A = Matrix{T}(undef, nτ, size(G, 2))
     spec = zeros(ComplexF64, N ÷ 2 + 1)
     buf = Vector{Float64}(undef, N)
@@ -253,7 +254,7 @@ function time_table(G::Matrix{ComplexF64}, keep, N, nτ, scale, ::Type{T})::Matr
         fill!(spec, 0)                                    # (a c2r transform may overwrite its input)
         spec[keep] .= view(G, :, k)
         LinearAlgebra.mul!(buf, P, spec)
-        A[:, k] .= T.(view(buf, 1:nτ) ./ scale)
+        A[:, k] .= T.(view(buf, 1:nτ) .* view(undamp, 1:nτ) ./ scale)
     end
     return A
 end
@@ -274,6 +275,34 @@ function grid_fcap(L, h)
     v = minimum(j -> L.mu[j] > 0 ? sqrt(L.mu[j] / L.rho[j]) : sqrt(L.lam[j] / L.rho[j]), eachindex(L.rho))
     return v / 2h
 end
+
+"""
+Length of the FFT of the injection tables in the layers `L`: twice the span `τ1 - τ0` of the tables, and at least the span
+plus the time the background rings (`ring_time`), so that no late reverberation wraps around to times before the arrival
+(short simulations in deep layered backgrounds).
+"""
+table_length(L, w::TeleseismicWave, τ0, τ1, dτ) = nextpow(2, ceil(Int, max(2(τ1 - τ0), τ1 - τ0 + ring_time(L, w)) / dτ))
+
+"""
+Spectrum of the incoming wave for the tables (samples at `τ0 + n dτ`, FFT length `N`) at the complex angular frequencies
+`ω - iα` (`ω` the real ones, returned with them): the source is damped by e^{-α n dτ} before the transform and the tables are
+multiplied by `undamp` = e^{α n dτ} after it. Whatever wraps around in the periodic FFT (reverberations later than `N dτ`) is
+then reduced by e^{-α N dτ} = 10⁻⁴; rounding grows by at most e^{α (τ1 - τ0)} ≤ 100 (with `N dτ ≥ 2(τ1 - τ0)`).
+"""
+function source_spectrum(w::TeleseismicWave, stf, τ0, N, dτ)
+    α = log(1e4) / (N * dτ)
+    S = rfft([w.amplitude * moment_rate(stf, τ0 + n * dτ, 0.0, w.trise) * exp(-α * n * dτ) for n in 0:N-1])
+    ω = 2π .* (0:N÷2) ./ (N * dτ)
+    return S, ω, ω .- im * α, exp.(α .* dτ .* (0:N-1))
+end
+
+"""
+How long the layered background `L` rings after the incoming wave [s; lengths and velocities of `L` in matching units]: two
+rise times and three round trips of the slowest wave through the layers (the free-surface and interface reverberations;
+measured: a 20 km stack of gradual crust decays to 10⁻³ in about this time).
+"""
+ring_time(L, w::TeleseismicWave) = 2w.trise + 6sum(j -> (L.top[j+1] - L.top[j]) / slowest_speed(L, j), 1:length(L.top)-1; init=0.0)
+slowest_speed(L::Layers, j) = L.mu[j] > 0 ? sqrt(L.mu[j] / L.rho[j]) : sqrt((L.lam[j] + 2L.mu[j]) / L.rho[j])
 
 """
 The time step of the injection tables: `dt/4`, or coarser for a band-limited source, 1/(100 fmax) with `fmax` the highest
@@ -297,24 +326,23 @@ components of the solution in the plane of propagation (`fk`: P-SV or SH).
 function injection_tables(w::TeleseismicWave, ::Val{mode}, fk::Val{m}, rot, p, L::Layers, zs, g::Grid, kmax, τ0, τ1, dτ, stf,
                           scale, ::Type{T}) where {mode,m,T}
     wave = m === :sh ? :sh : w.wave
-    N = nextpow(2, ceil(Int, 2(τ1 - τ0) / dτ))               # twice the span: no wrap-around of late reverberations
-    S = rfft([w.amplitude * moment_rate(stf, t, 0.0, w.trise) for t in τ0 .+ (0:N-1) .* dτ])
-    ω = 2π .* (0:N÷2) ./ (N * dτ)
+    N = table_length(L, w, τ0, τ1, dτ)                        # no wrap-around of late reverberations
+    S, ω, ωc, undamp = source_spectrum(w, stf, τ0, N, dτ)
     keep = table_band(S, ω, grid_fcap(L, minimum(g.d)))     # (L, g.d: km and km/s)
     comps = injection_components(Val(mode))
     names = keys(comps)
     depth(k, face) = (face ? g.zf[k] : g.zc[k]) - zs
     G = Dict(n => zeros(ComplexF64, length(keep), kmax) for n in names)
     for (iq, q) in enumerate(keep)
-        amp, W = layer_amplitudes(L, p, wave, ω[q], fk)
+        amp, W = layer_amplitudes(L, p, wave, ωc[q], fk)
         for n in names, k in 1:kmax
-            f = layer_field(L, amp, W, ω[q], depth(k, comps[n][end]), fk)
+            f = layer_field(L, amp, W, ωc[q], depth(k, comps[n][end]), fk)
             v = sum((f[c] * a for (c, a) in rot[n]); init=0.0im)
             G[n][iq, k] = first(string(n)) == 'V' ? S[q] * v : -S[q] * v         # velocities: G S; stresses: -σ̃ S
         end
     end
     nτ = ceil(Int, (τ1 - τ0) / dτ) + 2
-    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, scale, T), names))
+    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, scale, undamp, T), names))
 end
 
 # ------------------------------------------------------------------ setup and correction kernels

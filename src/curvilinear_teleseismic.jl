@@ -144,15 +144,14 @@ end
 "Tables `tab[name][iτ, iz]` of the incoming field at the depths `zt` [m] and delay times `τ0 + (iτ - 1) dτ` (SI; z down)."
 function teleseismic_tables_cv(w, fk::Val{m}, rot, p, L, zt, names, τ0, τ1, dτ, stf, ::Type{T}; fcap=Inf) where {m,T}
     wave = m === :sh ? :sh : w.wave
-    N = nextpow(2, ceil(Int, 2(τ1 - τ0) / dτ))
-    S = rfft([w.amplitude * moment_rate(stf, t, 0.0, w.trise) for t in τ0 .+ (0:N-1) .* dτ])
-    ω = 2π .* (0:N÷2) ./ (N * dτ)
+    N = table_length(L, w, τ0, τ1, dτ)
+    S, ω, ωc, undamp = source_spectrum(w, stf, τ0, N, dτ)
     keep = table_band(S, ω, fcap)
     G = Dict(n => zeros(ComplexF64, length(keep), length(zt)) for n in names)
     for (iq, q) in enumerate(keep)
-        amp, Wl = layer_amplitudes(L, p, wave, ω[q], fk)
+        amp, Wl = layer_amplitudes(L, p, wave, ωc[q], fk)
         for (kz, z) in enumerate(zt)
-            f = layer_field(L, amp, Wl, ω[q], z, fk)
+            f = layer_field(L, amp, Wl, ωc[q], z, fk)
             for n in names
                 v = sum((f[cc] * a for (cc, a) in rot[n]); init=0.0im)
                 G[n][iq, kz] = first(string(n)) == 'V' ? S[q] * v : -S[q] * v
@@ -160,7 +159,7 @@ function teleseismic_tables_cv(w, fk::Val{m}, rot, p, L, zt, names, τ0, τ1, d�
         end
     end
     nτ = ceil(Int, (τ1 - τ0) / dτ) + 2
-    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, 1.0, T), names))
+    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, 1.0, undamp, T), names))
 end
 
 "Is the node (global column ig, jg, mesh row kg) inside the box?  Is it within 4 rows of its bottom (the η corrections)?"

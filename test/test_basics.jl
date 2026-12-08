@@ -150,6 +150,15 @@ end
                                          dt=0.005, nt=2, sources=w, verbose=false)
     @test_throws ErrorException TeleseismicWave(:love; angle=0.0, box=(1, 2, -1), trise=1.0)
 
+    # a short simulation in a layered background: no reverberation of the tables wraps around to before the arrival (the
+    # field is zero everywhere until the wave reaches the box at t0)
+    layered = CartData(X, Y, Z, (; rho=ifelse.(air, 1.0, 2700.0), vp=ifelse.(air, 0.0, ifelse.(Z .> -3, 3.0, α)),
+                                   vs=ifelse.(air, 0.0, ifelse.(Z .> -3, 1.5, β))))
+    early = Ref(0.0)
+    simulate(layered; dt=0.005, nt=50, sources=TeleseismicWave(:p; angle=30.0, box=(4.0, 20.0, -8.0), trise=1.0, t0=0.3),
+             snapshot_every=10, callback=(W, t) -> (early[] = max(early[], maximum(abs, W.fields.V[1]))), verbose=false)
+    @test early[] < 1e-4 * maximum(az)
+
     # VTI inside the box (staggered grid): zero Thomsen parameters give the isotropic result; with a VTI inclusion two boxes
     # with the same corner give the same total field inside both; VTI along the box boundary and gradients are refused
     zero_aniso = CartData(X, Y, Z, merge(hs.fields, (; epsilon=zeros(size(X)), delta=zeros(size(X)), gamma=zeros(size(X)))))
