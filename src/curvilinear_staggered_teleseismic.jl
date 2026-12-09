@@ -16,6 +16,17 @@ const TFS_W = 5
 "Nodes between the strips and the sides or the bottom of the mesh (the impedance boundary; the sponge comes on top)."
 const TFS_GAP = 5
 
+"The model in the columns `ix` (× `jx` in 3D) of `N` dimensions: heights [m], (ρ, vp, vs, ε, δ, γ, θ, φ) (SI), elastic."
+function tfs_columns(model, ix, jx, N, density_unit)
+    Zw, f = model_columns(model, ix, jx, N)
+    fz(k) = haskey(f, k) ? Float64.(f[k]) : zeros(size(Zw))
+    ε, δ, γ, θ, φ = fz(:epsilon), fz(:delta), fz(:gamma), deg2rad.(fz(:tilt)), deg2rad.(fz(:azimuth))
+    du = density_unit === :g_cm3 ? 1e3 : 1.0
+    mat = [(Float64(f.rho[I]) * du, 1e3f.vp[I], 1e3f.vs[I], ε[I], δ[I], γ[I], θ[I], φ[I]) for I in CartesianIndices(Zw)]
+    elastic(k) = haskey(f, k) ? .!isfinite.(f[k]) : trues(size(Zw))
+    return 1e3 .* Zw, mat, elastic(:Qp) .& elastic(:Qs)
+end
+
 """
 The setup of a TeleseismicWave on the staggered SBP grid (`ops`: `ssbp_operators`): the background and its tables (as
 `teleseismic_cv`), the strips around the box boundary, the points of the strips per grid (vx, vz, cells, vertices: index,
@@ -32,16 +43,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     (i1 > margin && i2 <= nx - margin) ||
         error("TeleseismicWave: the box must keep $margin nodes from the sides (sbp = :staggered: $W around its boundary, and the sponge)")
     i2 - i1 > 2W || error("TeleseismicWave: the box must be wider than $(2W + 1) nodes")
-    # the model in the columns of the strips: heights [m], (ρ, vp, vs, ε, δ, γ, θ, φ) (SI), elastic
-    function columns(ix)
-        Zw, f = model_columns(model, ix, 1:1, 2)
-        fz(k) = haskey(f, k) ? Float64.(f[k]) : zeros(size(Zw))
-        ε, δ, γ, θ = fz(:epsilon), fz(:delta), fz(:gamma), deg2rad.(fz(:tilt))
-        du = density_unit === :g_cm3 ? 1e3 : 1.0
-        mat = [(Float64(f.rho[I]) * du, 1e3f.vp[I], 1e3f.vs[I], ε[I], δ[I], γ[I], θ[I], 0.0) for I in CartesianIndices(Zw)]
-        elastic(k) = haskey(f, k) ? .!isfinite.(f[k]) : trues(size(Zw))
-        return 1e3 .* Zw, mat, elastic(:Qp) .& elastic(:Qs)
-    end
+    columns(ix) = tfs_columns(model, ix, 1:1, 2, density_unit)
     # the background: the column at the outer edge of the left strip
     ir = i1 - W
     Zr, mr, _ = columns(ir:ir)
@@ -136,3 +138,197 @@ function tfs_stress!(backend, TS, t, dtT)
     tfs_sources!(backend, TS, (Fi.Vz,), (tab.Vz,), (flip.Vz,), S.z, t, Int8(-1))
 end
 tfs_sources!(backend, TS, As, tabs, flips, S, t, χs) = foreach_item!(backend, tfs_fill!, (As, tabs, flips, S, t, TS.dτ, χs), length(S.i))
+
+# ------------------------------------------------------------------ 3D
+# The same source terms on the 3D grid. Kinds of unknowns t = (tx, ty, tz) (1: between two nodes): vx (0, 1, 1), vy (1, 0, 1),
+# vz (1, 1, 0), cells (1, 1, 1), σyz (1, 0, 0), σxz (0, 1, 0), σxy (0, 0, 1); χ = 1 for i1 ≤ i ≤ i2 - tx, j1 ≤ j ≤ j2 - ty,
+# k ≥ kB. The terms live within ±TFS_W nodes of the box boundary, in five node regions that do not overlap (`R`: the sides in
+# x down to the bottom region, the sides in y between them, the bottom region). Strips of scratch fields as in 2D would cost
+# as much memory as the solution; instead each region gets windows (`TFWindow`) of the scratch fields on the nodes within
+# TFS_H of it (B): the incoming field is set on B, the updates run on the nodes within TFS_H - 1 (K: every stage of an update
+# reads the next nodes, and the TTI stress update has four stages), so they are exact in the region itself, where they are
+# added to the fields. The regions take their turns on the same storage: the scratch memory is that of the largest window.
+# `scratch = :full`: one window of the whole grid for all regions (the strips of 2D; a check of the windows).
+
+"Nodes around a region whose incoming field its source terms need (the reach of the TTI stress update, 3, and one)."
+const TFS_H = 4
+
+"""
+    TFWindow(parent, lo, st, dims)
+
+A window onto an array of size `dims` (a grid of the solver), stored in the vector `parent` with the strides `st`: the
+index `I` is `parent[1 + Σ (I - lo - 1) st]`. Only the indices of the window (`lo .+ 1` up to the extent of the strides) may
+be used. The kernels of the solver run on such windows unchanged (`size` is that of the grid).
+"""
+struct TFWindow{T,N,A<:AbstractVector{T}} <: AbstractArray{T,N}
+    parent::A
+    lo::NTuple{N,Int32}
+    st::NTuple{N,Int32}
+    dims::NTuple{N,Int32}
+end
+Base.size(W::TFWindow) = map(Int, W.dims)
+Base.IndexStyle(::Type{<:TFWindow}) = IndexCartesian()
+@inline tfw_index(W, I) = 1 + sum(map((i, lo, st) -> (i - Int(lo) - 1) * Int(st), I, W.lo, W.st))
+Base.@propagate_inbounds Base.getindex(W::TFWindow{T,N}, I::Vararg{Int,N}) where {T,N} = W.parent[tfw_index(W, I)]
+Base.@propagate_inbounds Base.getindex(W::TFWindow{T,N}, I::CartesianIndex{N}) where {T,N} = W.parent[tfw_index(W, Tuple(I))]
+Base.@propagate_inbounds Base.setindex!(W::TFWindow{T,N}, v, I::Vararg{Int,N}) where {T,N} = (W.parent[tfw_index(W, I)] = v; W)
+Base.@propagate_inbounds Base.setindex!(W::TFWindow{T,N}, v, I::CartesianIndex{N}) where {T,N} =
+    (W.parent[tfw_index(W, Tuple(I))] = v; W)
+Adapt.adapt_structure(to, W::TFWindow) = TFWindow(Adapt.adapt(to, W.parent), W.lo, W.st, W.dims)
+
+"""
+A window of `A` (indices of the grid) on the nodes `B` (first and last node) with the strides of the extent `e`, in `parent`.
+"""
+tfs_window(parent, A, B, e) = TFWindow(parent, Int32.(B[1] .- 1), Int32.((1, e[1], e[1] * e[2])), Int32.(size(A)))
+
+"""
+The setup of a TeleseismicWave on the 3D staggered SBP grid (`ops`: `ssbp3_operators`): the background and its tables (as
+`teleseismic_cv`), the regions around the box boundary, the windows of the scratch fields (`scratch = :strips`, or `:full`)
+and of the depths of the nodes, the time offsets per column and kind of unknown.
+"""
+function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T::Type{FT},
+                           scratch=:strips) where {FT}
+    (; nx, ny, nz, gx, gy, Zm, rows, F, dev, z) = ops
+    length(w.box) == 5 || error("TeleseismicWave: box needs 5 values in 3D")
+    scratch in (:strips, :full) || error("TeleseismicWave: scratch = :strips or :full")
+    W, H = TFS_W, TFS_H
+    # the box in nodes: columns with x in [xmin, xmax] and y in [ymin, ymax], the row nearest to zmin (`tf_background`)
+    cols(g, a, b) = (something(findfirst(>=(1e3a - 1e-6), g), length(g) + 1), something(findlast(<=(1e3b + 1e-6), g), 0))
+    (i1, i2), (j1, j2) = cols(gx, w.box[1], w.box[2]), cols(gy, w.box[3], w.box[4])
+    margin = W + TFS_GAP + (absorber === :cerjan ? na : 0)
+    (i1 > margin && i2 <= nx - margin && j1 > margin && j2 <= ny - margin) ||
+        error("TeleseismicWave: the box must keep $margin nodes from the sides (sbp = :staggered: $W around its boundary, and the sponge)")
+    (i2 - i1 > 2W && j2 - j1 > 2W) || error("TeleseismicWave: the box must be wider than $(2W + 1) nodes in x and y")
+    # the background: the column at the outer corner of the regions
+    ir, jr = i1 - W, j1 - W
+    Zr, mr, _ = tfs_columns(model, ir:ir, jr:jr, 3, density_unit)
+    bg = tf_background(w, vec(Zr), vec(mr), rows, has_anisotropy(model))
+    (; zs, kB) = bg
+    kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
+    kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip) = tf_tables(w, bg, 3, false, gx, gy, dt, nt, tbeg, stf, FT)
+    # the regions (first and last node)
+    R = (((i1 - W, j1 - W, kB + W + 1), (i1 + W, j2 + W, nz)), ((i2 - W, j1 - W, kB + W + 1), (i2 + W, j2 + W, nz)),
+         ((i1 + W + 1, j1 - W, kB + W + 1), (i2 - W - 1, j1 + W, nz)), ((i1 + W + 1, j2 - W, kB + W + 1), (i2 - W - 1, j2 + W, nz)),
+         ((i1 - W, j1 - W, kB - W), (i2 + W, j2 + W, kB + W)))
+    inR(I) = any(r -> all(r[1] .<= I .<= r[2]), R)
+    # the model in the regions: the layered background (elastic, solid, flat surface), per plane of nodes in y
+    for j in j1-W:j2+W
+        _, mat, elastic = tfs_columns(model, i1-W:i2+W, j:j, 3, density_unit)
+        for k in kB-W:nz, (q, i) in enumerate(i1-W:i2+W)
+            inR((i, j, k)) || continue
+            elastic[q, 1, k] || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
+            mat[q, 1, k][3] > 0 || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
+            k == nz && abs(Zm[i, j, nz] - zs) > 1e-3 * hz &&
+                error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $((ir, jr)) outside it)")
+            tf_layered(bg, mat[q, 1, k], zs - Zm[i, j, k], hz) ||
+                error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((i, j, k)))")
+        end
+    end
+    # per kind of unknown: the time offsets per column (horizontal position, delays; Float64 on the host, then FT), χ (the
+    # box: i1, i2 - tx, j1, j2 - ty, kB); the position in the table columns from the depth (the mean of the nodes around)
+    zr = view(zt, 1:nreg)
+    mid(g) = (g[1:end-1] .+ g[2:end]) ./ 2
+    ox = (tshift + τ0 .+ pv[1] .* gx, tshift + τ0 .+ pv[1] .* mid(gx))
+    oy = (pv[2] .* gy, pv[2] .* mid(gy))
+    kinds = (vx=(0, 1, 1), vy=(1, 0, 1), vz=(1, 1, 0), c=(1, 1, 1), x=(1, 0, 0), y=(0, 1, 0), z=(0, 0, 1))
+    P = map(t -> (; ox=dev(FT.(ox[t[1]+1])), oy=dev(FT.(oy[t[2]+1])), t=Int32.(t), box=Int32.((i1, i2 - t[1], j1, j2 - t[2], kB))), kinds)
+    # at rest at the start: the incoming velocities zero on the boundary of the box (where the wave comes in)
+    depth(t, i, j, k) = zs - sum(Zm[a, b, c] for a in i:i+t[1], b in j:j+t[2], c in k:k+t[3]) / 2^sum(t)
+    d0, o0 = Float64[], Float64[]
+    for t in (kinds.vx, kinds.vy, kinds.vz), k in kB:nz-t[3], j in j1:j2-t[2], i in i1:i2-t[1]
+        (k == kB || i in (i1, i2 - t[1]) || j in (j1, j2 - t[2])) || continue
+        push!(d0, tf_frac(zr, depth(t, i, j, k))); push!(o0, ox[t[1]+1][i] + oy[t[2]+1][j])
+    end
+    tf_check_start(tabs, (:Vx, :Vy, :Vz), d0, o0, tbeg, dτ)
+    # the parts: a window (B: first and last node), the nodes of the updates (K), the regions of its source terms
+    nd = (nx, ny, nz)
+    clip(lo, hi) = (max.(lo, 1), min.(hi, nd))
+    parts = scratch === :full ? [((ntuple(_ -> 1, 3), nd), (ntuple(_ -> 1, 3), nd), R)] :
+            [(clip(r[1] .- H, r[2] .+ H), clip(r[1] .- (H - 1), r[2] .+ (H - 1)), (r,)) for r in R]
+    ext(B) = B[2] .- B[1] .+ 1
+    # the scratch fields (no memory variables: the regions are elastic), one storage for all windows
+    ks = filter(k -> !(k in (:R11, :R22, :R33, :R23, :R13, :R12, :Hyz, :Hxz, :Hxy)), keys(F))
+    store = NamedTuple{ks}(map(_ -> z(maximum(p -> prod(ext(p[1])), parts)), ks))
+    tab = map(dev, tabs)
+    function part((B, K, Rp))
+        e = ext(B)
+        Fi = NamedTuple{ks}(map(k -> tfs_window(store[k], F[k], B, e), ks))
+        # the depths [m] of the nodes of the window and the next ones (the unknowns between them)
+        Bd = clip(B[1], B[2] .+ 1)
+        Dp = tfs_window(dev(FT.(vec(zs .- Zm[map(:, Bd...)...]))), Zm, Bd, ext(Bd))
+        src(names, Pk) = (map(n -> Fi[n], names), map(n -> tab[n], names), map(n -> flip[n], names), Pk)
+        add(names, Pk) = (map(n -> F[n], names), map(n -> Fi[n], names), Pk.box)
+        cs, es, vs = (:Sxx, :Syy, :Szz), ((:Syz,), (:Sxz,), (:Sxy,)), ((:Vx,), (:Vy,), (:Vz,))
+        return (; Fi, Dp, B=(B[1] .- 1, e), K=(K[1] .- 1, ext(K)), R=map(r -> map(a -> Int32.(a), r), Rp),
+                momentum=(fill=(src(cs, P.c), map(src, es, (P.x, P.y, P.z))...), add=map(add, vs, (P.vx, P.vy, P.vz)),
+                          src=map(n -> Fi[n], (cs..., :Syz, :Sxz, :Sxy))),
+                stress=(fill=map(src, vs, (P.vx, P.vy, P.vz)), add=(add(cs, P.c), map(add, es, (P.x, P.y, P.z))...),
+                        src=map(n -> Fi[n], (:Vx, :Vy, :Vz))))
+    end
+    parts = map(part, parts)
+    return (; F, parts, G=ops.G, nd, zr=dev(FT.(zr)), dτ=FT(dτ), P, tab, flip,
+            info=(; layers=bg.L, zs, kB, i1, i2, j1, j2, p=pv, tshift, τ0, zt=collect(zr), R,
+                  scratch=sum(sizeof, store) + sum(p -> sizeof(p.Dp.parent), parts)))
+end
+
+"TF/SF (3D): the incoming field at the time `t` into the arrays of the `groups` (arrays, tables, signs, kind `P`) at the
+node `(i, j, k)` if its χ is `χs`, zero there otherwise. `Dp`: the depths of the nodes, `zr` those of the table columns."
+Base.@propagate_inbounds function tfs3_fill!(groups, Dp, zr, t, dτ, χs, i, j, k)
+    map(g -> tfs3_fill1!(g..., Dp, zr, t, dτ, χs, i, j, k), groups)
+    return nothing
+end
+Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, t, dτ, χs, i, j, k)
+    (; ox, oy, box) = P
+    tx, ty, tz = P.t
+    (i <= length(ox) && j <= length(oy) && k <= size(Dp, 3) - tz) || return nothing
+    on = ((box[1] <= i <= box[2]) & (box[3] <= j <= box[4]) & (k >= box[5])) == χs
+    zd = zero(t)
+    for c in k:k+tz, b in j:j+ty, a in i:i+tx
+        zd += Dp[a, b, c]
+    end
+    d, f = tfs_frac(zr, zd / (1 << (tx + ty + tz))), (t - ox[i] - oy[j]) / dτ
+    map((A, tab, s) -> (A[i, j, k] = on ? s * tf_interp(tab, d, f) : zero(eltype(A)); nothing), As, tabs, flips)
+    return nothing
+end
+"`tf_frac` on the device: the 0-based fractional column of the depth `d` in the depths `zr` (increasing)."
+Base.@propagate_inbounds function tfs_frac(zr, d)
+    lo, hi = 1, length(zr) - 1                       # the interval j with zr[j] ≤ d < zr[j+1] (clamped)
+    while lo < hi
+        m = (lo + hi + 1) >> 1
+        zr[m] <= d ? (lo = m) : (hi = m - 1)
+    end
+    return (lo - 1) + (d - zr[lo]) / (zr[lo+1] - zr[lo])
+end
+"TF/SF (3D): add the scratch updates of the `groups` (fields, scratch fields, box) at the node `(i, j, k)` if it lies in one of
+the regions `Rs` and its χ is `χt` (false: subtract); reset the scratch fields and the sources `src` there."
+Base.@propagate_inbounds function tfs3_add!(groups, src, Rs, χt, i, j, k)
+    inR = any(r -> (r[1][1] <= i <= r[2][1]) & (r[1][2] <= j <= r[2][2]) & (r[1][3] <= k <= r[2][3]), Rs)
+    map(g -> tfs3_add1!(g..., inR, χt, i, j, k), groups)
+    map(A -> (i <= size(A, 1) && j <= size(A, 2) && k <= size(A, 3) && (A[i, j, k] = zero(eltype(A))); nothing), src)
+    return nothing
+end
+Base.@propagate_inbounds function tfs3_add1!(Bs, As, box, inR, χt, i, j, k)
+    (i <= size(first(Bs), 1) && j <= size(first(Bs), 2) && k <= size(first(Bs), 3)) || return nothing
+    χ = (box[1] <= i <= box[2]) & (box[3] <= j <= box[4]) & (k >= box[5])
+    on = inR & (χ == χt)
+    map((B, A) -> (on && (B[i, j, k] += χt ? A[i, j, k] : -A[i, j, k]); A[i, j, k] = zero(eltype(A)); nothing), Bs, As)
+    return nothing
+end
+
+"The TF/SF source terms of the momentum update (3D): the incoming stresses at the time `t`."
+function tfs3_momentum!(backend, TS, t, dtT)
+    for p in TS.parts, χs in (false, true)
+        foreach_cell!(backend, tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, t, TS.dτ, χs), p.B...)
+        ssbp3_momentum_on!(backend, p.Fi, TS.G, dtT, false, TS.nd, (p.K,))
+        foreach_cell!(backend, tfs3_add!, (p.momentum.add, p.momentum.src, p.R, !χs), p.B...)
+    end
+end
+"The TF/SF source terms of the stress update (3D): the incoming velocities at the time `t`."
+function tfs3_stress!(backend, TS, t, dtT)
+    for p in TS.parts, χs in (false, true)
+        foreach_cell!(backend, tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, t, TS.dτ, χs), p.B...)
+        ssbp3_stress_on!(backend, p.Fi, TS.G, nothing, dtT, TS.nd, (p.K,))
+        foreach_cell!(backend, tfs3_add!, (p.stress.add, p.stress.src, p.R, !χs), p.B...)
+    end
+end

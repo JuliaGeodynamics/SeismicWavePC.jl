@@ -9,6 +9,7 @@ Runs on CPUs and GPUs (KernelAbstractions) and on multiple MPI processes (Implic
 module SeismicWavePC
 
 using KernelAbstractions
+import Adapt
 using GeophysicalModelGenerator: CartData, GeoData, ProjectionPoint, convert2CartData, write_paraview, movie_paraview, xyz_grid
 import ImplicitGlobalGrid as IGG
 import MPI

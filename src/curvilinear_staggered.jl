@@ -330,8 +330,8 @@ end
 2/1 operators: called by [`simulate_curvilinear`](@ref) and `simulate_curvilinear3d` for `sbp = :staggered` (see the top of
 curvilinear_staggered.jl). The mesh: vertical columns, x (and y) and z increasing with the indices (any spacing; a uniform
 one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:cerjan`, `:none`; attenuation; VTI and
-TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and in 2D P-SV a
-`TeleseismicWave` (`:p` or `:sv`; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
+TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and in 2D P-SV
+and 3D a `TeleseismicWave` (2D `:p` or `:sv`, 3D also `:sh`; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
 (`snapshot_every`, `callback`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
 
 The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describe their layout: the grids of the fields
@@ -346,7 +346,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("sbp = :staggered: one TeleseismicWave at a time")
-    isempty(tws) || (dims == 2 && wave === :psv) || error("sbp = :staggered: TeleseismicWave in 2D P-SV only")
+    isempty(tws) || dims == 3 || wave === :psv || error("sbp = :staggered: TeleseismicWave in 2D P-SV and 3D (not SH in 2D)")
     srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
     kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)
@@ -358,7 +358,8 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(dt)
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
-    TS = isempty(tws) ? nothing : teleseismic_ssbp(tws[1], O, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
+    TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
+    tfs_m!, tfs_s! = N == 3 ? (tfs3_momentum!, tfs3_stress!) : (tfs_momentum!, tfs_stress!)
     vc = O.attenuation ? memory_coefficients(O.ts, dt, FT) : nothing
     O.pml === nothing || O.pml_setup!(dt, maximum(s -> 1 / s.trise, srcs))
     kdims(t) = ntuple(d -> sz[d] - t[d], N)
@@ -443,7 +444,8 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
     # the scattered one)
     if TS !== nothing
         (; i1, i2, kB) = TS.info
-        χ(t, L) = (I = CartesianIndices(kdims(t))[L]; i1 <= I[1] <= i2 - t[1] && I[2] >= kB)
+        j1, j2 = N == 3 ? (TS.info.j1, TS.info.j2) : (0, 0)
+        χ(t, L) = (I = CartesianIndices(kdims(t))[L]; i1 <= I[1] <= i2 - t[1] && (N == 2 || j1 <= I[2] <= j2 - t[2]) && I[N] >= kB)
         for (n, s) in enumerate(stations)
             mixed(g) = length(unique(χ(kinds[g], stL[g, a, n]) for a in 1:nb if stw[g, a, n] != 0)) > 1
             any(mixed, 1:nv+ns) && @warn "Station $(s.name) is within a cell of the box boundary of the TeleseismicWave: it records a mix of the total field (inside the box) and the scattered field (outside)"
@@ -459,7 +461,8 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
                 O.attenuation ? ", attenuation" : "", O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
                 absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" :
                 absorber === :pml ? ", PML of $na nodes" : ", absorbing sides and bottom",
-                TS === nothing ? "" : ", teleseismic wave in the box of columns $(TS.info.i1)–$(TS.info.i2), rows ≥ $(TS.info.kB)")
+                TS === nothing ? "" : ", teleseismic wave in the box of columns $(TS.info.i1)–$(TS.info.i2)" *
+                                      (N == 3 ? " × $(TS.info.j1)–$(TS.info.j2)" : "") * ", rows ≥ $(TS.info.kB)")
     end
     ckp, state, it0 = ssbp_checkpoint(F, (rec, acc, prev), checkpoint, restart, nt, verbose)
     for it in it0:nt
@@ -467,12 +470,12 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
         itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, ssbp_vprev!, (prev, vel, St), nst)
         momentum!(dtT, true)
-        TS === nothing || tfs_momentum!(backend, TS, FT(tbeg + n * dt), dtT)
+        TS === nothing || tfs_m!(backend, TS, FT(tbeg + n * dt), dtT)
         sponge === nothing || foreach((V, g) -> V .*= g, vel, sponge[1])
         ft.m > 0 && run_once!(backend, ssbp_inject!, (vel, FS, window_step!(Wf, it), dtT))
         nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, vel, str, O.grec, O.rec_strain, St, itw, dtT), nst)
         stress!(vc, dtT)
-        TS === nothing || tfs_stress!(backend, TS, FT(tbeg + (n + 0.5) * dt), dtT)
+        TS === nothing || tfs_s!(backend, TS, FT(tbeg + (n + 0.5) * dt), dtT)
         sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[2])
         mt.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(Wm, it), -one(FT)))
         if snapshot_every > 0 && n % snapshot_every == 0
