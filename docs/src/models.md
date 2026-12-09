@@ -51,7 +51,8 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
   on it (`add_layer!`, `add_box!`, `add_ellipsoid!`, interpolation of data onto it):
   `curvilinear_grid(sbp_nodes(-72, 52, 249), 0, (topo, moho, -80.0); dz=0.5, spacing=:sbp)`. `dz` may also give one
   spacing per layer (top first): e.g. two flat surfaces without a jump in the material around a sill, with finer rows
-  between them (with `sbp = :staggered`, such rows change the result by 0.1 %, a 4× finer band by 0.2 %, at the same time step).
+  between them (such rows change the result by 0.08 % (`sbp = :staggered`: 0.1 %), a 4× finer band by 0.08 % (0.2 %), at
+  the same time step).
 - **Blocks.** The mesh is split into blocks at grid rows where the material jumps along the full width. Their interfaces
   are grid lines, so the jump stays sharp. Other heterogeneity (a magma chamber, gradients) is sampled at the nodes.
   Give the nodes on an interface the material above it (`z >= interface`): where the node spacing does not change at the

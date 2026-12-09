@@ -225,17 +225,21 @@ half-space (3 km, an interface row; P at 20° and 45°, SV at 20°, `trise` = 2 
 |---|---|---|
 | inside the box against the exact layered solution (isotropic) | 0.2–1.5 % | 0.05–0.4 % |
 | outside the box (scattered field of a layered model: none) | 0.04–0.11 % | 0.01–0.03 % |
+| rows of 100 m above the interface and 200 m below (P at 20°), inside / outside | 0.32 % / 0.02 % | |
 | TTI layers (anisotropic layer solver), inside / outside | 1.3–1.5 % / 0.2–0.4 % | |
-| a hill (0.8 km) and a TTI body in the box, against the collocated solver | 1.1–3.2 % | 0.6–1.9 % |
-| the response of the TTI body alone, against the collocated solver | 2–6.5 % | 1–2.5 % |
+| a hill (0.8 km) and a TTI body in the box, against the collocated solver (250 m, 125 m) | 0.9–2 % | 0.4–0.8 % |
+| the response of the TTI body alone, against the collocated solver | 1.2–5.9 % | 0.3–1.7 % |
 
 (maximum error / peak; for the hill and the body the relative L2 difference per station and component.) Float32 agrees with
-Float64 to 5·10⁻⁷, Metal with the CPU to 2·10⁻⁶; a fluid pocket in the box is stable. The absorbing boundaries take out the
-scattered field (the hill model over 25 s against a much larger domain, 200 m): impedance alone 3–5 %, with a Cerjan
-sponge of 20, 40 and 60 nodes 1.7–2 %, 1 % and 0.6 %. The TTI form of the staggered operators (any model with a `tilt`
-field) averages C55 at an interface row arithmetically, the isotropic and VTI form harmonically: with a tilt of zero the
-results differ by 2 % at 200 m and 1 % at 100 m. A TTI body is therefore compared against a model with a tilt field of
-zeros.
+Float64 to 5·10⁻⁷, Metal with the CPU to 2·10⁻⁶; a fluid pocket in the box is stable; backazimuth 90° is the mirror image
+of 270°; attenuation inside the box and point sources along with the wave work as without the wave. The source terms of
+the injection equal their definition, χ_t D[(1 − χ) f] − (1 − χ_t) D[χ f] with the full-grid update D, to rounding (a unit
+test). The absorbing boundaries take out the scattered field (the hill model over 25 s against a much larger domain, 200 m):
+impedance alone 3–5 %, with a Cerjan sponge of 20, 40 and 60 nodes 1.7–2 %, 1 % and 0.6 %. At an interface row the shear
+modulus is the harmonic mean of both sides weighted with the cell areas: with rows of different spacing the plain harmonic
+mean gave 2.3 % inside and 0.09 % outside. A tilt of zero is exactly the isotropic (VTI) scheme; tilted cells on both sides
+of an interface row take the arithmetic mean of C55 there (see [Curvilinear solver: method and related work](@ref)), so
+the TTI body sits clear of the interface.
 
 ## Rayleigh waves in firn
 
