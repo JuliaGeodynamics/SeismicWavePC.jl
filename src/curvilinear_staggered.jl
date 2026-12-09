@@ -691,7 +691,7 @@ end
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of
 # `ssbp_operators`: on the whole grid (`R = nothing`) or on vertex ranges `R = ((lo, ndr), …)` (not overlapping).
-"Launch `f(args..., i, k)` on the vertices (`cells`: the cells) of the grid of `nd` vertices, or of the ranges `R`."
+"Launch `f(args..., i, [j,] k)` on the vertices (`cells`: the cells) of the grid of `nd` vertices, or of the ranges `R`."
 ssbp_launch!(backend, f, args, nd, ::Nothing, cells) = foreach_cell!(backend, f, args, map(zero, nd), cells ? nd .- 1 : nd)
 function ssbp_launch!(backend, f, args, nd, R::Tuple, cells)
     # (`foreach_region!` passes a payload per region as the last argument: here the same for all, `last(args)`)

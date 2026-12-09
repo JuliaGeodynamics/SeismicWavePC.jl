@@ -109,10 +109,10 @@ end
         O3, P3 = SW.ssbp3_operators(m3; T), SW.ssbp3_operators(t3; T)
         for (f, args, ijk) in ((SW.ssbp_strain!, (O.F, O.G.metric), (3, 4)), (SW.ssbp_tti_cells!, (O.F, O.G.Gt, vc, T(0.01)), (3, 4)),
                                (SW.ssbp_tti_vertices!, (O.F, O.G.Gv, vc, T(0.01)), (3, 4)),
-                               (SW.ssbp3_grad!, (O3.F,), (3, 4, 2)), (SW.ssbp3_stress!, (O3.F, O3.Gs, vc, T(0.01)), (3, 4, 2)),
-                               (SW.ssbp3_q!, (O3.F, O3.Gq), (3, 4, 2)), (SW.ssbp3_momentum!, (O3.F, O3.Gm, T(0.01), true), (3, 4, 2)),
-                               (SW.ssbp3_strain!, (P3.F, P3.metricG), (3, 4, 2)), (SW.ssbp3_tti_cells!, (P3.F, P3.Gt, vc, T(0.01)), (3, 4, 2)),
-                               (SW.ssbp3_tti_edges!, (P3.F, P3.Ge, vc, T(0.01)), (3, 4, 2)))
+                               (SW.ssbp3_grad!, (O3.F,), (3, 4, 2)), (SW.ssbp3_stress!, (O3.F, O3.G.Gs, vc, T(0.01)), (3, 4, 2)),
+                               (SW.ssbp3_q!, (O3.F, O3.G.Gq), (3, 4, 2)), (SW.ssbp3_momentum!, (O3.F, O3.G.Gm, T(0.01), true), (3, 4, 2)),
+                               (SW.ssbp3_strain!, (P3.F, P3.G.metricG), (3, 4, 2)), (SW.ssbp3_tti_cells!, (P3.F, P3.G.Gt, vc, T(0.01)), (3, 4, 2)),
+                               (SW.ssbp3_tti_edges!, (P3.F, P3.G.Ge, vc, T(0.01)), (3, 4, 2)))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., ijk...))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)

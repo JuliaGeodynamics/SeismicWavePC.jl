@@ -472,20 +472,9 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
                  Qx=z(dims(ty)...), Qy=z(dims(tx)...), Qz=z(dc...)), mem, tfields)
     vel, str = (F.Vx, F.Vy, F.Vz), (F.Sxx, F.Syy, F.Szz, F.Syz, F.Sxz, F.Sxy)
     nd = sz
-    function momentum!(dtT, damp)
-        foreach_cell!(backend, ssbp3_q!, (F, Gq), (0, 0, 0), nd)
-        foreach_cell!(backend, ssbp3_momentum!, (F, Gm, dtT, damp), (0, 0, 0), nd)
-    end
-    function stress!(vc, dtT)
-        foreach_cell!(backend, ssbp3_grad!, (F,), (0, 0, 0), nd)
-        if tti
-            foreach_cell!(backend, ssbp3_strain!, (F, metricG), (0, 0, 0), nd)
-            foreach_cell!(backend, ssbp3_tti_cells!, (F, Gt, vc, dtT), (0, 0, 0), dc)
-            foreach_cell!(backend, ssbp3_tti_edges!, (F, Ge, vc, dtT), (0, 0, 0), nd)
-        else
-            foreach_cell!(backend, ssbp3_stress!, (F, Gs, vc, dtT), (0, 0, 0), nd)
-        end
-    end
+    G = (; tti, Gq, Gm, Gs, metricG, Gt, Ge)
+    momentum!(dtT, damp) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
+    stress!(vc, dtT) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, nothing)
     function velocity_field()
         ex(A, j, m) = j == 1 ? 1.5A(1) - 0.5A(2) : j == m + 1 ? 1.5A(m) - 0.5A(m - 1) : (A(j - 1) + A(j)) / 2
         vx, vy, vz = Array(F.Vx), Array(F.Vy), Array(F.Vz)
@@ -498,6 +487,25 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     layout = (; N=3, gax=(gx, gy), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
               rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), velocity_field, pml=nothing, pml_setup! = nothing)
-    return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Grec, Gq, Gm, metricG, Gt, Ge, vel, str, momentum!,
+    return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, momentum!,
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, dev, loc, z))
+end
+
+# The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of
+# `ssbp3_operators`, on the whole grid (`R = nothing`) or on node ranges `R = ((lo, ndr), …)` (`ssbp_launch!`).
+"v += dt M⁻¹(-𝔅ᵀ W σ) (`damp`: with the impedance terms)."
+function ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, R)
+    ssbp_launch!(backend, ssbp3_q!, (F, G.Gq), nd, R, false)
+    ssbp_launch!(backend, ssbp3_momentum!, (F, G.Gm, dtT, damp), nd, R, false)
+end
+"σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
+function ssbp3_stress_on!(backend, F, G, vc, dtT, nd, R)
+    ssbp_launch!(backend, ssbp3_grad!, (F,), nd, R, false)
+    if G.tti
+        ssbp_launch!(backend, ssbp3_strain!, (F, G.metricG), nd, R, false)
+        ssbp_launch!(backend, ssbp3_tti_cells!, (F, G.Gt, vc, dtT), nd, R, true)
+        ssbp_launch!(backend, ssbp3_tti_edges!, (F, G.Ge, vc, dtT), nd, R, false)
+    else
+        ssbp_launch!(backend, ssbp3_stress!, (F, G.Gs, vc, dtT), nd, R, false)
+    end
 end
