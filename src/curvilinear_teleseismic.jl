@@ -129,12 +129,14 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     function position(b, H)
         zr = view(zt, 1:nreg)                            # (0-based fractional column in the regular part)
         frac(d) = (j = clamp(searchsortedlast(zr, d), 1, nreg - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
-        P = frac.(zs .- c.loc(H.Z))
-        for (q, top) in enumerate(L.top[2:end]), I in CartesianIndices(P)
+        Zl = c.loc(H.Z)
+        P = frac.(zs .- Zl)
+        tops = view(L.top, 2:length(L.top))
+        for I in CartesianIndices(P)
             k = I[N]
-            onrow = (k == 1 && b > 1) || (k == H.nz && b < nb)
-            (onrow && abs(zs - c.loc(H.Z)[I] - top) < 1e-3 * hz) || continue
-            P[I] = nreg + 2(q - 1) + (k == 1 ? 0 : 1)                  # (0-based column: upper side, lower side)
+            ((k == 1 && b > 1) || (k == H.nz && b < nb)) || continue     # (only the nodes on interface rows)
+            q = findlast(t -> abs(zs - Zl[I] - t) < 1e-3 * hz, tops)
+            q === nothing || (P[I] = nreg + 2(q - 1) + (k == 1 ? 0 : 1))  # (0-based column: upper side, lower side)
         end
         return dev(FT.(P))
     end
