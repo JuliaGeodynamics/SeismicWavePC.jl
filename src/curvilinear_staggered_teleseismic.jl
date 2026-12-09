@@ -68,24 +68,27 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     # the points of the strips per grid: (i, k), the position in the table columns (depth), the time offset (horizontal
     # position, delays; Float64 on the host), χ. Grids: offsets of (x, z) from the vertices (0: vertex, 1: cell) and sizes
     zr = view(zt, 1:nreg)
-    frac(d) = (j = clamp(searchsortedlast(zr, d), 1, nreg - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
     function points(sx, sz)
-        P = (i=Int32[], k=Int32[], d=FT[], off=FT[], χ=Int8[])
+        P = (i=Int32[], k=Int32[], d=Float64[], off=Float64[], χ=Int8[])
         for (i, k) in vertices
             (i + sx <= nx && k + sz <= nz) || continue
             x = (gx[i] + gx[i+sx]) / 2
             z = (Zm[i, k] + Zm[i+sx, k] + Zm[i, k+sz] + Zm[i+sx, k+sz]) / 4
-            push!(P.i, i); push!(P.k, k); push!(P.d, frac(zs - z)); push!(P.off, tshift + pv[1] * x + τ0)
+            push!(P.i, i); push!(P.k, k); push!(P.d, tf_frac(zr, zs - z)); push!(P.off, tshift + pv[1] * x + τ0)
             push!(P.χ, i1 <= i <= i2 - sx && k >= kB)
         end
-        return map(dev, P)
+        return P
     end
-    S = (; x=points(0, 1), z=points(1, 0), c=points(1, 1), v=points(0, 0))
+    Sh = (; x=points(0, 1), z=points(1, 0), c=points(1, 1), v=points(0, 0))
+    # at rest at the start: the incoming velocities zero in the box
+    ins(P) = findall(==(1), P.χ)
+    tf_check_start(tabs, (:Vx, :Vz), [Sh.x.d[ins(Sh.x)]; Sh.z.d[ins(Sh.z)]], [Sh.x.off[ins(Sh.x)]; Sh.z.off[ins(Sh.z)]], tbeg, dτ)
+    S = map(P -> (; i=dev(P.i), k=dev(P.k), d=dev(FT.(P.d)), off=dev(FT.(P.off)), χ=dev(P.χ)), Sh)
     # the scratch fields (no memory variables: the strips are elastic)
     ks = filter(k -> !(k in (:R11, :R22, :R12, :Hxz)), keys(F))
     Fi = NamedTuple{ks}(map(k -> zero(getfield(F, k)), ks))
     return (; F, Fi, G=ops.G, nd=(nx, nz), R, S, n=map(P -> length(P.i), S), tab=map(dev, tabs), flip, dτ=FT(dτ),
-            info=(; layers=bg.L, zs, kB, i1, i2, p=pv, tshift))
+            info=(; layers=bg.L, zs, kB, i1, i2, p=pv, tshift, τ0, zt=collect(zr)))
 end
 
 "TF/SF: the incoming field (tables `tabs`, signs `flips`) at the time `t` into `As` at the points `S` with χ = `χs`, zero elsewhere."

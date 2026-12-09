@@ -57,10 +57,8 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     # the position of every local node in the tables (column, fractional): its depth; on an interface row the one-sided
     # column of its side (the block above an interface: the upper layer)
     function position(b, H)
-        zr = view(zt, 1:nreg)                            # (0-based fractional column in the regular part)
-        frac(d) = (j = clamp(searchsortedlast(zr, d), 1, nreg - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
         Zl = c.loc(H.Z)
-        P = frac.(zs .- Zl)
+        P = tf_frac.(Ref(view(zt, 1:nreg)), zs .- Zl)
         tops = view(L.top, 2:length(L.top))
         for I in CartesianIndices(P)
             k = I[N]
@@ -68,14 +66,40 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
             q = findlast(t -> abs(zs - Zl[I] - t) < 1e-3 * hz, tops)
             q === nothing || (P[I] = nreg + 2(q - 1) + (k == 1 ? 0 : 1))  # (0-based column: upper side, lower side)
         end
-        return dev(FT.(P))
+        return P
     end
-    Zn = Tuple(position(b, H) for (b, H) in enumerate(hostblocks))
+    Zh = [position(b, H) for (b, H) in enumerate(hostblocks)]
+    # at rest at the start: the incoming field zero at the band nodes inside the box
+    px(ig, jg) = N == 3 ? pv[1] * gx[ig] + pv[2] * gy[jg] : pv[1] * gx[ig]
+    ins = filter(n -> inside(band.i[n] + ox, band.j[n] + oy, r0[band.b[n]] + band.k[n]), eachindex(band.b))
+    node(n) = N == 3 ? CartesianIndex(band.i[n], band.j[n], band.k[n]) : CartesianIndex(band.i[n], band.k[n])
+    tf_check_start(tabs, sh ? (:Vy,) : N == 3 ? (:Vx, :Vy, :Vz) : (:Vx, :Vz), [Zh[band.b[n]][node(n)] for n in ins],
+                   [tshift + τ0 + px(band.i[n] + ox, band.j[n] + oy) for n in ins], tbeg, dτ)
+    Zn = Tuple(dev(FT.(P)) for P in Zh)
     gxd = dev(FT.(gx)); gyd = N == 3 ? dev(FT.(gy)) : nothing
     W = (; tab=map(dev, tabs), flip, τ0=FT(τ0), dτ=FT(dτ), zs=FT(zs), p=FT.(pv), tshift=FT(tshift), gx=gxd, gy=gyd,
          i1=Int32(i1), i2=Int32(i2), j1=Int32(j1), j2=Int32(j2), kB=Int32(kB), bB=Int32(bB), r0=Tuple(Int32.(r0)), Zn,
          b=dev(band.b), i=dev(band.i), j=dev(band.j), k=dev(band.k))
     return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift)
+end
+
+"The 0-based fractional column of the depth `d` in the regular part `zr` of the depth grid of the tables (`tf_tables`)."
+tf_frac(zr, d) = (n = length(zr); j = clamp(searchsortedlast(zr, d), 1, n - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
+
+"""
+The simulation starts at rest: the incoming velocities (`names` of the tables `tabs`) at the start `tbeg` at the points
+inside the box (table columns `d`, time offsets `off` = `tshift + τ0 + p⋅x`) must be zero. Above 1 % of their peak the wave
+is in the box (error), above 0.1 % a warning (e.g. the onset of the wave, or a wavelet that starts before `t0`; the tables,
+band-limited to the grid, have precursors: 2·10⁻⁴ of the peak 1 s before the onset of a 1 s wavelet on a 500 m grid).
+"""
+function tf_check_start(tabs, names, d, off, tbeg, dτ)
+    peak = maximum(n -> maximum(abs, getfield(tabs, n)), names)
+    f0 = maximum(n -> maximum(q -> abs(tf_interp(getfield(tabs, n), d[q], (tbeg - off[q]) / dτ)), eachindex(d); init=0.0), names) / peak
+    f0 > 1e-2 && error(@sprintf("TeleseismicWave: the incoming wave is already in the box at the start (tbeg = %g s: %.2g of its peak); give a later t0 or an earlier tbeg",
+                                tbeg, f0))
+    f0 > 1e-3 && @warn @sprintf("TeleseismicWave: the incoming wave is not quite zero in the box at the start (tbeg = %g s: %.2g of its peak); a later t0 or an earlier tbeg avoids that",
+                                tbeg, f0)
+    return nothing
 end
 
 """

@@ -17,7 +17,8 @@ boundaries take out. Use it in `sources`, also for `misfit_gradient` (the gradie
 - `box`: `(xmin, xmax, zmin)` in 2D, `(xmin, xmax, ymin, ymax, zmin)` in 3D [km]; the box reaches up to the free surface;
 - `backazimuth` [° clockwise from north (y)]: direction towards the source; the wave travels the opposite way (default 270°:
   from the west, towards +x; in 2D only 90° and 270° make sense);
-- `t0` [s]: time at which the wave reaches the box first (its deepest corner on the source side);
+- `t0` [s]: time at which the wave reaches the box first (its deepest corner on the source side); the simulation starts at
+  rest, so the wave must not be in the box at the start `tbeg` (on curvilinear grids: an error, or a warning for its onset);
 - `trise` [s] and the source time function `stf` of the simulation: the particle velocity of the incoming wave is
   `amplitude * stf(t)`; for source time functions with integral 1 (the default `:kupper`, `:gaussian`) the wave carries the
   displacement `amplitude` [m].

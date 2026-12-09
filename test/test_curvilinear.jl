@@ -859,12 +859,13 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         obs = simulate(addfield(mesh, merge(base, (; vs=base.vs .* (1 .- 0.03 .* body)))); kw..., stations=sts, verbose=false)
         J, g, sg = misfit_gradient(addfield(mesh, base), obs; kw...)
         @test sg == [nothing]
-        # errors: topography along the box boundary; a PML thinner than the boundary closures
+        # errors: topography along the box boundary; a PML thinner than the boundary closures; the wave in the box at the start
         hill = curvilinear_mesh(range(-14, 14, length=141), [x -> 0.3sin(x)]; dz=0.2, bottom=-16)
         oh = ones(size(hill.x.val))
         hm = addfield(hill, (; rho=2800 .* oh, vp=6.0 .* oh, vs=3.4 .* oh))
         @test_throws "flat along the box" simulate(hm; kw..., tmax=0.1, verbose=false)
         @test_throws "PML needs na" simulate(hm; kw..., na=4, verbose=false)
+        @test_throws "already in the box at the start" simulate(addfield(mesh, base); kw..., tbeg=1.0, tmax=1.1, verbose=false)
         Jof(m) =L2Misfit()(simulate(m; kw..., stations=sts, verbose=false).v, obs.v, obs.t)[1]
         bump(c, s) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / s)
         for (f, δ, ε) in ((:vs, 0.05 .* bump((0, -2), 2), 1e-3), (:rho, 50 .* bump((2, -5), 2), 1e-3), (:vs, 0.05 .* bump((11, -5), 0.5), 1e-3),
