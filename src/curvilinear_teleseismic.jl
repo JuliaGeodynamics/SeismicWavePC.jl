@@ -47,7 +47,11 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
             push!(tops, top); push!(ρs, ρ); push!(λs, λ); push!(μs, μ); push!(mats, mat[q])
         end
     end
-    L = aniso ? AnisoLayers(tops, ρs, [tti_voigt(m...) for m in mats]) : Layers(tops, ρs, λs, μs)
+    # an isotropic background (anisotropy only inside the box) takes the isotropic layers: the same field, much faster (the
+    # anisotropic global matrix is solved per frequency, `aniso_layers.jl`)
+    isobg = aniso && all(m -> all(iszero, m[4:8]), mats)
+    al = aniso && !isobg                               # anisotropic layers
+    L = al ? AnisoLayers(tops, ρs, [tti_voigt(m...) for m in mats]) : Layers(tops, ρs, λs, μs)
     # the depth grid of the tables: the depths of the rows of this column (the nodes along the box lie on them where the rows
     # are flat), each interval split in 4 (rows that are not flat: interpolated), to one interval below the bottom. (A
     # uniform grid at the finest spacing, that of the SBP closure at the surface, needs GB-sized tables.)
@@ -62,7 +66,7 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     # direction, slowness, delay (as injection_setup)
     N == 2 && abs(sind(w.backazimuth)) < 0.99 && error("TeleseismicWave: in 2D the backazimuth must be 90° or 270°")
     e3 = N == 2 ? (sign(-sind(w.backazimuth)), 0.0) : (-sind(w.backazimuth), -cosd(w.backazimuth))
-    if aniso                                           # (the vertical slownesses of the incoming wave type per layer)
+    if al                                              # (the vertical slownesses of the incoming wave type per layer)
         eh = N == 2 ? (e3[1], 0.0) : e3
         p = aniso_incidence(L, w.wave, w.angle, eh)
         inc = 3 + (w.wave === :p ? 1 : w.wave === :sv ? 2 : 3)
@@ -91,7 +95,7 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     θ = N == 2 ? (0.0, e3[1]) : (-e3[2], e3[1])
     rot = rotation(fk, e, θ)
     names = sh ? (:Vy, :Syz, :Sxy) : N == 2 ? (:Vx, :Vz, :Sxx, :Szz, :Sxz) : (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
-    tabs = aniso ? teleseismic_tables_cv(w, L, (p * e[1], p * e[2]), e, zt, names, τ0, τ1, dτ, stf, FT; fcap)[1] :
+    tabs = al ? teleseismic_tables_cv(w, L, (p * e[1], p * e[2]), e, zt, names, τ0, τ1, dτ, stf, FT; fcap)[1] :
                    teleseismic_tables_cv(w, fk, rot, p, L, zt, names, τ0, τ1, dτ, stf, FT; fcap)
     # z up: vz, σxz, σyz change sign (the tables: z down)
     flip = map(n -> n in (:Vz, :Sxz, :Syz) ? -one(FT) : one(FT), NamedTuple{names}(names))
@@ -113,8 +117,9 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
         jl = max(searchsortedlast(L.top, dn), 1)          # (a node above zs: the surface row below errors)
         if all(t -> abs(dn - t) > 0.6 * hz, L.top[2:end])
             ρ, λ, μ = H.ρ[Iw], H.ρ[Iw] * (H.vp[Iw]^2 - 2H.vs[Iw]^2), H.ρ[Iw] * H.vs[Iw]^2
-            ok = aniso ? same((H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0), mats[jl]) :
-                         (isapprox(ρ, L.rho[jl]; rtol=1e-6) && isapprox(λ, L.lam[jl]; rtol=1e-6) && isapprox(μ, L.mu[jl]; rtol=1e-6))
+            ok = al ? same((H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0), mats[jl]) :
+                         (isapprox(ρ, L.rho[jl]; rtol=1e-6) && isapprox(λ, L.lam[jl]; rtol=1e-6) && isapprox(μ, L.mu[jl]; rtol=1e-6)) &&
+                         (!isobg || (iszero(H.ε[Iw]) && iszero(H.δ[Iw]) && iszero(H.γ[Iw]) && iszero(H.θ[Iw]) && (N == 2 || iszero(H.φ[Iw]))))
             ok || error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((ig, jg, kg)))")
         end
         push!(band.b, b); push!(band.i, ig - ox); push!(band.j, jg - oy); push!(band.k, k)
@@ -124,12 +129,14 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     function position(b, H)
         zr = view(zt, 1:nreg)                            # (0-based fractional column in the regular part)
         frac(d) = (j = clamp(searchsortedlast(zr, d), 1, nreg - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
-        P = frac.(zs .- c.loc(H.Z))
-        for (q, top) in enumerate(L.top[2:end]), I in CartesianIndices(P)
+        Zl = c.loc(H.Z)
+        P = frac.(zs .- Zl)
+        tops = view(L.top, 2:length(L.top))
+        for I in CartesianIndices(P)
             k = I[N]
-            onrow = (k == 1 && b > 1) || (k == H.nz && b < nb)
-            (onrow && abs(zs - c.loc(H.Z)[I] - top) < 1e-3 * hz) || continue
-            P[I] = nreg + 2(q - 1) + (k == 1 ? 0 : 1)                  # (0-based column: upper side, lower side)
+            ((k == 1 && b > 1) || (k == H.nz && b < nb)) || continue     # (only the nodes on interface rows)
+            q = findlast(t -> abs(zs - Zl[I] - t) < 1e-3 * hz, tops)
+            q === nothing || (P[I] = nreg + 2(q - 1) + (k == 1 ? 0 : 1))  # (0-based column: upper side, lower side)
         end
         return dev(FT.(P))
     end
@@ -144,15 +151,14 @@ end
 "Tables `tab[name][iτ, iz]` of the incoming field at the depths `zt` [m] and delay times `τ0 + (iτ - 1) dτ` (SI; z down)."
 function teleseismic_tables_cv(w, fk::Val{m}, rot, p, L, zt, names, τ0, τ1, dτ, stf, ::Type{T}; fcap=Inf) where {m,T}
     wave = m === :sh ? :sh : w.wave
-    N = nextpow(2, ceil(Int, 2(τ1 - τ0) / dτ))
-    S = rfft([w.amplitude * moment_rate(stf, t, 0.0, w.trise) for t in τ0 .+ (0:N-1) .* dτ])
-    ω = 2π .* (0:N÷2) ./ (N * dτ)
+    N = table_length(L, w, τ0, τ1, dτ)
+    S, ω, ωc, undamp = source_spectrum(w, stf, τ0, N, dτ)
     keep = table_band(S, ω, fcap)
     G = Dict(n => zeros(ComplexF64, length(keep), length(zt)) for n in names)
     for (iq, q) in enumerate(keep)
-        amp, Wl = layer_amplitudes(L, p, wave, ω[q], fk)
+        amp, Wl = layer_amplitudes(L, p, wave, ωc[q], fk)
         for (kz, z) in enumerate(zt)
-            f = layer_field(L, amp, Wl, ω[q], z, fk)
+            f = layer_field(L, amp, Wl, ωc[q], z, fk)
             for n in names
                 v = sum((f[cc] * a for (cc, a) in rot[n]); init=0.0im)
                 G[n][iq, kz] = first(string(n)) == 'V' ? S[q] * v : -S[q] * v
@@ -160,7 +166,7 @@ function teleseismic_tables_cv(w, fk::Val{m}, rot, p, L, zt, names, τ0, τ1, d�
         end
     end
     nτ = ceil(Int, (τ1 - τ0) / dτ) + 2
-    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, 1.0, T), names))
+    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, 1.0, undamp, T), names))
 end
 
 "Is the node (global column ig, jg, mesh row kg) inside the box?  Is it within 4 rows of its bottom (the η corrections)?"

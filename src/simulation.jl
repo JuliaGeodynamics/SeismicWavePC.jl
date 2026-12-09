@@ -221,7 +221,9 @@ function simulate(model::Union{CartData,DistributedModel}, ::Val{mode}, ::Val{in
     planewaves = PlaneWave[s for s in sources if s isa PlaneWave]
     teleseismic = TeleseismicWave[s for s in sources if s isa TeleseismicWave]
     length(teleseismic) <= 1 || error("one TeleseismicWave per simulation")
-    aniso && !(isempty(planewaves) && isempty(teleseismic)) && error("plane waves and teleseismic waves need an isotropic model (for now)")
+    aniso && !isempty(planewaves) && error("plane waves need an isotropic model (for now)")
+    aniso && !isempty(teleseismic) && driver !== nothing &&
+        error("misfit gradients and Born modelling with a TeleseismicWave need an isotropic model on the staggered grid (for now)")
     nused = length(moments) + length(forces) + length(planewaves) + length(teleseismic)
     nused == 0 && error("all sources are outside the model or in the air (vp = vs = 0)")
     nused < length(sources) && me == 0 &&

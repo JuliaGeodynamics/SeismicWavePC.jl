@@ -182,24 +182,30 @@ function grid_fcap(L::AnisoLayers, h)
     return v / 2h
 end
 
+"Slowest vertical wave of the anisotropic layer `j` (S, or P in fluids): for the ringing time of the background (`ring_time`)."
+function slowest_speed(L::AnisoLayers, j)
+    s = sqrt(min(L.C[j][4, 4], L.C[j][5, 5]) / L.rho[j])
+    return s > 0 ? s : sqrt(L.C[j][3, 3] / L.rho[j])
+end
+
 "Tables of the incoming field in anisotropic layers (as `teleseismic_tables_cv`; grid components x, y, z down, SI)."
 function teleseismic_tables_cv(w, L::AnisoLayers, pv, e, zt, names, τ0, τ1, dτ, stf, ::Type{T}; fcap=Inf) where {T}
-    N = nextpow(2, ceil(Int, 2(τ1 - τ0) / dτ))
-    S = rfft([w.amplitude * moment_rate(stf, t, 0.0, w.trise) for t in τ0 .+ (0:N-1) .* dτ])
-    ω = 2π .* (0:N÷2) ./ (N * dτ)
+    N = table_length(L, w, τ0, τ1, dτ)
+    S, ω, ωc, undamp = source_spectrum(w, stf, τ0, N, dτ)
     keep = table_band(S, ω, fcap)
     W = [aniso_layer_waves(L.rho[j], L.C[j], pv, e) for j in eachindex(L.top)]     # (independent of ω)
     comp = (Vx=1, Vy=2, Vz=3, Sxx=4, Syy=5, Szz=6, Syz=7, Sxz=8, Sxy=9)
     G = Dict(n => zeros(ComplexF64, length(keep), length(zt)) for n in names)
-    for (iq, q) in enumerate(keep)
-        amp = aniso_layer_amplitudes(L, W, w.wave, ω[q])
+    Threads.@threads for iq in eachindex(keep)        # (frequencies independent: a global matrix each)
+        q = keep[iq]
+        amp = aniso_layer_amplitudes(L, W, w.wave, ωc[q])
         for (kz, z) in enumerate(zt)
-            f = aniso_layer_field(L, amp, W, ω[q], z)
+            f = aniso_layer_field(L, amp, W, ωc[q], z)
             for n in names
                 G[n][iq, kz] = first(string(n)) == 'V' ? S[q] * f[comp[n]] : -S[q] * f[comp[n]]
             end
         end
     end
     nτ = ceil(Int, (τ1 - τ0) / dτ) + 2
-    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, 1.0, T), names)), W
+    return NamedTuple{names}(map(n -> time_table(G[n], keep, N, nτ, 1.0, undamp, T), names)), W
 end

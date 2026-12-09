@@ -149,6 +149,31 @@ end
     @test_throws ErrorException simulate(CartData(X, Y, Z, merge(hs.fields, (; Qp=fill(100.0, size(X)), Qs=fill(50.0, size(X)))));
                                          dt=0.005, nt=2, sources=w, verbose=false)
     @test_throws ErrorException TeleseismicWave(:love; angle=0.0, box=(1, 2, -1), trise=1.0)
+
+    # a short simulation in a layered background: no reverberation of the tables wraps around to before the arrival (the
+    # field is zero everywhere until the wave reaches the box at t0)
+    layered = CartData(X, Y, Z, (; rho=ifelse.(air, 1.0, 2700.0), vp=ifelse.(air, 0.0, ifelse.(Z .> -3, 3.0, α)),
+                                   vs=ifelse.(air, 0.0, ifelse.(Z .> -3, 1.5, β))))
+    early = Ref(0.0)
+    simulate(layered; dt=0.005, nt=50, sources=TeleseismicWave(:p; angle=30.0, box=(4.0, 20.0, -8.0), trise=1.0, t0=0.3),
+             snapshot_every=10, callback=(W, t) -> (early[] = max(early[], maximum(abs, W.fields.V[1]))), verbose=false)
+    @test early[] < 1e-4 * maximum(az)
+
+    # VTI inside the box (staggered grid): zero Thomsen parameters give the isotropic result; with a VTI inclusion two boxes
+    # with the same corner give the same total field inside both; VTI along the box boundary and gradients are refused
+    zero_aniso = CartData(X, Y, Z, merge(hs.fields, (; epsilon=zeros(size(X)), delta=zeros(size(X)), gamma=zeros(size(X)))))
+    r0 = simulate(zero_aniso; dt=0.005, nt=900, sources=w, stations=st, verbose=false)
+    @test maximum(abs, r0.v .- r.v) < 1e-5 * maximum(abs, r.v)
+    inc = @. ifelse((X - 12) ^ 2 + (Z + 4) ^ 2 < 2^2 && !air, 1.0, 0.0)
+    vti = CartData(X, Y, Z, merge(hs.fields, (; epsilon=0.2 .* inc, delta=0.1 .* inc, gamma=0.1 .* inc)))
+    ra = simulate(vti; dt=0.005, nt=900, sources=w, stations=st, verbose=false)
+    rb = simulate(vti; dt=0.005, nt=900, sources=TeleseismicWave(:p; angle=30.0, box=(4.0, 18.0, -8.0), trise=1.0, t0=0.3),
+                  stations=st, verbose=false)                                     # (the same corner: the same timing)
+    @test maximum(abs, ra.v .- r.v) > 0.05 * maximum(abs, r.v)                       # the inclusion scatters
+    @test maximum(abs, ra.v[:, :, 1:6] .- rb.v[:, :, 1:6]) < 5e-3 * maximum(abs, ra.v)
+    edge = CartData(X, Y, Z, merge(hs.fields, (; epsilon=fill(0.1, size(X)), delta=zeros(size(X)), gamma=zeros(size(X)))))
+    @test_throws ErrorException simulate(edge; dt=0.005, nt=2, sources=w, verbose=false)
+    @test_throws ErrorException misfit_gradient(vti, r; dt=0.005, nt=900, sources=w, stations=st)
 end
 
 @testset "reciprocal Green's functions" begin
