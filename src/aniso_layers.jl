@@ -196,7 +196,8 @@ function teleseismic_tables_cv(w, L::AnisoLayers, pv, e, zt, names, τ0, τ1, d�
     W = [aniso_layer_waves(L.rho[j], L.C[j], pv, e) for j in eachindex(L.top)]     # (independent of ω)
     comp = (Vx=1, Vy=2, Vz=3, Sxx=4, Syy=5, Szz=6, Syz=7, Sxz=8, Sxy=9)
     G = Dict(n => zeros(ComplexF64, length(keep), length(zt)) for n in names)
-    for (iq, q) in enumerate(keep)
+    Threads.@threads for iq in eachindex(keep)        # (frequencies independent: a global matrix each)
+        q = keep[iq]
         amp = aniso_layer_amplitudes(L, W, w.wave, ωc[q])
         for (kz, z) in enumerate(zt)
             f = aniso_layer_field(L, amp, W, ωc[q], z)
