@@ -1158,6 +1158,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             kind === :sv ? (rsv = r) : ang == 20 ? (r20 = r) : (r45 = r)
         end
         dt = r20.t[2] - r20.t[1]
+        # checkpoints: the injection keeps no state but the time, an interrupted run restarts bit for bit
+        f = joinpath(mktempdir(), "ck")
+        @test_throws "interrupted" simulate(m; kw..., sources=wave(:p, 20.0), T=Float64, checkpoint=f, checkpoint_every=50,
+                                            snapshot_every=100, callback=(w, t) -> t > 3 && error("interrupted"))
+        @test simulate(m; kw..., sources=wave(:p, 20.0), T=Float64, checkpoint=f, checkpoint_every=50, restart=true).v == r20.v
         # backazimuth 90°: the mirror image (vx changes sign)
         r90 = simulate(m; kw..., sources=wave(:sv, 20.0; backazimuth=90.0), T=Float64)
         for (a, b) in ((1, 3), (3, 1), (4, 5))
@@ -1241,7 +1246,8 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # errors: SH, the box too close to the sides (sponge) or too narrow, Q, a fluid or topography along the box boundary,
         # two waves
         ekw = (; grid=:curvilinear, sbp=:staggered, absorber=:cerjan, dt=0.01, tmax=0.05, verbose=false)
-        @test_throws "not SH in 2D" simulate(m; ekw..., sources=TeleseismicWave(:sh; angle=20.0, box=(-8.0, 8.0, -12.0), trise=2.0))
+        @test_throws "P-SV only" simulate(m; ekw..., sources=TeleseismicWave(:sh; angle=20.0, box=(-8.0, 8.0, -12.0), trise=2.0))
+        @test_throws "not SH in 2D" simulate(m; ekw..., wave=:sh, sources=TeleseismicWave(:sh; angle=20.0, box=(-8.0, 8.0, -12.0), trise=2.0))
         @test_throws "nodes from the sides" simulate(m; ekw..., sources=TeleseismicWave(:p; angle=20.0, box=(-15.0, 8.0, -12.0), trise=2.0))
         @test_throws "wider" simulate(m; ekw..., sources=TeleseismicWave(:p; angle=20.0, box=(-1.0, 1.0, -12.0), trise=2.0))
         @test_throws "nodes from the bottom" simulate(m; ekw..., sources=TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -22.0), trise=2.0))
@@ -1459,6 +1465,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # Float32, the first 5 s (measured: 3e-7)
         r32 = simulate(m; kw..., tmax=nothing, nt=115, sources=wave(:p, 20.0), dt, T=Float32)
         @test norm(r32.v - rp.v[1:115, :, :]) / norm(rp.v[1:115, :, :]) < 1e-5
+        # checkpoints: an interrupted run restarts bit for bit
+        f = joinpath(mktempdir(), "ck")
+        ckw = (; kw..., tmax=nothing, nt=115, sources=wave(:p, 20.0), dt, T=Float32, checkpoint=f, checkpoint_every=20)
+        @test_throws "interrupted" simulate(m; ckw..., snapshot_every=30, callback=(w, t) -> t > 2.5 && error("interrupted"))
+        @test simulate(m; ckw..., restart=true).v == r32.v
         # invariant in y: the 2D solver on the same x-z mesh (backazimuth 90°; measured: 1.6e-3, 1.5e-3 of the peak, the field
         # scattered from the sides of the box in y); vy zero
         m2 = (me = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0, x -> -3.0]; dz=0.5, bottom=-16, sbp=:staggered); addfield(me, layered(me)))
