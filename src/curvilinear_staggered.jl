@@ -22,9 +22,11 @@
 # C̄55 = Σ_adjacent cells (J/4) Ĉ55 / W the J-weighted mean of the cells around a vertex. Both terms are ≥ 0 (Ĉ positive
 # definite; Jensen's inequality for the second), so the scheme stays energy stable. Its gradient: the normal stresses of the
 # cells with Ĉ, and σxz at a vertex = C̄55 γ + (the cross terms Ĉ55(ε_n) + (Ĉ - Ĉ55)(Πγ) of the adjacent cells, J/4-weighted,
-# / W). Without tilt the cross terms vanish and Πᵀ Ĉ55 Π cancels: the VTI scheme. Attenuation: the same operator with the
-# moduli times τ (Zener body: σ̇ = Y + (1 + d₂) F + memory(F), Y with the moduli, F with the moduli × τp or τs; the memory
-# variables are linear in F).
+# / W). In a cell without coupling (Ĉ15 = Ĉ35 = 0, e.g. no tilt) the cross terms vanish and its Ĉ55 (Πγ)² cancels: a vertex
+# with only such cells around may take any C̄55 ≥ 0, and takes C55 of the VTI form (the harmonic mean at an interface row),
+# so that tilt = 0 is the VTI scheme exactly. (Tilted cells on both sides of an interface row keep the arithmetic mean there.)
+# Attenuation: the same operator with the moduli times τ (Zener body: σ̇ = Y + (1 + d₂) F + memory(F), Y with the moduli, F
+# with the moduli × τp or τs; the memory variables are linear in F).
 
 # ------------------------------------------------------------------ 1D staggered stencils (n vertices, n - 1 cells; g(q): value at q)
 
@@ -573,16 +575,23 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     # the device arrays: per kernel what it reads (Metal: 4 kB of arguments)
     metric = (; Ac=loc(Ac), Bc=loc(Bc), Cc=loc(Cc), Av=loc(Av), Bv=loc(Bv), Cv=loc(Cv))
     vti = (; wx=loc(wxc), wz=loc(wzc), s13=loc(s13c), tp=attenuation ? loc(tpc) : nothing, ts=attenuation ? loc(tsc) : nothing)
-    Gs = merge(metric, vti, (; muv=loc(muv), tsv=attenuation ? loc((dn(10) .+ up(10)) ./ 2) : nothing))
+    tsv = (dn(10) .+ up(10)) ./ 2
+    Gs = merge(metric, vti, (; muv=loc(muv), tsv=attenuation ? loc(tsv) : nothing))
     z(s...) = KernelAbstractions.zeros(backend, FT, s...)
     if tti
-        # the rotated C55 of the cells (the parts relaxing with Qp and Qs), their J-weighted means at the vertices (C̄55)
+        # the rotated C55 of the cells (the parts relaxing with Qp and Qs), their J-weighted means at the vertices (C̄55). A
+        # vertex whose cells all have no tilt coupling (Ĉ15 = Ĉ35 = 0, e.g. no tilt) takes C55 of the VTI form: there the
+        # Ĉ55 (Πγ)² of the cells cancels, any C̄55 ≥ 0 keeps the energy form, and tilt = 0 is the VTI scheme exactly
         θc = cellv(12)
         K = [ss_tti2(sincos(θc[I])..., wxc[I], wzc[I], s13c[I], mu55c[I], 0.0, 0.0, 1.0) for I in CartesianIndices(θc)]
         Kp, Ks = [k[1][3] for k in K], [k[2][3] for k in K]
+        coupled = [any(!iszero, (P[1], P[2], S[1], S[2])) for (P, S) in K]
+        vti_form(i, k) = !any(coupled[a, b] for (a, b) in adj(i, k))
         J4 = Jc ./ 4
-        C55 = [sum(J4[a, b] * (Kp[a, b] + Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k] for i in 1:nx, k in 1:nz]
-        C55t = [sum(J4[a, b] * (tpc[a, b] * Kp[a, b] + tsc[a, b] * Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k] for i in 1:nx, k in 1:nz]
+        C55 = [vti_form(i, k) ? muv[i, k] : sum(J4[a, b] * (Kp[a, b] + Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k]
+               for i in 1:nx, k in 1:nz]
+        C55t = [vti_form(i, k) ? tsv[i, k] * muv[i, k] :
+                sum(J4[a, b] * (tpc[a, b] * Kp[a, b] + tsc[a, b] * Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k] for i in 1:nx, k in 1:nz]
         Gt = merge(vti, (; mu=loc(mu55c), tilt=loc(θc), Kp=loc(Kp), Ks=loc(Ks), J4=loc(J4)))
         Gv = (; C55=loc(C55), C55t=attenuation ? loc(C55t) : nothing, iWv=loc(1 ./ Wv))
         tfields = merge((; Exx=z(nx - 1, nz - 1), Ezz=z(nx - 1, nz - 1), Exz=z(nx, nz), Yxz=z(nx - 1, nz - 1)),

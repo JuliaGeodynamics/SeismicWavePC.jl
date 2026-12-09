@@ -7,7 +7,8 @@
 #   Gx = ∂η vx on the y-edges, Gy = ∂η vy on the x-edges, Gz = ∂η vz in the cells.
 # W: the cell volumes J = x_ξ y_ψ z_η, the dual volumes elsewhere (the adjacent cells / 2 per node direction). TTI: the
 # cells see the full strain (the shear strains averaged from their 4 edges of each kind), the edges add C̄ γ with C̄ the
-# J-weighted mean of the rotated diagonal shear modulus of their 4 cells (energy stable, see curvilinear_staggered.jl).
+# J-weighted mean of the rotated diagonal shear modulus of their 4 cells, or the modulus of the VTI form where none of them
+# couples that shear component to the others (energy stable, see curvilinear_staggered.jl).
 
 # ------------------------------------------------------------------ stiffness (VTI form; TTI rotated)
 
@@ -494,30 +495,34 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     if tti
         θc, φc = mat(13, tc), mat(14, tc)
         # the rotated diagonal shear moduli (yz, xz, xy) of the cells, split into the parts relaxing with Qp and Qs
+        # (`coupled[c]`: the shear strain c couples to the other components in the cell)
         unit(c) = ntuple(q -> q == 3 + c ? 1.0 : 0.0, 6)
         Kp, Ks = ntuple(_ -> zeros(dc), 3), ntuple(_ -> zeros(dc), 3)
+        coupled = ntuple(_ -> falses(dc), 3)
         for I in CartesianIndices(θc), c in 1:3
             P, S = ss_tti3(θc[I], φc[I], wxc[I], wzc[I], s13c[I], mu55c[I], mu66c[I], unit(c))
             Kp[c][I], Ks[c][I] = P[3+c], S[3+c]
+            coupled[c][I] = any(q -> q != 3 + c && !(iszero(P[q]) && iszero(S[q])), 1:6)
         end
         J4 = Jc ./ 4
-        "the J-weighted mean over the adjacent cells of the edges of kind t (component c)"
-        function cbar(t, c, w)
+        "the J-weighted mean over the adjacent cells of the edges of kind t (component c); edges whose cells all have no
+        coupling of c (e.g. no tilt) take `m0` (the modulus of the VTI form: see curvilinear_staggered.jl)"
+        function cbar(t, c, w, m0)
             A = zeros(dims(t))
             W = dual(t)
             for I in CartesianIndices(A)
                 i, j, k = Tuple(I)
                 r(cc, p, n) = cc ? (p:p) : (max(p - 1, 1):min(p, n - 1))
-                A[I] = sum(J4[a, b, q] * w(a, b, q) for a in r(t[1], i, nx), b in r(t[2], j, ny), q in r(t[3], k, nz)) / W[I]
+                cs = ((a, b, q) for a in r(t[1], i, nx), b in r(t[2], j, ny), q in r(t[3], k, nz))
+                A[I] = any(a -> coupled[c][a...], cs) ? sum(J4[a...] * w(a...) for a in cs) / W[I] : m0[I]
             end
             return A
         end
-        Cb(t, c) = cbar(t, c, (a, b, q) -> Kp[c][a, b, q] + Ks[c][a, b, q])
-        Cbt(t, c) = cbar(t, c, (a, b, q) -> tpc[a, b, q] * Kp[c][a, b, q] + tsc[a, b, q] * Ks[c][a, b, q])
+        Cb(t, c, m0) = cbar(t, c, (a, b, q) -> Kp[c][a, b, q] + Ks[c][a, b, q], m0)
+        Cbt(t, c, m0, τ) = attenuation ? loc(cbar(t, c, (a, b, q) -> tpc[a, b, q] * Kp[c][a, b, q] + tsc[a, b, q] * Ks[c][a, b, q], τ .* m0)) : nothing
         Gt = merge(vti, (; mu=loc(mu55c), tilt=loc(θc), azim=loc(φc), Kp=map(loc, Kp), Ks=map(loc, Ks), J4=loc(J4)))
-        Ge = (; C44=loc(Cb(tx, 1)), C55=loc(Cb(ty, 2)), C66=loc(Cb(tz, 3)), C44t=attenuation ? loc(Cbt(tx, 1)) : nothing,
-              C55t=attenuation ? loc(Cbt(ty, 2)) : nothing, C66t=attenuation ? loc(Cbt(tz, 3)) : nothing,
-              iWx=loc(1 ./ Wx), iWy=loc(1 ./ Wy), iWz=loc(1 ./ Wz))
+        Ge = (; C44=loc(Cb(tx, 1, mux)), C55=loc(Cb(ty, 2, muy)), C66=loc(Cb(tz, 3, muz)), C44t=Cbt(tx, 1, mux, tsx),
+              C55t=Cbt(ty, 2, muy, tsy), C66t=Cbt(tz, 3, muz, tsz), iWx=loc(1 ./ Wx), iWy=loc(1 ./ Wy), iWz=loc(1 ./ Wz))
         tfields = merge((; Exx=z(dc...), Eyy=z(dc...), Ezz=z(dc...), Eyz=z(dims(tx)...), Exz=z(dims(ty)...), Exy=z(dims(tz)...),
                            Yyz=z(dc...), Yxz=z(dc...), Yxy=z(dc...)), attenuation ? (; Hyz=z(dc...), Hxz=z(dc...), Hxy=z(dc...)) : (;))
     else

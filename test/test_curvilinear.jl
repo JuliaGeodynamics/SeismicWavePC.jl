@@ -937,11 +937,29 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         ani(mesh; tilt=nothing) = (o = ones(size(mesh.z.val)); m = addfield(lay(mesh), map(v -> v .* o, th));
                                    tilt === nothing ? m : addfield(m, (; tilt=tilt .+ 0 .* o)))
         tl(mesh) = addfield(ani(mesh), (; tilt=30 .+ mesh.x.val))
-        O = SW.ssbp_operators(tl(curvilinear_mesh(range(-10, 10, length=41), [hill, mh]; dz=0.5, bottom=-12, sbp=:staggered)); absorber=:none)
-        @test O.tti
-        u, v = map(V -> randn(size(V)), O.vel), map(V -> randn(size(V)), O.vel)
-        @test ip(u, K(v)) ≈ ip(K(u), v) rtol = 1e-12
-        @test ip(v, K(v)) < 0
+        # (also tilted and untilted cells side by side: the untilted vertices take C55 of the VTI form)
+        tmix(mesh) = addfield(ani(mesh), (; tilt=ifelse.(mesh.x.val .> 0, 30 .+ mesh.x.val, 0.0)))
+        for mk in (tl, tmix)
+            O = SW.ssbp_operators(mk(curvilinear_mesh(range(-10, 10, length=41), [hill, mh]; dz=0.5, bottom=-12, sbp=:staggered)); absorber=:none)
+            @test O.tti
+            u, v = map(V -> randn(size(V)), O.vel), map(V -> randn(size(V)), O.vel)
+            @test ip(u, K(v)) ≈ ip(K(u), v) rtol = 1e-12
+            @test ip(v, K(v)) < 0
+        end
+        # tilt 0 (also with ε = δ = γ = 0) is the isotropic scheme: topography, an interface row with different spacing above
+        # and below, Q
+        imesh = curvilinear_mesh(range(-10, 10, length=41), [hill, mh]; dz=(0.25, 0.5), bottom=-12, sbp=:staggered)
+        zf = zeros(size(imesh.z.val))
+        ilow = imesh.z.val .< mh.(imesh.x.val) .- 1e-9
+        ilay(f) = addfield(imesh, merge((; rho=ifelse.(ilow, 2900.0, 2600.0), vp=ifelse.(ilow, 6.5, 5.5), vs=ifelse.(ilow, 3.75, 3.2)), f))
+        irun(f; dt=nothing) = simulate(ilay(f); grid=:curvilinear, sbp=:staggered, dt, tmax=3.0, T=Float64, verbose=false, stations=st,
+                           sources=ForceSource(1.0, 0.0, -5.0; fz=1e15, trise=0.5), check_resolution=false)
+        for q in ((;), (; Qp=fill(100.0, size(zf)), Qs=fill(50.0, size(zf))))
+            r = irun(q)
+            ri, dt = r.v, r.t[2] - r.t[1]
+            r1, r2 = irun(merge(q, (; tilt=zf)); dt).v, irun(merge(q, (; epsilon=zf, delta=zf, gamma=zf, tilt=zf)); dt).v
+            @test isempty(q) ? r1 == ri && r2 == ri : (isapprox(r1, ri; rtol=1e-12) && isapprox(r2, ri; rtol=1e-12))
+        end
         hm = (; rho=2500.0, vp=4.0, vs=2.3, epsilon=0.25, delta=0.1, gamma=0.2, Qp=80.0, Qs=40.0)
         hmesh = curvilinear_mesh(range(-6, 6, length=61), [x -> 0.0]; dz=0.2, bottom=-12, sbp=:staggered)
         x0, z0 = hmesh.x.val[31, 1, 31], hmesh.z.val[31, 1, 31]
@@ -1109,13 +1127,15 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             fl = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o)
             kind === :iso || (fl = merge(fl, (; epsilon=ifelse.(low, 0.1, 0.2), delta=0.08 .* o, gamma=0.12 .* o)))
             kind === :tti && (fl = merge(fl, (; tilt=30 .+ 2 .* X, azimuth=40 .+ 3 .* Y)))
+            kind === :mix && (fl = merge(fl, (; tilt=ifelse.(X .> 0, 30 .+ 2 .* X, 0.0), azimuth=40 .+ 3 .* Y)))
             return addfield(mesh, fl)
         end
-        # energy form: v -> M⁻¹ 𝔅ᵀ W C 𝔅 v self-adjoint and negative definite (topography, an interface; isotropic, TTI)
+        # energy form: v -> M⁻¹ 𝔅ᵀ W C 𝔅 v self-adjoint and negative definite (topography, an interface; isotropic, TTI, tilted
+        # and untilted cells side by side)
         small = curvilinear_mesh(range(-6, 6, length=13), range(-5, 5, length=11), [topo3, moho3]; dz=1.0, bottom=-10, sbp=:staggered)
-        for kind in (:iso, :tti)
+        for kind in (:iso, :tti, :mix)
             O = SW.ssbp3_operators(model3(small, kind); absorber=:none)
-            @test O.tti == (kind === :tti) && length(O.rows) == 1
+            @test O.tti == (kind !== :iso) && length(O.rows) == 1
             function K3(v)
                 foreach(copyto!, O.vel, v)
                 foreach(S -> fill!(S, 0), O.str)
@@ -1129,6 +1149,21 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             u, v = map(V -> randn(size(V)), O.vel), map(V -> randn(size(V)), O.vel)
             @test ip3(u, K3(v)) ≈ ip3(K3(u), v) rtol = 1e-12
             @test ip3(v, K3(v)) < 0
+        end
+        # tilt 0 (also with ε = δ = γ = 0) is the isotropic scheme: topography, an interface row with different spacing above
+        # and below, Q
+        imesh = curvilinear_mesh(range(-6, 6, length=13), range(-5, 5, length=11), [topo3, (x, y) -> -4.0]; dz=(0.5, 1.0), bottom=-10, sbp=:staggered)
+        zf = zeros(size(imesh.z.val))
+        ilow = imesh.z.val .< -4.0 - 1e-9
+        ilay(f) = addfield(imesh, merge((; rho=ifelse.(ilow, 2900.0, 2600.0), vp=ifelse.(ilow, 6.5, 5.5), vs=ifelse.(ilow, 3.75, 3.2)), f))
+        irun(f; dt=nothing) = simulate(ilay(f); sbp=:staggered, dt, tmax=3.0, T=Float64, verbose=false, check_resolution=false,
+                           stations=[Station("a", 2.0, 1.0, 0.0; surface=true), Station("b", -1.0, 0.0, -6.0)],
+                           sources=ForceSource(0.5, 0.5, -5.0; fz=1e15, trise=1.0))
+        for q in ((;), (; Qp=fill(100.0, size(zf)), Qs=fill(50.0, size(zf))))
+            r = irun(q)
+            ri, dt = r.v, r.t[2] - r.t[1]
+            r1, r2 = irun(merge(q, (; tilt=zf)); dt).v, irun(merge(q, (; tilt=zf, azimuth=zf, epsilon=zf, delta=zf, gamma=zf)); dt).v
+            @test isempty(q) ? r1 == ri && r2 == ri : (isapprox(r1, ri; rtol=1e-12) && isapprox(r2, ri; rtol=1e-12))
         end
         # TTI: tilt 0 with any azimuth = VTI, the axis along y = VTI with y and z swapped (homogeneous, equal spacing)
         th = (; rho=2500.0, vp=4.0, vs=2.3, epsilon=0.25, delta=0.1, gamma=0.2, Qp=80.0, Qs=40.0)

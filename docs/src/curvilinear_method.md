@@ -68,8 +68,12 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV) and 3D:
   C̄ γ, where C̄ is the J-weighted mean of the rotated diagonal shear modulus Ĉ_ss of its cells, and gets the remaining cross
   terms of its cells back through Πᵀ. The stored energy is then
   ½ Σ_cells J (ε_n, Πγ)ᵀ Ĉ (ε_n, Πγ) + ½ Σ_s (Σ_edges W C̄ γ² − Σ_cells J Ĉ_ss (Πγ)²): the first sum is positive because Ĉ
-  is positive definite, the second by Jensen's inequality. So the scheme stays energy stable for any tilt, and without tilt
-  it reduces exactly to the VTI scheme. Attenuation uses the same operator with the moduli times τ (generalized Zener body).
+  is positive definite, the second by Jensen's inequality. So the scheme stays energy stable for any tilt. In a cell
+  without coupling (no tilt) the cross terms vanish and Ĉ_ss (Πγ)² cancels, so an edge whose cells are all of that kind
+  may take any C̄ ≥ 0: it takes the modulus of the VTI form (the weighted harmonic mean at an interface row), and a tilt of
+  zero is exactly the VTI scheme. Where tilted cells lie on both sides of an interface row, C̄ there is their arithmetic
+  mean, not the harmonic one: a limitation for tilted layers that meet at an interface row (the arithmetic mean at an
+  interface row of untilted layers changes the results by 2 % at 200 m, 1 % at 100 m). Attenuation uses the same operator with the moduli times τ (generalized Zener body).
 - **Teleseismic waves** (2D P-SV). A `TeleseismicWave` is injected with the total-field / scattered-field method of the
   collocated solver, with the same exact layered background. With χ = 1 for the unknowns in the box, the stored field
   q = u − (1 − χ) f (f: the incoming field) only adds source terms to the updates, dt M⁻¹(−𝔅ᵀ W)[(χ_t − χ_s) σ_inc] and
