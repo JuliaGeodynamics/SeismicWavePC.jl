@@ -578,20 +578,35 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     F = merge((; Vx=z(nx, nz - 1), Vz=z(nx - 1, nz), Sxx=z(nx - 1, nz - 1), Szz=z(nx - 1, nz - 1), Sxz=z(nx, nz),
                  gx=z(nx, nz), gz=z(nx - 1, nz - 1), Qx=z(nx, nz), Qz=z(nx - 1, nz - 1)), mem, tfields)
     vel, str = (F.Vx, F.Vz), (F.Sxx, F.Szz, F.Sxz)
-    nd, ndc = (nx, nz), (nx - 1, nz - 1)
-    function momentum!(dtT, damp)
-        foreach_cell!(backend, ssbp_q!, (F, Gq), (0, 0), nd)
-        foreach_cell!(backend, ssbp_momentum!, (F, Gm, dtT, damp), (0, 0), nd)
+    nd = (nx, nz)
+    G = (; tti, Gq, Gm, Gs, metric, Gt, Gv)
+    momentum!(dtT, damp) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
+    stress!(vc, dtT) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, nothing)
+    return (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Grec, Gq, Gm, metric, Gt, Gv, vel, str, momentum!, stress!, iMx,
+            iMz, Jc, Wv, dev, loc, z)
+end
+
+# The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of
+# `ssbp_operators`: on the whole grid (`R = nothing`) or on vertex ranges `R = ((lo, ndr), …)` (not overlapping).
+"Launch `f(args..., i, k)` on the vertices (`cells`: the cells) of the grid of `nd` vertices, or of the ranges `R`."
+ssbp_launch!(backend, f, args, nd, ::Nothing, cells) = foreach_cell!(backend, f, args, map(zero, nd), cells ? nd .- 1 : nd)
+function ssbp_launch!(backend, f, args, nd, R::Tuple, cells)
+    regions = map(((lo, ndr),) -> (lo, cells ? max.(min.(ndr, nd .- 1 .- lo), 0) : ndr, last(args)), R)
+    foreach_region!(backend, f, Base.front(args), regions)
+end
+"v += dt M⁻¹(-𝔅ᵀ W σ) (`damp`: with the impedance terms)."
+function ssbp_momentum_on!(backend, F, G, dtT, damp, nd, R)
+    ssbp_launch!(backend, ssbp_q!, (F, G.Gq), nd, R, false)
+    ssbp_launch!(backend, ssbp_momentum!, (F, G.Gm, dtT, damp), nd, R, false)
+end
+"σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
+function ssbp_stress_on!(backend, F, G, vc, dtT, nd, R)
+    ssbp_launch!(backend, ssbp_grad!, (F,), nd, R, false)
+    if G.tti
+        ssbp_launch!(backend, ssbp_strain!, (F, G.metric), nd, R, false)
+        ssbp_launch!(backend, ssbp_tti_cells!, (F, G.Gt, vc, dtT), nd, R, true)
+        ssbp_launch!(backend, ssbp_tti_vertices!, (F, G.Gv, vc, dtT), nd, R, false)
+    else
+        ssbp_launch!(backend, ssbp_stress!, (F, G.Gs, vc, dtT), nd, R, false)
     end
-    function stress!(vc, dtT)
-        foreach_cell!(backend, ssbp_grad!, (F,), (0, 0), nd)
-        if tti
-            foreach_cell!(backend, ssbp_strain!, (F, metric), (0, 0), nd)
-            foreach_cell!(backend, ssbp_tti_cells!, (F, Gt, vc, dtT), (0, 0), ndc)
-            foreach_cell!(backend, ssbp_tti_vertices!, (F, Gv, vc, dtT), (0, 0), nd)
-        else
-            foreach_cell!(backend, ssbp_stress!, (F, Gs, vc, dtT), (0, 0), nd)
-        end
-    end
-    return (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Grec, Gq, Gm, metric, Gt, Gv, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z)
 end
