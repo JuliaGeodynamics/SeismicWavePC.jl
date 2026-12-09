@@ -194,15 +194,9 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
             foreach_cell!(backend, sssh_stress!, (F, Gs, vc, dtT), (0, 0), nd)
         end
     end
-    function velocity_field()
-        r(A) = reshape(Float64.(A), nx, 1, nz)
-        v = r(Array(F.Vy))
-        Xg = [gx[i] / 1e3 for i in 1:nx, _ in 1:1, _ in 1:nz]
-        return CartData(Xg, zero(Xg), r(Zw), (; V=(zero(v), v, zero(v))))
-    end
     tyz, txy = (false, true), (true, false)
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
-            grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy), velocity_field,
+            grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
             pml=nothing, pml_setup! = nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str,
             momentum!, stress!, iMy, Jc, Wv, dev, loc, z)
 end

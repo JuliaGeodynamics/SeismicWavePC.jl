@@ -279,6 +279,54 @@ end
 "SH: εyz = σyz/(2 C44), εxy = σxy/(2 C66)."
 @inline ss_strain_sh(σ, g) = (iszero(g[1]) ? g[1] : σ[1] / (2g[1]), iszero(g[2]) ? g[2] : σ[2] / (2g[2]))
 
+# The wavefield at the nodes (callbacks, ParaView snapshots, `result.wavefield`): one `CartData` built at the setup and
+# refilled at every frame (the host copies of the velocities, then the node values), without allocations.
+"""
+The value of the staggered component `A` (kind `t`: per axis whether its points lie between two nodes) at the node `I`, in
+Float64: along each such axis the mean of the two points around the node, linear extrapolation at the ends (the last axis
+outermost).
+"""
+@inline ss_node(A, t, I, ::Val{0}) = @inbounds Float64(A[I...])
+@inline function ss_node(A, t, I, ::Val{d}) where {d}
+    g(j) = ss_node(A, t, Base.setindex(I, j, d), Val(d - 1))
+    t[d] || return g(I[d])
+    m, j = size(A, d), I[d]                          # (m points, m + 1 nodes)
+    return j == 1 ? 1.5g(1) - 0.5g(2) : j == m + 1 ? 1.5g(m) - 0.5g(m - 1) : (g(j - 1) + g(j)) / 2
+end
+"The node `I` of `out` from the staggered component `A` of kind `t` (`foreach_cell!`)."
+@inline Base.@propagate_inbounds ss_node!(out, A, t, I::Vararg{Int,N}) where {N} = (out[I...] = ss_node(A, t, I, Val(N)); nothing)
+
+"""
+    W = ssbp_wavefield(O, backend)
+
+The wavefield of the operators `O` at the nodes: `W.data`, a `CartData` with the field `V` (three components, m/s), and
+the buffers to refill it (`ssbp_wavefield!`): the velocity fields `vel`, their host copies (`host`; on the CPU the fields
+themselves) and the components of `V` shaped as the grid (`nodes`; `O.fcol`: the component of each velocity field).
+"""
+function ssbp_wavefield(O, backend)
+    (; N, vel, velk, fcol, gax, Zw) = O
+    sz = N == 3 ? size(Zw) : (size(Zw, 1), 1, size(Zw, 2))
+    V = ntuple(_ -> zeros(sz), 3)
+    X = [gax[1][I[1]] / 1e3 for I in CartesianIndices(sz)]
+    Y = N == 3 ? [gax[2][I[2]] / 1e3 for I in CartesianIndices(sz)] : zeros(sz)
+    data = CartData(X, Y, reshape(Float64.(Zw), sz), (; V))
+    host = backend isa CPU ? nothing : map(A -> Array(A), vel)
+    return (; data, vel, host, nodes=map(c -> reshape(V[c], size(Zw)), fcol), kinds=velk)
+end
+"""
+    ssbp_wavefield!(W)
+
+Refill `W.data` (`ssbp_wavefield`) with the current velocities and return it. The same `CartData` at every frame: valid
+until the next one (copy what you keep).
+"""
+function ssbp_wavefield!(W)
+    src = W.host === nothing ? W.vel : map(copyto!, W.host, W.vel)
+    foreach((out, A, t) -> foreach_cell!(CPU(), ss_node!, (out, A, t), map(zero, size(out)), size(out)), W.nodes, src, W.kinds)
+    return W.data
+end
+"A copy of the wavefield `W.data` (the result of a simulation)."
+ssbp_wavefield_copy(W) = (d = ssbp_wavefield!(W); CartData(d.x.val, d.y.val, d.z.val, (; V=map(copy, d.fields.V))))
+
 """
 The time step of the staggered SBP solvers: 90 % of the leapfrog limit 2/√λ, λ the largest eigenvalue of
 v -> M⁻¹ 𝔅ᵀ W C 𝔅 v (power iteration from a random start; the fields are zero afterwards).
@@ -454,6 +502,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
     nrec = cld(nt, record_every)
     rec = O.z(nrec, 2nv + 2ns, nst)
     acc, prev = O.z(nv, nst), O.z(nv, nst)
+    WF = ssbp_wavefield(O, backend)
     movie = (snapshot_every > 0 && callback === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
         @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
@@ -479,7 +528,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
         sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[2])
         mt.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(Wm, it), -one(FT)))
         if snapshot_every > 0 && n % snapshot_every == 0
-            data = O.velocity_field()
+            data = ssbp_wavefield!(WF)
             callback === nothing ? (movie = write_paraview(data, "wavefield_$(lpad(n, 6, '0'))"; directory=snapshot_dir, pvd=movie,
                                                             time=tbeg + n * dt, verbose=false)) : callback(data, tbeg + n * dt)
         end
@@ -496,7 +545,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
     traces = Float64.(Array(rec))
     return Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:nv, :], traces[:, nv+1:2nv, :],
                        traces[:, 2nv+1:2nv+ns, :], traces[:, 2nv+ns+1:2nv+2ns, :], collect(stations), O.vnames, O.snames,
-                       wavefield ? O.velocity_field() : nothing)
+                       wavefield ? ssbp_wavefield_copy(WF) : nothing)
 end
 
 """
@@ -674,20 +723,10 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     G = (; tti, Gq, Gm, Gs, metric, Gt, Gv)
     momentum!(dtT, damp) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
     stress!(vc, dtT) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, nothing)
-    # the velocity at the nodes (linear inter- and extrapolation of the staggered components)
-    function velocity_field()
-        vx, vz = Array(F.Vx), Array(F.Vz)
-        ex(A, j, m) = j == 1 ? 1.5A(1) - 0.5A(2) : j == m + 1 ? 1.5A(m) - 0.5A(m - 1) : (A(j - 1) + A(j)) / 2
-        v1 = [ex(c -> vx[i, c], k, nz - 1) for i in 1:nx, k in 1:nz]
-        v2 = [ex(c -> vz[c, k], i, nx - 1) for i in 1:nx, k in 1:nz]
-        r(A) = reshape(Float64.(A), nx, 1, nz)
-        Xg = [gx[i] / 1e3 for i in 1:nx, _ in 1:1, _ in 1:nz]
-        return CartData(Xg, zero(Xg), r(Zw), (; V=(r(v1), zero(r(v1)), r(v2))))
-    end
     tc, tv = (true, true), (false, false)
     layout = (; N=2, gax=(gx,), velk=((false, true), (true, false)), strk=(tc, tc, tv), fcol=(1, 3), iM=(iMx, iMz), mcol=(1, 3, 5),
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
-              snames=(:xx, :zz, :xz), velocity_field, pml=nothing, pml_setup! = nothing)
+              snames=(:xx, :zz, :xz), pml=nothing, pml_setup! = nothing)
     return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv,
                           dev, loc, z))
 end

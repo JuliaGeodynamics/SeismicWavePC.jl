@@ -26,7 +26,8 @@ For an explosion in a homogeneous medium the curl is zero to round-off and the d
 - `snapshot_every = 100`: writes the velocity field to `snapshot_dir` as a ParaView movie (`wavefield.pvd`).
 - `callback = (wavefield, t) -> …`: called every `snapshot_every` steps with the wavefield as a `CartData` (field `V`),
   instead of writing files, e.g. to plot the waves while the simulation runs (see [Getting started](@ref) and the movies in
-  [Examples](examples.md)).
+  [Examples](examples.md)). With `sbp = :staggered` it is the same `CartData` at every call, refilled in place (no
+  allocations): valid until the next call, so copy what you keep (`copy(w.fields.V[1])`).
 - `snapshots = Snapshots(xy=-5.0, xz=0.0, fs=true, quantities=(:v, :u, :ps))`: planes (horizontal, vertical, free surface,
   ocean bottom) in OpenSWPC's netCDF format, including peak ground velocity maps (needs `using NCDatasets`).
   On several MPI processes, process 0 collects every plane and writes the files. With `pieces = true` every process writes

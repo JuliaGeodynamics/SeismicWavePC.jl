@@ -475,18 +475,9 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     G = (; tti, Gq, Gm, Gs, metricG, Gt, Ge)
     momentum!(dtT, damp) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
     stress!(vc, dtT) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, nothing)
-    function velocity_field()
-        ex(A, j, m) = j == 1 ? 1.5A(1) - 0.5A(2) : j == m + 1 ? 1.5A(m) - 0.5A(m - 1) : (A(j - 1) + A(j)) / 2
-        vx, vy, vz = Array(F.Vx), Array(F.Vy), Array(F.Vz)
-        v1 = [ex(c -> ex(b -> vx[i, b, c], j, ny - 1), k, nz - 1) for i in 1:nx, j in 1:ny, k in 1:nz]
-        v2 = [ex(c -> ex(a -> vy[a, j, c], i, nx - 1), k, nz - 1) for i in 1:nx, j in 1:ny, k in 1:nz]
-        v3 = [ex(b -> ex(a -> vz[a, b, k], i, nx - 1), j, ny - 1) for i in 1:nx, j in 1:ny, k in 1:nz]
-        Xg, Yg = [gx[i] / 1e3 for i in 1:nx, _ in 1:ny, _ in 1:nz], [gy[j] / 1e3 for _ in 1:nx, j in 1:ny, _ in 1:nz]
-        return CartData(Xg, Yg, copy(Zw), (; V=(Float64.(v1), Float64.(v2), Float64.(v3))))
-    end
     layout = (; N=3, gax=(gx, gy), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
-              rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), velocity_field, pml=nothing, pml_setup! = nothing)
+              rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), pml=nothing, pml_setup! = nothing)
     return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, momentum!,
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, dev, loc, z))
 end

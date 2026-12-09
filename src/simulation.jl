@@ -123,7 +123,8 @@ Keyword arguments
 - `snapshots = nothing`: [`Snapshots`](@ref) of planes as netCDF files (OpenSWPC format; needs `using NCDatasets`), written
   every `snapshot_every` steps into `snapshot_dir` instead of the ParaView files.
 - `callback = nothing`: a function `callback(wavefield::CartData, t)` that is called every `snapshot_every` steps (on rank 0)
-  instead of writing ParaView files, e.g. to plot the wavefield while the simulation runs. `wavefield` has the field `V` [m/s].
+  instead of writing ParaView files, e.g. to plot the wavefield while the simulation runs. `wavefield` has the field `V` [m/s]
+  (`sbp = :staggered`: the same `CartData` at every call, refilled in place; copy what you keep).
 - `checkpoint = nothing`: file name (without extension) for checkpoints, written every `checkpoint_every` steps (one file per
   MPI rank); with `restart = true` the simulation continues from the last checkpoint. Snapshots before it are not rewritten.
 - `backend = CPU()`: KernelAbstractions backend, e.g. `CUDABackend()`, `ROCBackend()`, `MetalBackend()`.

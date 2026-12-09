@@ -168,3 +168,37 @@ end
         end
     end
 end
+
+# The staggered SBP solver (sbp = :staggered): the wavefield for callbacks without allocations, against the linear inter-
+# and extrapolation of the staggered components to the nodes
+# (behind a function barrier, as above)
+wavefield_allocated(W) = (SeismicWavePC.ssbp_wavefield!(W); @allocated SeismicWavePC.ssbp_wavefield!(W))
+@testset "staggered SBP: the wavefield" begin
+    SW = SeismicWavePC
+    CPU = SW.KernelAbstractions.CPU
+    mesh = curvilinear_mesh(range(-5, 5, length=21), [x -> 0.3exp(-x^2)]; dz=0.5, bottom=-5, sbp=:staggered)
+    mesh3 = curvilinear_mesh(range(-5, 5, length=11), range(-4, 4, length=9), [(x, y) -> 0.3exp(-x^2 - y^2)]; dz=1.0, bottom=-5, sbp=:staggered)
+    med(m) = (o = ones(size(m.z.val)); addfield(m, (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o)))
+    ex(A, j, m) = j == 1 ? 1.5A(1) - 0.5A(2) : j == m + 1 ? 1.5A(m) - 0.5A(m - 1) : (A(j - 1) + A(j)) / 2
+    for T in (Float64, Float32), kind in (:psv, :sh, :p3d)
+        O = kind === :psv ? SW.ssbp_operators(med(mesh); T) : kind === :sh ? SW.ssbp_sh_operators(med(mesh); T) : SW.ssbp3_operators(med(mesh3); T)
+        foreach(V -> V .= randn(T, size(V)), O.vel)
+        W = SW.ssbp_wavefield(O, CPU())
+        V = map(A -> kind === :p3d ? A : dropdims(A; dims=2), SW.ssbp_wavefield!(W).fields.V)
+        v = map(A -> Float64.(A), O.vel)
+        if kind === :psv
+            nx, nz = size(O.Zm)
+            ref = ([ex(c -> v[1][i, c], k, nz - 1) for i in 1:nx, k in 1:nz], zeros(nx, nz), [ex(c -> v[2][c, k], i, nx - 1) for i in 1:nx, k in 1:nz])
+        elseif kind === :sh
+            ref = (zero(v[1]), v[1], zero(v[1]))
+        else
+            nx, ny, nz = size(O.Zm)
+            ref = ([ex(c -> ex(b -> v[1][i, b, c], j, ny - 1), k, nz - 1) for i in 1:nx, j in 1:ny, k in 1:nz],
+                   [ex(c -> ex(a -> v[2][a, j, c], i, nx - 1), k, nz - 1) for i in 1:nx, j in 1:ny, k in 1:nz],
+                   [ex(b -> ex(a -> v[3][a, b, k], i, nx - 1), j, ny - 1) for i in 1:nx, j in 1:ny, k in 1:nz])
+        end
+        @test all(V .== ref)
+        @test SW.ssbp_wavefield!(W) === W.data && wavefield_allocated(W) == 0
+        @test SW.ssbp_wavefield_copy(W).fields.V == W.data.fields.V
+    end
+end
