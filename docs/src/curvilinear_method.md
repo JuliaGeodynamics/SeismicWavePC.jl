@@ -82,7 +82,8 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV) and 3D:
   over strips of ±5 nodes around the box boundary, so the surface closures, the metric terms and the anisotropy at the box
   boundary are exactly those of the solver. Along the strips the model must be layered, elastic and solid (isotropic, VTI
   or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance` or `:cerjan` (a sponge of
-  `na` nodes; no PML).
+  `na` nodes; no PML). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
+  record the total field, outside the scattered one; within a cell of the box boundary a mix of both (a warning).
 - **Scope.** Attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D), stations, the wavefield and
   snapshots (`snapshot_every`). Not (yet) supported: SH, MPI, the PML, teleseismic waves in 3D, gradients and Born
   modelling, snapshot planes and checkpoints.

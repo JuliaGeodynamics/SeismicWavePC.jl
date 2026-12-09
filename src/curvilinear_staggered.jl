@@ -393,6 +393,16 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
         end
     end
     St = (; i=dev(sti), k=dev(stk), w=dev(stw))
+    # stations whose interpolation reaches across the box boundary of a teleseismic wave (inside: the total field, outside:
+    # the scattered one)
+    if TS !== nothing
+        (; i1, i2, kB) = TS.info
+        χ(g, i, k) = i1 <= i <= (g in (2, 3) ? i2 - 1 : i2) && k >= kB
+        for (n, s) in enumerate(stations)
+            mixed(g) = length(unique(χ(g, c...) for (a, c) in enumerate(corners(sti[g, n], stk[g, n])) if stw[g, a, n] != 0)) > 1
+            any(mixed, 1:4) && @warn "Station $(s.name) is within a cell of the box boundary of the TeleseismicWave: it records a mix of the total field (inside the box) and the scattered field (outside)"
+        end
+    end
     nrec = cld(nt, record_every)
     rec = z(nrec, 10, nst)
     acc, prev = z(2, nst), z(2, nst)
