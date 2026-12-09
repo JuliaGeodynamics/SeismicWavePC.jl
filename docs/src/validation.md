@@ -218,6 +218,25 @@ over all components (traces from bottom to top: v_x, [v_y,] v_z):
 The differences halve with the spacing, as for isotropic media (3D isotropic and VTI: 6–8 % at 250 m, 3–4 % at 125 m).
 A second-order scheme needs more points per wavelength than the collocated operators of order 7 for the same accuracy.
 
+**Teleseismic waves.** A `TeleseismicWave` on the staggered operators (2D P-SV, `absorber = :cerjan`), a layer over a
+half-space (3 km, an interface row; P at 20° and 45°, SV at 20°, `trise` = 2 s), surface stations:
+
+| Check | 200 m | 100 m |
+|---|---|---|
+| inside the box against the exact layered solution (isotropic) | 0.2–1.5 % | 0.05–0.4 % |
+| outside the box (scattered field of a layered model: none) | 0.04–0.11 % | 0.01–0.03 % |
+| TTI layers (anisotropic layer solver), inside / outside | 1.3–1.5 % / 0.2–0.4 % | |
+| a hill (0.8 km) and a TTI body in the box, against the collocated solver | 1.1–3.2 % | 0.6–1.9 % |
+| the response of the TTI body alone, against the collocated solver | 2–6.5 % | 1–2.5 % |
+
+(maximum error / peak; for the hill and the body the relative L2 difference per station and component.) Float32 agrees with
+Float64 to 5·10⁻⁷, Metal with the CPU to 2·10⁻⁶; a fluid pocket in the box is stable. The absorbing boundaries take out the
+scattered field (the hill model over 25 s against a much larger domain, 200 m): impedance alone 3–5 %, with a Cerjan
+sponge of 20, 40 and 60 nodes 1.7–2 %, 1 % and 0.6 %. The TTI form of the staggered operators (any model with a `tilt`
+field) averages C55 at an interface row arithmetically, the isotropic and VTI form harmonically: with a tilt of zero the
+results differ by 2 % at 200 m and 1 % at 100 m. A TTI body is therefore compared against a model with a tilt field of
+zeros.
+
 ## Rayleigh waves in firn
 
 Firn (compacting snow over glacial ice) has a strong velocity gradient: vs grows from about 300 m/s at the surface to

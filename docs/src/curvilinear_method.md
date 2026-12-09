@@ -69,9 +69,18 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV) and 3D:
   ½ Σ_cells J (ε_n, Πγ)ᵀ Ĉ (ε_n, Πγ) + ½ Σ_s (Σ_edges W C̄ γ² − Σ_cells J Ĉ_ss (Πγ)²): the first sum is positive because Ĉ
   is positive definite, the second by Jensen's inequality. So the scheme stays energy stable for any tilt, and without tilt
   it reduces exactly to the VTI scheme. Attenuation uses the same operator with the moduli times τ (generalized Zener body).
-- **Scope.** Attenuation, VTI and TTI, force and moment-tensor sources, stations, the wavefield and snapshots
-  (`snapshot_every`). Not (yet) supported: SH, MPI, the PML, teleseismic waves, gradients and Born modelling, snapshot
-  planes and checkpoints.
+- **Teleseismic waves** (2D P-SV). A `TeleseismicWave` is injected with the total-field / scattered-field method of the
+  collocated solver, with the same exact layered background. With χ = 1 for the unknowns in the box, the stored field
+  q = u − (1 − χ) f (f: the incoming field) only adds source terms to the updates, dt M⁻¹(−𝔅ᵀ W)[(χ_t − χ_s) σ_inc] and
+  dt C 𝔅[(χ_t − χ_s) v_inc] (χ_t at the updated unknown, χ_s at those of its stencil): the energy form, the absorbing
+  boundaries and the time step are unchanged. The source terms come from the solver's own kernels, run on scratch fields
+  over strips of ±5 nodes around the box boundary, so the surface closures, the metric terms and the anisotropy at the box
+  boundary are exactly those of the solver. Along the strips the model must be layered, elastic and solid (isotropic, VTI
+  or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance` or `:cerjan` (a sponge of
+  `na` nodes; no PML).
+- **Scope.** Attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D), stations, the wavefield and
+  snapshots (`snapshot_every`). Not (yet) supported: SH, MPI, the PML, teleseismic waves in 3D, gradients and Born
+  modelling, snapshot planes and checkpoints.
 
 The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
 per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms
