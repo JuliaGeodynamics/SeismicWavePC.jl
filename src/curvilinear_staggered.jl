@@ -299,20 +299,27 @@ end
 [`simulate_curvilinear`](@ref) for `sbp = :staggered` (see the top of curvilinear_staggered.jl). The mesh: vertical columns,
 x and z increasing with the indices (any spacing; a uniform one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers
 `:impedance`, `:cerjan`, `:none`; attenuation; VTI and TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`); force
-and moment-tensor sources; stations; the wavefield and snapshots (`snapshot_every`, `callback`).
+and moment-tensor sources and a `TeleseismicWave` (`:p` or `:sv`; see curvilinear_staggered_teleseismic.jl); stations; the
+wavefield and snapshots (`snapshot_every`, `callback`).
 """
 function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, sources, stations, stf, tbeg, absorber, na,
                        fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback, backend,
                        T::Type{FT}, verbose, wavefield, jump) where {FT}
     srcs = sources isa AbstractVector ? sources : [sources]
-    all(s -> s isa Union{MomentTensorSource,ForceSource}, srcs) || error("sbp = :staggered: MomentTensorSource and ForceSource")
+    all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
+        error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
+    tws = filter(s -> s isa TeleseismicWave, srcs)
+    length(tws) <= 1 || error("curvilinear grids: one TeleseismicWave at a time")
+    srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
-    (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z) =
-        ssbp_operators(model; absorber, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)
+    ops = ssbp_operators(model; absorber, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)
+    (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z) = ops
     dt === nothing && (dt = ssbp_time_step(vel, str, stress!, momentum!, backend, FT))
     nt = something(nt, tmax === nothing ? nothing : round(Int, tmax / dt))
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(dt)
+    # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
+    TS = isempty(tws) ? nothing : teleseismic_ssbp(tws[1], ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, backend, T)
     vc = attenuation ? memory_coefficients(ts, dt, FT) : nothing
     # Cerjan sponge: per step at the sides and the bottom (node distances, as curvilinear.jl)
     cj(ξ, η) = cerjan_factor(round(Int, ξ), nx, na) * cerjan_factor(round(Int, η), typemax(Int), na)
@@ -394,20 +401,23 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
     end
     movie = (snapshot_every > 0 && callback === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
-        @printf("SeismicWavePC: PSV on a curvilinear grid, staggered SBP 2/1, %d × %d nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s\n",
+        @printf("SeismicWavePC: PSV on a curvilinear grid, staggered SBP 2/1, %d × %d nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
                 nx, nz, isempty(rows) ? "–" : join(rows, ", "), nt, dt, attenuation ? ", attenuation" : "",
                 tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
-                absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom")
+                absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom",
+                TS === nothing ? "" : ", teleseismic wave in the box of columns $(TS.info.i1)–$(TS.info.i2), rows ≥ $(TS.info.kB)")
     end
     for it in 1:nt
         n = it - 1
         itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, ssbp_vprev!, (prev, F, St), nst)
         momentum!(dtT, true)
+        TS === nothing || tfs_momentum!(backend, TS, FT(tbeg + n * dt), dtT)
         sponge === nothing || (vel[1] .*= sponge[1]; vel[2] .*= sponge[2])
         isempty(ft.g) || run_once!(backend, ssbp_force!, (F, FS, window_step!(Wf, it), dtT))
         nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, F, Grec, St, itw, dtT), nst)
         stress!(vc, dtT)
+        TS === nothing || tfs_stress!(backend, TS, FT(tbeg + (n + 0.5) * dt), dtT)
         sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[3:5])
         isempty(mt.g) || run_once!(backend, ssbp_moment!, (F, MS, window_step!(Wm, it)))
         if snapshot_every > 0 && n % snapshot_every == 0

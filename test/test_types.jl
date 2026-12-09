@@ -79,8 +79,25 @@ end
             @test isempty(reports)
         end
     end
-    # TTI (2D), and 3D (isotropic, TTI)
+    # a teleseismic wave (TF/SF): the incoming field at the strip points, the scratch updates added to the fields
     SW = SeismicWavePC
+    tm = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0]; dz=0.5, bottom=-15, sbp=:staggered)
+    ot = ones(size(tm.z.val))
+    mt = addfield(tm, (; rho=2600 .* ot, vp=5.5 .* ot, vs=3.2 .* ot))
+    for T in (Float32, Float64)
+        O = SW.ssbp_operators(mt; T)
+        TS = SW.teleseismic_ssbp(TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0), O, mt; absorber=:impedance,
+                                 na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, backend=CPU(), T)
+        Fi, tab, flip = TS.Fi, TS.tab, TS.flip
+        for (f, args) in ((SW.tfs_fill!, ((Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), TS.S.c, T(0.5), TS.dτ, Int8(0))),
+                          (SW.tfs_fill!, ((Fi.Vx,), (tab.Vx,), (flip.Vx,), TS.S.x, T(0.5), TS.dτ, Int8(1))),
+                          (SW.tfs_add!, ((O.F.Sxx, O.F.Szz), (Fi.Sxx, Fi.Szz), TS.S.c, Int8(1))), (SW.tfs_add!, ((O.F.Vz,), (Fi.Vz,), TS.S.z, Int8(0))))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
+    # TTI (2D), and 3D (isotropic, TTI)
     tti = addfield(m, (; epsilon=0.2 .* o, delta=0.1 .* o, gamma=0.1 .* o, tilt=30 .* o))
     mesh3 = curvilinear_mesh(range(-5, 5, length=11), range(-4, 4, length=9), [(x, y) -> 0.3exp(-x^2 - y^2)]; dz=1.0, bottom=-5, sbp=:staggered)
     o3 = ones(size(mesh3.z.val))

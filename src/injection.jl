@@ -27,7 +27,9 @@ the wave is computed exactly (on curvilinear grids it may be VTI or TTI: the inc
 `angle` that of its phase direction in the half-space; on the staggered grid it must be isotropic, VTI is allowed inside the
 box, for simulations only). The box must keep 4 cells from the absorbing layers. On curvilinear grids the box is made of
 the nodes inside it (and the mesh row nearest to its bottom); the topography must be flat along its sides, and its bottom
-5 nodes away from block interfaces.
+5 nodes away from block interfaces. With `sbp = :staggered` (2D P-SV, `:p` or `:sv`) the model must be layered, elastic and
+solid on strips of ±5 nodes around the box boundary (inside the box anything goes: topography, TTI, fluid pockets), the box
+must keep 10 nodes (`:cerjan`: 10 + `na`) from the sides and the bottom, and absorbs with `:impedance` or `:cerjan` (no PML).
 """
 struct TeleseismicWave
     wave::Symbol
