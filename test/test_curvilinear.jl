@@ -1241,7 +1241,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # errors: SH, the box too close to the sides (sponge) or too narrow, Q, a fluid or topography along the box boundary,
         # two waves
         ekw = (; grid=:curvilinear, sbp=:staggered, absorber=:cerjan, dt=0.01, tmax=0.05, verbose=false)
-        @test_throws "P-SV only" simulate(m; ekw..., sources=TeleseismicWave(:sh; angle=20.0, box=(-8.0, 8.0, -12.0), trise=2.0))
+        @test_throws "not SH in 2D" simulate(m; ekw..., sources=TeleseismicWave(:sh; angle=20.0, box=(-8.0, 8.0, -12.0), trise=2.0))
         @test_throws "nodes from the sides" simulate(m; ekw..., sources=TeleseismicWave(:p; angle=20.0, box=(-15.0, 8.0, -12.0), trise=2.0))
         @test_throws "wider" simulate(m; ekw..., sources=TeleseismicWave(:p; angle=20.0, box=(-1.0, 1.0, -12.0), trise=2.0))
         @test_throws "nodes from the bottom" simulate(m; ekw..., sources=TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -22.0), trise=2.0))
@@ -1359,7 +1359,152 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # not (yet) supported
         @test_throws "one process" simulate(m; sbp=:staggered, nproc=2, tmax=0.1, sources=src, verbose=false)
         @test_throws "absorber" simulate(m; sbp=:staggered, absorber=:pml, tmax=0.1, sources=src, verbose=false)
-        @test_throws "2D P-SV only" simulate(m; sbp=:staggered, tmax=0.1, verbose=false,
-                                             sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -3.0, 3.0, -8.0), trise=2.0))
+        @test_throws "MomentTensorSource, ForceSource and TeleseismicWave" simulate(m; sbp=:staggered, tmax=0.1, verbose=false,
+                                                                                   sources=PlaneWave(:p; depth=10.0, length=20.0))
+    end
+    cvpart(2) && @testset "staggered SBP 2/1 in 3D: teleseismic waves (TF/SF injection)" begin
+        # the source terms against their definition (as in 2D): on zero fields, χ_t D[(1 - χ) f] - (1 - χ_t) D[χ f], D the
+        # update on the full grid; with the windows of the scratch fields (`:strips`) and one window of the whole grid
+        # (`:full`). Isotropic with a hill and an interface row (P), TTI layers with an azimuth (SV), SH with the box bottom on
+        # the interface row; oblique backazimuths. (Windows of 2 nodes around the regions instead of TFS_H = 4: errors of up
+        # to 3e-6 in the TTI stress update.) The scratch fields are zero after.
+        hl(x, y) = (r = hypot(x, y); r < 2 ? 0.6 * cos(π * r / 4)^2 : 0.0)
+        sm = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [hl, (x, y) -> -3.0]; dz=0.5, bottom=-11, sbp=:staggered)
+        sl = sm.z.val .< -3.0 - 1e-9
+        sb = (; rho=ifelse.(sl, 2800.0, 2400.0), vp=ifelse.(sl, 6.0, 4.0), vs=ifelse.(sl, 3.4, 2.3))
+        sth = merge(sb, (; epsilon=ifelse.(sl, 0.1, 0.2), delta=ifelse.(sl, 0.03, 0.05), gamma=ifelse.(sl, 0.08, 0.15),
+                         tilt=ifelse.(sl, -20.0, 35.0), azimuth=ifelse.(sl, 60.0, -30.0)))
+        kd = (Vx=(0, 1, 1), Vy=(1, 0, 1), Vz=(1, 1, 0), Sxx=(1, 1, 1), Syy=(1, 1, 1), Szz=(1, 1, 1), Syz=(1, 0, 0), Sxz=(0, 1, 0), Sxy=(0, 0, 1))
+        tw(kind, ang, baz, zb) = TeleseismicWave(kind; angle=ang, box=(-5.0, 5.0, -5.0, 5.0, zb), backazimuth=baz, t0=1.0, trise=1.0)
+        vs, ss = (:Vx, :Vy, :Vz), (:Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
+        for (f, w, scratches) in ((sb, tw(:p, 30.0, 240.0, -6.0), (:strips, :full)), (sth, tw(:sv, 20.0, 130.0, -6.0), (:strips,)),
+                                  (sb, tw(:sh, 25.0, 20.0, -3.0), (:strips,)))
+            mo = addfield(sm, f)
+            O = SW.ssbp3_operators(mo)
+            (; nx, ny, nz, gx, gy, Zm) = O
+            dt, t = 0.01, 2.5
+            TSs = map(scratch -> SW.teleseismic_ssbp3(w, O, mo; absorber=:impedance, na=0, dt, nt=400, tbeg=0.0, stf=:kupper, density_unit=:kg_m3,
+                                                      T=Float64, scratch), scratches)
+            TS = TSs[1]
+            (; i1, i2, j1, j2, kB, zs, zt, τ0, tshift, p) = TS.info
+            χ = map(s -> [i1 <= i <= i2 - s[1] && j1 <= j <= j2 - s[2] && k >= kB for i in 1:nx-s[1], j in 1:ny-s[2], k in 1:nz-s[3]], kd)
+            inc = map(keys(kd), values(kd)) do nm, s                # the incoming field on the grid of `nm`
+                x(i) = (gx[i] + gx[i+s[1]]) / 2
+                y(j) = (gy[j] + gy[j+s[2]]) / 2
+                z(i, j, k) = sum(Zm[a, b, c] for a in i:i+s[1], b in j:j+s[2], c in k:k+s[3]) / 2^sum(s)
+                return [TS.flip[nm] * SW.tf_interp(TS.tab[nm], SW.tf_frac(zt, zs - z(i, j, k)), (t - tshift - p[1] * x(i) - p[2] * y(j) - τ0) / TS.dτ)
+                        for i in 1:nx-s[1], j in 1:ny-s[2], k in 1:nz-s[3]]
+            end
+            inc = NamedTuple{keys(kd)}(inc)
+            for (upd, tfs, src, dst) in ((O -> O.momentum!(dt, false), SW.tfs3_momentum!, ss, vs), (O -> O.stress!(nothing, dt), SW.tfs3_stress!, vs, ss))
+                D = map((false, true)) do ins                    # D[(1 - χ) f], D[χ f]
+                    foreach(A -> fill!(A, 0), (O.vel..., O.str...))
+                    foreach(nm -> getfield(O.F, nm) .= (χ[nm] .== ins) .* inc[nm], src)
+                    upd(O)
+                    return map(nm -> copy(getfield(O.F, nm)), dst)
+                end
+                for TS in TSs
+                    foreach(A -> fill!(A, 0), (O.vel..., O.str...))
+                    tfs(SW.KernelAbstractions.CPU(), TS, t, dt)
+                    for (q, nm) in enumerate(dst)
+                        e = χ[nm] .* D[1][q] .- .!χ[nm] .* D[2][q]
+                        @test maximum(abs, getfield(O.F, nm) - e) <= 1e-12 * maximum(abs, e)
+                    end
+                    @test all(nm -> iszero(getfield(O.F, nm)), src) && all(nm -> iszero(getfield(TS.parts[1].Fi, nm).parent), (vs..., ss...))
+                end
+            end
+        end
+        # a layer over a half-space (interface row): inside the box the exact background, outside nothing (at 500 m), P, SV and
+        # SH from the backazimuth 240° (all components)
+        mesh = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-16, sbp=:staggered)
+        layered(mesh) = (l = mesh.z.val .< -3.0 - 1e-9; (; rho=ifelse.(l, 2800.0, 2400.0), vp=ifelse.(l, 6.0, 4.0), vs=ifelse.(l, 3.4, 2.3)))
+        base = layered(mesh)
+        X, Y, Z = mesh.x.val, mesh.y.val, mesh.z.val
+        low = Z .< -3.0 - 1e-9
+        m = addfield(mesh, base)
+        Lb = SW.Layers([0.0, 3000.0], [2400.0, 2800.0], [2400 * (4000.0^2 - 2 * 2300.0^2), 2800 * (6000.0^2 - 2 * 3400.0^2)],
+                       [2400 * 2300.0^2, 2800 * 3400.0^2])
+        sts = [Station("in", 2.0, 1.5, 0.0; surface=true), Station("out", 7.5, -2.0, 0.0; surface=true)]
+        kw = (; grid=:curvilinear, sbp=:staggered, tmax=10.0, verbose=false, stations=sts, check_resolution=false)
+        wave(kind, ang; kw...) = TeleseismicWave(kind; angle=ang, box=(-5.0, 5.0, -5.0, 5.0, -8.0), backazimuth=240.0, t0=1.0, trise=3.0, kw...)
+        "the exact field at the station `n` (z up; the table of `L` at the surface, delays `tshift` as `tf_tables`)"
+        function exact(r, tab, tshift, pv, n)
+            ex(A, t) = (f = (t - tshift - pv[1] * 1e3r.stations[n].x - pv[2] * 1e3r.stations[n].y + 5.0) / 1e-3; j = floor(Int, f); a = f - j;
+                        (1 - a) * A[j+1, 1] + a * A[j+2, 1])
+            return hcat([ex(tab.Vx, t) for t in r.t], [ex(tab.Vy, t) for t in r.t], [-ex(tab.Vz, t) for t in r.t])
+        end
+        xup(w, pv) = (pv[1] >= 0 ? w.box[1] : w.box[2], pv[2] >= 0 ? w.box[3] : w.box[4]) .* 1e3
+        # the maximum errors in vx, vy, vz at "in" / peak, the maximum outside / peak
+        function errors(r, w)
+            vel = w.wave === :p ? (4000.0, 6000.0) : (2300.0, 3400.0)
+            p = sind(w.angle) / vel[2]
+            e3 = (-sind(w.backazimuth), -cosd(w.backazimuth))
+            pv = p .* e3
+            tshift = w.t0 - sum(pv .* xup(w, pv)) - SW.vertical_delay(Lb, [real(SW.vslow(v, p)) for v in vel], -1e3w.box[5])
+            fk = w.wave === :sh ? Val(:sh) : Val(:psv)
+            tab = SW.teleseismic_tables_cv(w, fk, SW.rotation(fk, e3, (-e3[2], e3[1])), p, Lb, [0.0], (:Vx, :Vy, :Vz), -5.0, 25.0, 1e-3, :kupper, Float64)
+            e = exact(r, tab, tshift, pv, 1)
+            return ntuple(c -> maximum(abs, r.v[:, c, 1] .- e[:, c]) / maximum(abs, e), 3)..., maximum(abs, r.v[:, :, 2]) / maximum(abs, r.v[:, :, 1])
+        end
+        # (measured: P 0.58, 0.42, 0.66 %, outside 2.2e-3; SV 1.21, 0.76, 1.55 %, 6.5e-3; SH 0.67, 1.20, 0.44 %, 3.7e-3. The
+        # incoming field half a step early or late at one of the updates: P vz ≥ 1.9 %, outside ≥ 7.5e-3; SV vx ≥ 2.4 %, vz ≥ 2.8 %,
+        # outside ≥ 8.9e-3; SH vy ≥ 2.5 %, outside ≥ 8.1e-3)
+        rp = nothing
+        for (kind, tol) in ((:p, (0.008, 0.006, 0.009, 3.5e-3)), (:sv, (0.016, 0.010, 0.019, 7.5e-3)), (:sh, (0.009, 0.016, 0.006, 5e-3)))
+            r = simulate(m; kw..., sources=wave(kind, 20.0), T=Float64)
+            @test all(errors(r, wave(kind, 20.0)) .< tol)
+            kind === :p && (rp = r)
+        end
+        dt = rp.t[2] - rp.t[1]
+        # Float32, the first 5 s (measured: 3e-7)
+        r32 = simulate(m; kw..., tmax=nothing, nt=115, sources=wave(:p, 20.0), dt, T=Float32)
+        @test norm(r32.v - rp.v[1:115, :, :]) / norm(rp.v[1:115, :, :]) < 1e-5
+        # invariant in y: the 2D solver on the same x-z mesh (backazimuth 90°; measured: 1.6e-3, 1.5e-3 of the peak, the field
+        # scattered from the sides of the box in y); vy zero
+        m2 = (me = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0, x -> -3.0]; dz=0.5, bottom=-16, sbp=:staggered); addfield(me, layered(me)))
+        st2 = [Station("in", 2.0, 0.0, 0.0; surface=true), Station("deep", -1.0, 0.0, -6.0)]
+        w2(box) = TeleseismicWave(:sv; angle=20.0, box, backazimuth=90.0, t0=1.0, trise=3.0)
+        r3 = simulate(m; kw..., stations=st2, sources=w2((-5.0, 5.0, -5.0, 5.0, -8.0)), dt, T=Float64)
+        r2 = simulate(m2; kw..., stations=st2, sources=w2((-5.0, 5.0, -8.0)), dt, T=Float64)
+        pk = maximum(abs, r2.v)
+        @test maximum(abs, r3.v[:, 1, :] - r2.v[:, 1, :]) < 3e-3pk && maximum(abs, r3.v[:, 3, :] - r2.v[:, 2, :]) < 3e-3pk && iszero(r3.v[:, 2, :])
+        # TTI layers with an azimuth: the background of the anisotropic layer solver along the box (measured: 2.9 %, outside 8e-3)
+        th = (; epsilon=ifelse.(low, 0.1, 0.2), delta=ifelse.(low, 0.03, 0.05), gamma=ifelse.(low, 0.08, 0.15), tilt=ifelse.(low, -20.0, 35.0),
+              azimuth=ifelse.(low, 60.0, -30.0))
+        C(ρ, vp, vs, l) = SW.tti_voigt(ρ, vp, vs, l ? 0.1 : 0.2, l ? 0.03 : 0.05, l ? 0.08 : 0.15, deg2rad(l ? -20.0 : 35.0), deg2rad(l ? 60.0 : -30.0))
+        La = SW.AnisoLayers([0.0, 3000.0], [2400.0, 2800.0], [C(2400.0, 4000.0, 2300.0, false), C(2800.0, 6000.0, 3400.0, true)])
+        w = wave(:sv, 20.0)
+        r = simulate(addfield(mesh, merge(base, th)); kw..., sources=w, dt, T=Float64)
+        e3 = (-sind(240.0), -cosd(240.0))
+        pa = SW.aniso_incidence(La, :sv, 20.0, e3)
+        ηs = [abs(real(SW.aniso_layer_waves(La.rho[j], La.C[j], pa .* e3, e3)[1][5])) for j in 1:2]
+        tab = SW.teleseismic_tables_cv(w, La, pa .* e3, e3, [0.0], (:Vx, :Vy, :Vz), -5.0, 25.0, 1e-3, :kupper, Float64)[1]
+        ea = exact(r, tab, w.t0 - sum(pa .* e3 .* xup(w, pa .* e3)) - SW.vertical_delay(La, ηs, 8000.0), pa .* e3, 1)
+        @test maximum(abs, r.v[:, :, 1] - ea) < 0.04 * maximum(abs, ea)
+        @test maximum(abs, r.v[:, :, 2]) < 1.2e-2 * maximum(abs, r.v[:, :, 1])
+        # a station within a cell of the box boundary: a warning
+        @test_logs (:warn, r"within a cell of the box boundary") match_mode=:any simulate(m; kw..., tmax=0.1, sources=wave(:p, 20.0),
+                                                                                           stations=[Station("edge", 5.2, 0.0, 0.0; surface=true)])
+        # the start: the wave already in the box at tbeg: error, its onset: a warning. Errors: the box (2D, too close to the
+        # sides in y, too narrow in y), Q, a fluid, topography or no layering along the box boundary, two waves
+        O = SW.ssbp3_operators(m)
+        setup(w, model=m; O=O, tbeg=0.0) = SW.teleseismic_ssbp3(w, O, model; absorber=:impedance, na=0, dt=0.04, nt=100, tbeg, stf=:kupper,
+                                                                 density_unit=:kg_m3, T=Float64)
+        @test_throws "already in the box at the start" setup(wave(:p, 20.0); tbeg=3.0)
+        @test_logs (:warn, r"not quite zero in the box at the start") match_mode=:any setup(wave(:p, 20.0); tbeg=1.15)
+        w45 = wave(:p, 45.0)
+        bw(box) = TeleseismicWave(:p; angle=20.0, box, trise=2.0)
+        @test_throws "box needs 5 values in 3D" setup(bw((-5.0, 5.0, -8.0)))
+        @test_throws "nodes from the sides" setup(bw((-5.0, 5.0, -6.0, 5.0, -8.0)))
+        @test_throws "wider" setup(bw((-5.0, 5.0, -2.0, 2.0, -8.0)))
+        @test_throws "elastic" setup(w45, addfield(mesh, merge(base, (; Qp=fill(100.0, size(Z)), Qs=fill(50.0, size(Z))))))
+        fl = @. ((X - 5) / 1.5)^2 + (Y / 1.5)^2 + ((Z + 6) / 1)^2 <= 1
+        @test_throws "fluids (vs = 0) only inside the box" setup(w45, addfield(mesh, merge(base, (; vs=ifelse.(fl, 0.0, base.vs)))))
+        @test_throws "horizontally layered" setup(w45, addfield(mesh, merge(base, (; vp=ifelse.(fl, 5.0, base.vp)))))
+        hm = (me = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [hl, (x, y) -> -3.0]; dz=0.5, bottom=-16, sbp=:staggered);
+              addfield(me, layered(me)))
+        @test_throws "flat along the box" setup(TeleseismicWave(:p; angle=20.0, box=(-1.0, 5.0, -5.0, 5.0, -8.0), trise=2.0), hm; O=SW.ssbp3_operators(hm))
+        ekw = (; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=0.05, verbose=false, check_resolution=false)
+        @test_throws "one TeleseismicWave" simulate(m; ekw..., sources=[w45, w45])
     end
 end

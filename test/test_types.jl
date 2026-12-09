@@ -97,6 +97,29 @@ end
             @test isempty(reports)
         end
     end
+    # 3D (isotropic, TTI with an azimuth): the incoming field into the windows of the scratch fields, the updates on them,
+    # the scratch updates added to the fields
+    tm3 = curvilinear_mesh(range(-17, 17, length=35), range(-17, 17, length=35), [(x, y) -> 0.0]; dz=1.0, bottom=-20, sbp=:staggered)
+    o3t = ones(size(tm3.z.val))
+    i3t = addfield(tm3, (; rho=2600 .* o3t, vp=5.5 .* o3t, vs=3.2 .* o3t))
+    a3t = addfield(i3t, (; epsilon=0.2 .* o3t, delta=0.1 .* o3t, gamma=0.1 .* o3t, tilt=30 .* o3t, azimuth=20 .* o3t))
+    for T in (Float32, Float64), mt3 in (i3t, a3t)
+        O = SW.ssbp3_operators(mt3; T)
+        TS = SW.teleseismic_ssbp3(TeleseismicWave(:sv; angle=20.0, box=(-6.0, 6.0, -6.0, 6.0, -8.0), backazimuth=240.0, trise=2.0, t0=3.0), O, mt3;
+                                  absorber=:impedance, na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
+        p = TS.parts[1]
+        Fi = p.Fi
+        calls = [(SW.tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, T(0.5), TS.dτ, false)), (SW.tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, T(0.5), TS.dτ, true)),
+                 (SW.tfs3_add!, (p.momentum.add, p.momentum.src, p.R, true)), (SW.tfs3_add!, (p.stress.add, p.stress.src, p.R, false)),
+                 (SW.ssbp3_q!, (Fi, O.G.Gq)), (SW.ssbp3_momentum!, (Fi, O.G.Gm, T(0.05), false)), (SW.ssbp3_grad!, (Fi,))]
+        append!(calls, O.G.tti ? [(SW.ssbp3_strain!, (Fi, O.G.metricG)), (SW.ssbp3_tti_cells!, (Fi, O.G.Gt, nothing, T(0.05))),
+                                  (SW.ssbp3_tti_edges!, (Fi, O.G.Ge, nothing, T(0.05)))] : [(SW.ssbp3_stress!, (Fi, O.G.Gs, nothing, T(0.05)))])
+        for (f, args) in calls
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 9, 10, 8))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
     # TTI (2D), and 3D (isotropic, TTI)
     tti = addfield(m, (; epsilon=0.2 .* o, delta=0.1 .* o, gamma=0.1 .* o, tilt=30 .* o))
     mesh3 = curvilinear_mesh(range(-5, 5, length=11), range(-4, 4, length=9), [(x, y) -> 0.3exp(-x^2 - y^2)]; dz=1.0, bottom=-5, sbp=:staggered)
