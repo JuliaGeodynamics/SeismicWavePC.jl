@@ -318,7 +318,15 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
                                 T::Type{FT}=Float32, verbose=true, wavefield=model isa CartData, jump=0.05, wave=:psv, interpolation=:sinc,
                                 free_surface=:openswpc, nproc=1, driver=nothing, mpml_ratio=0.1, sbp=:collocated, kwargs...) where {FT}
     isempty(kwargs) || error("simulate on a curvilinear grid: not (yet) supported: $(join(keys(kwargs), ", "))")
-    sbp === :collocated || error("3D curvilinear grids: sbp = :collocated (sbp = :staggered: 2D P-SV only)")
+    sbp in (:collocated, :staggered) || error("curvilinear grids: sbp = :collocated or :staggered, got :$sbp")
+    if sbp === :staggered
+        nproc == 1 || error("sbp = :staggered: one process (nproc = 1)")
+        driver === nothing || error("sbp = :staggered: no misfit gradients or Born modelling (yet)")
+        snapshots === nothing || error("sbp = :staggered: no snapshot planes (use snapshot_every with callback, or the wavefield)")
+        checkpoint === nothing && !restart || error("sbp = :staggered: no checkpoints")
+        return simulate_ssbp3d(model; dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
+                               density_unit, snapshot_every, snapshot_dir, callback, backend, T, verbose, wavefield, jump)
+    end
     absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||
         error("curvilinear grids: absorber = :impedance, :pml, :mpml (multiaxial PML), :cerjan (with a sponge) or :none")
     absorber in (:pml, :mpml) && na < SBP_NB && error("curvilinear grids: the PML needs na >= $SBP_NB nodes (the boundary closures), got na = $na")

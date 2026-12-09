@@ -44,26 +44,38 @@ waves. How to use the solver: [Topography on a curvilinear grid](@ref).
 
 ## Staggered SBP operators (`sbp = :staggered`)
 
-`simulate(model; grid = :curvilinear, sbp = :staggered)` replaces the collocated operators by staggered SBP 2/1 operators
-(2D P-SV), the discretisation of the staggered solver of MechanicsSBP:
+`simulate(model; grid = :curvilinear, sbp = :staggered)` replaces the collocated operators by staggered SBP 2/1 operators,
+the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV) and 3D:
 
-- **Layout.** The mesh nodes are the vertices of a staggered (MAC/Virieux) grid on the logical coordinates (ξ, η): vx at
-  (vertex, cell), vz at (cell, vertex), σxx and σzz in the cells, σxz at the nodes. Second order in the interior, first-order
-  one-sided closures at the boundaries. The metric terms come from second-order differences of the node coordinates, the
-  cross terms through averages, so any vertical-column mesh works; `curvilinear_mesh(...; sbp = :staggered)` makes an
-  equidistant one.
-- **Energy form.** σ̇ = C 𝔅 v and M v̇ = −𝔅ᵀ W σ, where 𝔅 is the strain operator, W holds the cell areas and the dual areas of
-  the nodes, and M = ρ × the dual areas of the velocity points. The semi-discrete energy is conserved on any mesh and for any
-  material. The free surface is natural (no SAT term). The sides and the bottom absorb with an impedance condition
-  (`absorber = :impedance`, optionally `:cerjan`).
-- **Materials.** One block: at an interface row the cells on either side take the material of their side, and μ at the
-  interface nodes is the harmonic mean. Fluids (vs = 0) need no special terms: oceans and also fluid pockets that are not
-  whole layers of the mesh.
-- **Scope.** Attenuation, force and moment-tensor sources, stations, the wavefield and snapshots (`snapshot_every`). Not (yet)
-  supported: SH, 3D, MPI, the PML, anisotropy, teleseismic waves, gradients and Born modelling, snapshot planes and checkpoints.
+- **Layout.** The mesh nodes are the vertices of a staggered (MAC/Virieux) grid on the logical coordinates (ξ, [ψ,] η). In
+  2D: vx at (vertex, cell), vz at (cell, vertex), σxx and σzz in the cells, σxz at the nodes. In 3D: the velocities on the
+  faces, the normal stresses in the cells, σyz, σxz and σxy on the x-, y- and z-edges. Second order in the interior,
+  first-order one-sided closures at the boundaries. The metric terms come from second-order differences of the node
+  coordinates, the cross terms through averages, so any vertical-column mesh works; `curvilinear_mesh(...; sbp = :staggered)`
+  makes an equidistant one (2D and 3D).
+- **Energy form.** σ̇ = C 𝔅 v and M v̇ = −𝔅ᵀ W σ, where 𝔅 is the strain operator, W holds the cell volumes and the dual
+  volumes of the other points, and M = ρ × the dual volumes of the velocity points. The semi-discrete energy is conserved
+  on any mesh and for any material. The free surface is natural (no SAT term). The sides and the bottom absorb with an
+  impedance condition (`absorber = :impedance`, optionally `:cerjan`).
+- **Materials.** One block: at an interface row the cells on either side take the material of their side, and the shear
+  modulus at the interface nodes is the harmonic mean. Fluids (vs = 0) need no special terms: oceans and also fluid pockets
+  that are not whole layers of the mesh.
+- **Anisotropy.** VTI (Thomsen `epsilon`, `delta`, `gamma`) in the form of the other solvers: the normal stresses need only
+  the normal strains of their cell, and every shear stress only its own strain. A tilted symmetry axis (TTI: `tilt`, and in
+  3D `azimuth`) couples normal and shear components, which live at different points. The cells then see the full strain
+  tensor (each shear strain averaged from the 4 edges of the cell, Πγ) and apply the rotated stiffness Ĉ; each edge adds
+  C̄ γ, where C̄ is the J-weighted mean of the rotated diagonal shear modulus Ĉ_ss of its cells, and gets the remaining cross
+  terms of its cells back through Πᵀ. The stored energy is then
+  ½ Σ_cells J (ε_n, Πγ)ᵀ Ĉ (ε_n, Πγ) + ½ Σ_s (Σ_edges W C̄ γ² − Σ_cells J Ĉ_ss (Πγ)²): the first sum is positive because Ĉ
+  is positive definite, the second by Jensen's inequality. So the scheme stays energy stable for any tilt, and without tilt
+  it reduces exactly to the VTI scheme. Attenuation uses the same operator with the moduli times τ (generalized Zener body).
+- **Scope.** Attenuation, VTI and TTI, force and moment-tensor sources, stations, the wavefield and snapshots
+  (`snapshot_every`). Not (yet) supported: SH, MPI, the PML, teleseismic waves, gradients and Born modelling, snapshot
+  planes and checkpoints.
 
-Against the collocated solver (topography, a curved interface, Q), the waveforms differ by 1–4 % at a node spacing of 100 m
-and by 0.4–2 % at 50 m.
+The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
+per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms
+differ by 1–4 % (2D, 100 m) and by 5–8 % (3D, 250 m), half that at half the spacing, isotropic, VTI and TTI alike.
 
 ## Related work
 

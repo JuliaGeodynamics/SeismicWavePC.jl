@@ -11,6 +11,19 @@
 # conserved on any mesh and for any material (jumps off the grid rows, fluids with μ = 0), the free surface is natural (no
 # SAT term), and the absorbing sides and bottom remove -Z |v|² ds (impedance, implicit in time). One block: at an interface
 # row (`find_blocks`) the cells on either side take the material of their side, μ at the interface nodes the harmonic mean.
+#
+# Anisotropy. The stiffness in the VTI form of anisotropy.jl (isotropic media: ε = δ = γ = 0, the same numbers as λ, μ):
+# normal stresses in the cells from the normal strains there, σxz at the vertices with C55 (no interpolation). A tilted axis
+# (TTI, field `tilt`) couples the normal and shear components, which live at different points. The cells then see the full
+# strain (the shear strain averaged from their 4 vertices, Π γ), and the vertices the rest: with the rotated stiffness Ĉ of
+# a cell, the stored energy is
+#     ½ Σ_cells J (ε_n, Πγ)ᵀ Ĉ (ε_n, Πγ)  +  ½ (Σ_vertices W C̄55 γ² - Σ_cells J Ĉ55 (Πγ)²),
+# C̄55 = Σ_adjacent cells (J/4) Ĉ55 / W the J-weighted mean of the cells around a vertex. Both terms are ≥ 0 (Ĉ positive
+# definite; Jensen's inequality for the second), so the scheme stays energy stable. Its gradient: the normal stresses of the
+# cells with Ĉ, and σxz at a vertex = C̄55 γ + (the cross terms Ĉ55(ε_n) + (Ĉ - Ĉ55)(Πγ) of the adjacent cells, J/4-weighted,
+# / W). Without tilt the cross terms vanish and Πᵀ Ĉ55 Π cancels: the VTI scheme. Attenuation: the same operator with the
+# moduli times τ (Zener body: σ̇ = Y + (1 + d₂) F + memory(F), Y with the moduli, F with the moduli × τp or τs; the memory
+# variables are linear in F).
 
 # ------------------------------------------------------------------ 1D staggered stencils (n vertices, n - 1 cells; g(q): value at q)
 
@@ -41,6 +54,34 @@ end
     c <= N - 1 && (r += t(c + 1) / 2); c >= 2 && (r += t(c) / 2)
     return r
 end
+"Avgᵀ of the vertex → cell average (g(c) + g(c + 1))/2: the vertex `i` of n from the cells."
+@inline function ss_avgT(s::G, i, n, ::Type{T}) where {G,T}
+    r = i > 1 ? s(i - 1) : zero(T)
+    i < n && (r += s(i))
+    return r / 2
+end
+
+# ------------------------------------------------------------------ stiffness (VTI form; TTI rotated)
+
+"The stress rates of the VTI moduli (w₁, w₃, s13, C55) for the strain rate (exx, ezz, exz): the part that relaxes with Qp (P)
+and the rest (S)."
+@inline function ss_vti2(w1, w3, s, m, exx, ezz, exz)
+    pe = w1 * exx + w3 * ezz
+    return (w1 * pe, w3 * pe, zero(pe)), (s * ezz, s * exx, m * exz)
+end
+"The same with the symmetry axis tilted by θ (`sn, cs = sincos(θ)`): rotated into the frame of the axis and back."
+@inline function ss_tti2(sn, cs, w1, w3, s, m, exx, ezz, exz)
+    a, b, h = rot2(cs, sn, exx, ezz, exz / 2)                # (exz: engineering)
+    P, S = ss_vti2(w1, w3, s, m, a, b, 2h)
+    return rot2(cs, -sn, P...), rot2(cs, -sn, S...)
+end
+"The rate (unrelaxed part and memory variables) of one stress component from the parts P, S: tp1 P + ts1 S + R(tp P + ts S)."
+@inline Base.@propagate_inbounds function ss_rate(R, I, p, s, tp, ts, vc, dt)
+    return unrelaxed(tp, vc) * p + unrelaxed(ts, vc) * s + cmemvar!(R, I, tp * p + ts * s, vc, dt)
+end
+"σ̇ = Y + (1 + d₂) F + R(F) (Zener body) from Y (the moduli) and F (the moduli × τ); `vc === nothing`: Y."
+@inline Base.@propagate_inbounds ss_zener(R, I, y, f, vc, dt) = y + (1 + d2(vc)) * f + cmemvar!(R, I, f, vc, dt)
+@inline ss_zener(R, I, y, f, ::Nothing, dt) = y
 
 # ------------------------------------------------------------------ kernels (one point (i, k) of the vertex range nx × nz)
 
@@ -53,33 +94,84 @@ end
     return nothing
 end
 
-"The stress update σ += dt C 𝔅 v: σxx, σzz in the cells, σxz at the vertices (generalized Zener body if `vc !== nothing`)."
-@inline Base.@propagate_inbounds function ssbp_stress!(F, G, vc, dt, i, k)
-    (; Vx, Vz, gx, gz, Sxx, Szz, Sxz) = F
+"The strain rates exx, ezz of the cell (i, k)."
+@inline Base.@propagate_inbounds function ss_normal_strain(F, G, i, k)
+    (; Vx, gx, gz) = F
+    I = CartesianIndex(i, k)
+    exx = G.Ac[I] * (Vx[i+1, k] - Vx[i, k]) + G.Bc[I] * (gx[i, k] + gx[i+1, k] + gx[i, k+1] + gx[i+1, k+1]) / 4
+    return exx, G.Cc[I] * gz[I]
+end
+"The engineering shear strain rate ∂z vx + ∂x vz at the vertex (i, k)."
+@inline Base.@propagate_inbounds function ss_shear_strain(F, G, i, k)
+    (; Vz, gx, gz) = F
     nx, nz = size(gx)
+    I = CartesianIndex(i, k)
+    return G.Cv[I] * gx[I] + G.Av[I] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx) +
+           G.Bv[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(gz[a, b]), k, nz), i, nx)
+end
+
+"The stress update σ += dt C 𝔅 v (no tilt): σxx, σzz in the cells, σxz at the vertices (generalized Zener body if `vc !== nothing`)."
+@inline Base.@propagate_inbounds function ssbp_stress!(F, G, vc, dt, i, k)
+    nx, nz = size(F.gx)
     if i < nx && k < nz
         I = CartesianIndex(i, k)
-        exx = G.Ac[I] * (Vx[i+1, k] - Vx[i, k]) + G.Bc[I] * (gx[i, k] + gx[i+1, k] + gx[i, k+1] + gx[i+1, k+1]) / 4
-        ezz = G.Cc[I] * gz[I]
-        m2 = 2G.mu[I]
-        l2m = G.lam[I] + m2
+        exx, ezz = ss_normal_strain(F, G, i, k)
+        P, S = ss_vti2(G.wx[I], G.wz[I], G.s13[I], zero(exx), exx, ezz, zero(exx))
         tp, ts = orzero(G.tp, I), orzero(G.ts, I)
-        tp1, ts1 = unrelaxed(tp, vc), unrelaxed(ts, vc)
-        dv = exx + ezz
-        Rx = cmemvar!(memory(F, Val(:R11)), I, l2m * tp * dv - m2 * ts * ezz, vc, dt)
-        Rz = cmemvar!(memory(F, Val(:R22)), I, l2m * tp * dv - m2 * ts * exx, vc, dt)
-        Sxx[I] += (l2m * tp1 * dv - m2 * ts1 * ezz + Rx) * dt
-        Szz[I] += (l2m * tp1 * dv - m2 * ts1 * exx + Rz) * dt
+        F.Sxx[I] += ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt
+        F.Szz[I] += ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt
     end
     I = CartesianIndex(i, k)
-    # (engineering shear strain ∂z vx + ∂x vz)
-    exz = G.Cv[I] * gx[I] + G.Av[I] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx) +
-          G.Bv[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(gz[a, b]), k, nz), i, nx)
-    m, ts = G.muv[I], orzero(G.tsv, I)
-    Rxz = cmemvar!(memory(F, Val(:R12)), I, m * ts * exz, vc, dt)
-    Sxz[I] += (m * unrelaxed(ts, vc) * exz + Rxz) * dt
+    exz = ss_shear_strain(F, G, i, k)
+    F.Sxz[I] += ss_rate(memory(F, Val(:R12)), I, false, G.muv[I] * exz, false, orzero(G.tsv, I), vc, dt) * dt
     return nothing
 end
+
+# TTI: the strain rates (cells, vertices), then the cells (normal stresses, cross terms), then the vertices (σxz)
+"TTI: the strain rates exx, ezz (cells) and exz (vertices) into `Exx`, `Ezz`, `Exz`."
+@inline Base.@propagate_inbounds function ssbp_strain!(F, G, i, k)
+    nx, nz = size(F.gx)
+    if i < nx && k < nz
+        F.Exx[i, k], F.Ezz[i, k] = ss_normal_strain(F, G, i, k)
+    end
+    F.Exz[i, k] = ss_shear_strain(F, G, i, k)
+    return nothing
+end
+"TTI, cells: the normal stresses with the rotated stiffness of the full strain (ε_n, Πγ), and the cross terms of σxz × J/4."
+@inline Base.@propagate_inbounds function ssbp_tti_cells!(F, G, vc, dt, i, k)
+    (; Exz) = F
+    I = CartesianIndex(i, k)
+    γ = (Exz[i, k] + Exz[i+1, k] + Exz[i, k+1] + Exz[i+1, k+1]) / 4
+    sn, cs = sincos(G.tilt[I])
+    P, S = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], F.Exx[I], F.Ezz[I], γ)
+    tp, ts = orzero(G.tp, I), orzero(G.ts, I)
+    F.Sxx[I] += ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt
+    F.Szz[I] += ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt
+    kp, ks = G.Kp[I], G.Ks[I]
+    F.Yxz[I] = G.J4[I] * (P[3] + S[3] - (kp + ks) * γ)
+    ss_cross!(memory(F, Val(:Hxz)), I, G.J4[I] * (tp * (P[3] - kp * γ) + ts * (S[3] - ks * γ)))
+    return nothing
+end
+@inline Base.@propagate_inbounds ss_cross!(H, I, h) = (H[I] = h; nothing)
+@inline ss_cross!(::Nothing, I, h) = nothing
+"TTI, vertices: σxz = C̄55 γ + the cross terms of the adjacent cells / W."
+@inline Base.@propagate_inbounds function ssbp_tti_vertices!(F, G, vc, dt, i, k)
+    nx, nz = size(F.Exz)
+    I = CartesianIndex(i, k)
+    γ = F.Exz[I]
+    y, h = zero(γ), zero(γ)
+    for b in max(k - 1, 1):min(k, nz - 1), a in max(i - 1, 1):min(i, nx - 1)
+        y += F.Yxz[a, b]
+        h += ss_load(memory(F, Val(:Hxz)), a, b, γ)
+    end
+    F.Sxz[I] += ss_zener(memory(F, Val(:R12)), I, G.C55[I] * γ + y * G.iWv[I], ss_tau(G, I, γ, h), vc, dt) * dt
+    return nothing
+end
+@inline Base.@propagate_inbounds ss_load(H, a, b, γ) = H[a, b]
+@inline ss_load(::Nothing, a, b, γ) = zero(γ)
+@inline Base.@propagate_inbounds ss_tau(G, I, γ, h) = ss_tau(G.C55t, G.iWv, I, γ, h)
+@inline Base.@propagate_inbounds ss_tau(C, iW, I, γ, h) = C[I] * γ + h * iW[I]
+@inline ss_tau(::Nothing, iW, I, γ, h) = zero(γ)
 
 "The loads of the W-weighted stresses on ∂η vx (`Qx`, vertices) and on ∂η vz (`Qz`, cells): the adjoint of the ∂η terms of 𝔅."
 @inline Base.@propagate_inbounds function ssbp_q!(F, G, i, k)
@@ -173,6 +265,29 @@ Base.@propagate_inbounds function ssbp_record!(rec, acc, prev, F, G, St, itw, dt
     acc[2, n] += v2 * dt
 end
 
+"""
+The time step of the staggered SBP solvers: 90 % of the leapfrog limit 2/√λ, λ the largest eigenvalue of
+v -> M⁻¹ 𝔅ᵀ W C 𝔅 v (power iteration from a random start; the fields are zero afterwards).
+"""
+function ssbp_time_step(vel, str, stress!, momentum!, backend, ::Type{FT}) where {FT}
+    rng = Random.Xoshiro(20261126)
+    foreach(V -> copyto!(V, FT.(randn(rng, size(V)))), vel)
+    λ = 0.0
+    for _ in 1:100
+        foreach(S -> fill!(S, 0), str)
+        stress!(nothing, one(FT))
+        nrm0 = sqrt(sum(V -> sum(abs2, V), vel))
+        foreach(V -> fill!(V, 0), vel)
+        momentum!(one(FT), false)
+        KernelAbstractions.synchronize(backend)
+        nrm = sqrt(sum(V -> sum(abs2, V), vel))
+        λ = nrm / nrm0
+        foreach(V -> V ./= FT(nrm), vel)
+    end
+    foreach(A -> fill!(A, 0), (vel..., str...))
+    return 0.9 * 2 / sqrt(λ)
+end
+
 # ------------------------------------------------------------------ the solver
 
 """
@@ -181,8 +296,8 @@ end
 2D P-SV on a deformed `CartData` (or `DistributedModel`, one process) with the staggered SBP 2/1 operators: called by
 [`simulate_curvilinear`](@ref) for `sbp = :staggered` (see the top of curvilinear_staggered.jl). The mesh: vertical columns,
 x and z increasing with the indices (any spacing; a uniform one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers
-`:impedance`, `:cerjan`, `:none`; attenuation; force and moment-tensor sources; stations; the wavefield and snapshots
-(`snapshot_every`, `callback`).
+`:impedance`, `:cerjan`, `:none`; attenuation; VTI and TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`); force
+and moment-tensor sources; stations; the wavefield and snapshots (`snapshot_every`, `callback`).
 """
 function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, sources, stations, stf, tbeg, absorber, na,
                        fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback, backend,
@@ -190,27 +305,9 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
     srcs = sources isa AbstractVector ? sources : [sources]
     all(s -> s isa Union{MomentTensorSource,ForceSource}, srcs) || error("sbp = :staggered: MomentTensorSource and ForceSource")
     wall = time()
-    (; nx, nz, gx, Zm, Zw, rows, attenuation, ts, F, Gs, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z) =
+    (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z) =
         ssbp_operators(model; absorber, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)
-    # the time step: power iteration for the largest eigenvalue λ of v -> M⁻¹ 𝔅ᵀ W C 𝔅 v; leapfrog is stable for dt < 2/√λ
-    if dt === nothing
-        rng = Random.Xoshiro(20261126)
-        foreach(V -> copyto!(V, FT.(randn(rng, size(V)))), vel)
-        λ = 0.0
-        for _ in 1:100
-            foreach(S -> fill!(S, 0), str)
-            stress!(nothing, one(FT))
-            nrm0 = sqrt(sum(V -> sum(abs2, V), vel))
-            foreach(V -> fill!(V, 0), vel)
-            momentum!(one(FT), false)
-            KernelAbstractions.synchronize(backend)
-            nrm = sqrt(sum(V -> sum(abs2, V), vel))
-            λ = nrm / nrm0
-            foreach(V -> V ./= FT(nrm), vel)
-        end
-        foreach(A -> fill!(A, 0), (vel..., str...))
-        dt = 0.9 * 2 / sqrt(λ)
-    end
+    dt === nothing && (dt = ssbp_time_step(vel, str, stress!, momentum!, backend, FT))
     nt = something(nt, tmax === nothing ? nothing : round(Int, tmax / dt))
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(dt)
@@ -295,8 +392,9 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
     end
     movie = (snapshot_every > 0 && callback === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
-        @printf("SeismicWavePC: PSV on a curvilinear grid, staggered SBP 2/1, %d × %d nodes (interfaces at rows %s), %d steps of %.4g s%s%s\n",
+        @printf("SeismicWavePC: PSV on a curvilinear grid, staggered SBP 2/1, %d × %d nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s\n",
                 nx, nz, isempty(rows) ? "–" : join(rows, ", "), nt, dt, attenuation ? ", attenuation" : "",
+                tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
                 absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom")
     end
     for it in 1:nt
@@ -306,7 +404,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
         momentum!(dtT, true)
         sponge === nothing || (vel[1] .*= sponge[1]; vel[2] .*= sponge[2])
         isempty(ft.g) || run_once!(backend, ssbp_force!, (F, FS, window_step!(Wf, it), dtT))
-        nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, F, Gs, St, itw, dtT), nst)
+        nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, F, Grec, St, itw, dtT), nst)
         stress!(vc, dtT)
         sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[3:5])
         isempty(mt.g) || run_once!(backend, ssbp_moment!, (F, MS, window_step!(Wm, it)))
@@ -339,7 +437,6 @@ kernels, `momentum!(dt, damp)` (v += dt M⁻¹(-𝔅ᵀ W σ)), `stress!(vc, dt)
 function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05) where {FT}
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
-    has_anisotropy(model) && error("sbp = :staggered: isotropic media only")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
     # the mesh: nodes = the vertices of the staggered grid
@@ -365,6 +462,12 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     qpn = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, nx, nz)
     qsn = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, nx, nz)
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
+    # anisotropy: Thomsen ε, δ, γ (VTI) and the tilt θ of the symmetry axis in the x-z plane (TTI)
+    haskey(f, :azimuth) && error("2D: the symmetry axis tilts in the x-z plane; give a signed `tilt` (positive towards +x), no `azimuth`")
+    thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(nx, nz)
+    tti = haskey(f, :tilt)
+    εn, δn, γn = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
+    θn = tti ? deg2rad.(Float64.(f.tilt)) : zeros(nx, nz)
     ts = relaxation_times(fq_min, fq_max)
     zeta = constq_zeta(fq_min, fq_max, ts)
     # the material on either side of every node: at an interface row the side that is not the node's own from the next row
@@ -376,16 +479,19 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
         end
         return Dn, Up
     end
-    function moduli(ρ, vp, vs, qp, qs)                       # (unrelaxed at fq_ref, as curvilinear.jl)
+    # (unrelaxed at fq_ref, as curvilinear.jl) 1 ρ, 2 vp, 3 vs, 4 wx, 5 wz, 6 s13, 7 C55, 8 C66, 9 τp, 10 τs, 11 the horizontal
+    # qP speed, 12 θ
+    function moduli(ρ, vp, vs, qp, qs, ε, δ, γ, θ)
         tp, tsv = NM * zeta / qp, vs == 0 ? 0.0 : NM * zeta / qs
-        mu = ρ * vs^2 / visco_chi(ts, tsv, fq_ref)^2
-        return (ρ, vp, vs, ρ * vp^2 / visco_chi(ts, tp, fq_ref)^2 - 2mu, mu, tp, tsv)
+        V = vti_moduli(ρ, vp, vs, ε, δ, γ, visco_chi(ts, tp, fq_ref), visco_chi(ts, tsv, fq_ref))
+        return (ρ, vp, vs, V..., tp, tsv, vp * sqrt(1 + 2ε), θ)
     end
-    MD = moduli.(map(A -> sides(A)[1], (ρn, vpn, vsn, qpn, qsn))...)
-    MU = moduli.(map(A -> sides(A)[2], (ρn, vpn, vsn, qpn, qsn))...)
+    nodes = (ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn)
+    MD = moduli.(map(A -> sides(A)[1], nodes)...)
+    MU = moduli.(map(A -> sides(A)[2], nodes)...)
     dn(q) = getindex.(MD, q)
     up(q) = getindex.(MU, q)
-    # (q: 1 ρ, 2 vp, 3 vs, 4 λ, 5 μ, 6 τp, 7 τs) in the cells, at the vx and vz points, at the vertices
+    # the cells, the vx and vz points, the vertices
     function cellv(q)
         D, U = dn(q), up(q)
         return [(U[i, c] + U[i+1, c] + D[i, c+1] + D[i+1, c+1]) / 4 for i in 1:nx-1, c in 1:nz-1]
@@ -399,8 +505,6 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
         return [(D[c, k] + D[c+1, k] + U[c, k] + U[c+1, k]) / 4 for c in 1:nx-1, k in 1:nz]
     end
     hm(a, b) = a == b ? a : (a <= 0 || b <= 0) ? 0.0 : 2a * b / (a + b)
-    muv = hm.(dn(5), up(5))
-    tsv = (dn(7) .+ up(7)) ./ 2
     # the metric: cells (exact differences), vertices (central, one-sided at the ends)
     xξc = [gx[i+1] - gx[i] for i in 1:nx-1, c in 1:nz-1]
     zξc = [(Zm[i+1, c] - Zm[i, c] + Zm[i+1, c+1] - Zm[i, c+1]) / 2 for i in 1:nx-1, c in 1:nz-1]
@@ -412,19 +516,21 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     Jc = xξc .* zηc
     minimum(Jc) > 0 && minimum(zηv) > 0 || error("curvilinear grid: the mesh folds")
     # the norms: cell areas, the dual areas of the vertices (¼ of the adjacent cells) and of the velocity points (½)
-    Wv = [sum(Jc[a, b] for a in max(i - 1, 1):min(i, nx - 1), b in max(k - 1, 1):min(k, nz - 1)) / 4 for i in 1:nx, k in 1:nz]
+    adj(i, k) = ((a, b) for a in max(i - 1, 1):min(i, nx - 1), b in max(k - 1, 1):min(k, nz - 1))
+    Wv = [sum(Jc[a, b] for (a, b) in adj(i, k)) / 4 for i in 1:nx, k in 1:nz]
     Wx = [sum(Jc[a, c] for a in max(i - 1, 1):min(i, nx - 1)) / 2 for i in 1:nx, c in 1:nz-1]
     Wz = [sum(Jc[c, b] for b in max(k - 1, 1):min(k, nz - 1)) / 2 for c in 1:nx-1, k in 1:nz]
     Ac, Bc, Cc = 1 ./ xξc, -zξc ./ (xξc .* zηc), 1 ./ zηc
     Av, Bv, Cv = 1 ./ xξv, -zξv ./ (xξv .* zηv), 1 ./ zηv
     ρx, ρz = xptv(1), zptv(1)
     # impedance at the sides and the bottom (normal ≈ horizontal at the sides (exact: vertical columns), vertical at the
-    # bottom): a = v ds / W (the normal speed vp for the normal component, vs for the tangential one, half a cell inside)
+    # bottom): a = v ds / W (the normal speed (sides: horizontal qP) for the normal component, vs for the tangential one, half
+    # a cell inside)
     ax, az = zeros(nx, nz - 1), zeros(nx - 1, nz)
     if absorber !== :none
-        vpx, vsx, vpz, vsz = xptv(2), xptv(3), zptv(2), zptv(3)
+        vpx, vhx, vsx, vpz, vsz = xptv(2), xptv(11), xptv(3), zptv(2), zptv(3)
         for c in 1:nz-1, i in (1, nx)
-            ax[i, c] += vpx[i, c] * (Zm[i, c+1] - Zm[i, c]) / Wx[i, c]
+            ax[i, c] += vhx[i, c] * (Zm[i, c+1] - Zm[i, c]) / Wx[i, c]
         end
         for k in 1:nz, (i, ig) in ((1, 1), (nx - 1, nx))
             ds = ((k > 1 ? Zm[ig, k] - Zm[ig, k-1] : 0.0) + (k < nz ? Zm[ig, k+1] - Zm[ig, k] : 0.0)) / 2
@@ -439,25 +545,51 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
         end
     end
     iMx, iMz = 1 ./ (ρx .* Wx), 1 ./ (ρz .* Wz)
-    lamc, muc = cellv(4), cellv(5)
+    wxc, wzc, s13c, mu55c = cellv(4), cellv(5), cellv(6), cellv(7)
+    tpc, tsc = cellv(9), cellv(10)
+    # (stations: λ of vertical P waves and C55 in the cells)
+    Grec = (; lam=loc(wzc .^ 2 .- 2mu55c), mu=loc(mu55c))
     # the device arrays: per kernel what it reads (Metal: 4 kB of arguments)
-    Gs = (; Ac=loc(Ac), Bc=loc(Bc), Cc=loc(Cc), Av=loc(Av), Bv=loc(Bv), Cv=loc(Cv), lam=loc(lamc), mu=loc(muc), muv=loc(muv),
-          tp=attenuation ? loc(cellv(6)) : nothing, ts=attenuation ? loc(cellv(7)) : nothing, tsv=attenuation ? loc(tsv) : nothing)
+    metric = (; Ac=loc(Ac), Bc=loc(Bc), Cc=loc(Cc), Av=loc(Av), Bv=loc(Bv), Cv=loc(Cv))
+    vti = (; wx=loc(wxc), wz=loc(wzc), s13=loc(s13c), tp=attenuation ? loc(tpc) : nothing, ts=attenuation ? loc(tsc) : nothing)
+    Gs = merge(metric, vti, (; muv=loc(hm.(dn(7), up(7))), tsv=attenuation ? loc((dn(10) .+ up(10)) ./ 2) : nothing))
+    z(s...) = KernelAbstractions.zeros(backend, FT, s...)
+    if tti
+        # the rotated C55 of the cells (the parts relaxing with Qp and Qs), their J-weighted means at the vertices (C̄55)
+        θc = cellv(12)
+        K = [ss_tti2(sincos(θc[I])..., wxc[I], wzc[I], s13c[I], mu55c[I], 0.0, 0.0, 1.0) for I in CartesianIndices(θc)]
+        Kp, Ks = [k[1][3] for k in K], [k[2][3] for k in K]
+        J4 = Jc ./ 4
+        C55 = [sum(J4[a, b] * (Kp[a, b] + Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k] for i in 1:nx, k in 1:nz]
+        C55t = [sum(J4[a, b] * (tpc[a, b] * Kp[a, b] + tsc[a, b] * Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k] for i in 1:nx, k in 1:nz]
+        Gt = merge(vti, (; mu=loc(mu55c), tilt=loc(θc), Kp=loc(Kp), Ks=loc(Ks), J4=loc(J4)))
+        Gv = (; C55=loc(C55), C55t=attenuation ? loc(C55t) : nothing, iWv=loc(1 ./ Wv))
+        tfields = merge((; Exx=z(nx - 1, nz - 1), Ezz=z(nx - 1, nz - 1), Exz=z(nx, nz), Yxz=z(nx - 1, nz - 1)),
+                        attenuation ? (; Hxz=z(nx - 1, nz - 1)) : (;))
+    else
+        Gt = Gv = nothing
+        tfields = (;)
+    end
     Gq = (; BWc=loc(Bc .* Jc), CWc=loc(Cc .* Jc), BWv=loc(Bv .* Wv), CWv=loc(Cv .* Wv))
     Gm = (; AWc=loc(Ac .* Jc), AWv=loc(Av .* Wv), iMx=loc(iMx), iMz=loc(iMz), ax=loc(ax), az=loc(az))
-    z(s...) = KernelAbstractions.zeros(backend, FT, s...)
     mem = attenuation ? (; R11=z(NM, nx - 1, nz - 1), R22=z(NM, nx - 1, nz - 1), R12=z(NM, nx, nz)) : (;)
     F = merge((; Vx=z(nx, nz - 1), Vz=z(nx - 1, nz), Sxx=z(nx - 1, nz - 1), Szz=z(nx - 1, nz - 1), Sxz=z(nx, nz),
-                 gx=z(nx, nz), gz=z(nx - 1, nz - 1), Qx=z(nx, nz), Qz=z(nx - 1, nz - 1)), mem)
+                 gx=z(nx, nz), gz=z(nx - 1, nz - 1), Qx=z(nx, nz), Qz=z(nx - 1, nz - 1)), mem, tfields)
     vel, str = (F.Vx, F.Vz), (F.Sxx, F.Szz, F.Sxz)
-    nd = (nx, nz)
+    nd, ndc = (nx, nz), (nx - 1, nz - 1)
     function momentum!(dtT, damp)
         foreach_cell!(backend, ssbp_q!, (F, Gq), (0, 0), nd)
         foreach_cell!(backend, ssbp_momentum!, (F, Gm, dtT, damp), (0, 0), nd)
     end
     function stress!(vc, dtT)
         foreach_cell!(backend, ssbp_grad!, (F,), (0, 0), nd)
-        foreach_cell!(backend, ssbp_stress!, (F, Gs, vc, dtT), (0, 0), nd)
+        if tti
+            foreach_cell!(backend, ssbp_strain!, (F, metric), (0, 0), nd)
+            foreach_cell!(backend, ssbp_tti_cells!, (F, Gt, vc, dtT), (0, 0), ndc)
+            foreach_cell!(backend, ssbp_tti_vertices!, (F, Gv, vc, dtT), (0, 0), nd)
+        else
+            foreach_cell!(backend, ssbp_stress!, (F, Gs, vc, dtT), (0, 0), nd)
+        end
     end
-    return (; nx, nz, gx, Zm, Zw, rows, attenuation, ts, F, Gs, Gq, Gm, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z)
+    return (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Grec, Gq, Gm, metric, Gt, Gv, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z)
 end

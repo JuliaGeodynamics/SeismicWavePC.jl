@@ -79,4 +79,26 @@ end
             @test isempty(reports)
         end
     end
+    # TTI (2D), and 3D (isotropic, TTI)
+    SW = SeismicWavePC
+    tti = addfield(m, (; epsilon=0.2 .* o, delta=0.1 .* o, gamma=0.1 .* o, tilt=30 .* o))
+    mesh3 = curvilinear_mesh(range(-5, 5, length=11), range(-4, 4, length=9), [(x, y) -> 0.3exp(-x^2 - y^2)]; dz=1.0, bottom=-5, sbp=:staggered)
+    o3 = ones(size(mesh3.z.val))
+    m3 = addfield(mesh3, (; rho=2600 .* o3, vp=5.5 .* o3, vs=3.2 .* o3, Qp=100 .* o3, Qs=50 .* o3))
+    t3 = addfield(m3, (; epsilon=0.2 .* o3, delta=0.1 .* o3, gamma=0.1 .* o3, tilt=30 .* o3, azimuth=20 .* o3))
+    for T in (Float32, Float64), vcq in (true, false)
+        vc = vcq ? SW.memory_coefficients(SW.relaxation_times(0.05, 5.0), 0.01, T) : nothing
+        O = SW.ssbp_operators(tti; T)
+        O3, P3 = SW.ssbp3_operators(m3; T), SW.ssbp3_operators(t3; T)
+        for (f, args, ijk) in ((SW.ssbp_strain!, (O.F, O.metric), (3, 4)), (SW.ssbp_tti_cells!, (O.F, O.Gt, vc, T(0.01)), (3, 4)),
+                               (SW.ssbp_tti_vertices!, (O.F, O.Gv, vc, T(0.01)), (3, 4)),
+                               (SW.ssbp3_grad!, (O3.F,), (3, 4, 2)), (SW.ssbp3_stress!, (O3.F, O3.Gs, vc, T(0.01)), (3, 4, 2)),
+                               (SW.ssbp3_q!, (O3.F, O3.Gq), (3, 4, 2)), (SW.ssbp3_momentum!, (O3.F, O3.Gm, T(0.01), true), (3, 4, 2)),
+                               (SW.ssbp3_strain!, (P3.F, P3.metricG), (3, 4, 2)), (SW.ssbp3_tti_cells!, (P3.F, P3.Gt, vc, T(0.01)), (3, 4, 2)),
+                               (SW.ssbp3_tti_edges!, (P3.F, P3.Ge, vc, T(0.01)), (3, 4, 2)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., ijk...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
 end

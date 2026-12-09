@@ -163,6 +163,61 @@ which hardly propagates and rings at the source and the nearest receivers (upper
 discrete free surface (other upwind SBP closures give it too) and is damped on sloping surfaces. Keep the source spectrum
 below it (8 points per minimum S wavelength: < 1 %), or the source a few wavelengths deep (25 m → 100 m: 9 % → 2 %).
 
+## Staggered SBP operators: validation
+
+The staggered SBP 2/1 operators of the curvilinear solver (`sbp = :staggered`, see
+[Curvilinear solver: method and related work](@ref)) against exact solutions and the collocated operators
+([`examples/staggered_sbp_benchmark.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/examples/staggered_sbp_benchmark.jl),
+about 10 minutes on a laptop).
+
+**Garvin's problem.** The setup of the section above (line explosion 25 m below a flat or 30° tilted surface), receivers at
+150, 300 and 500 m, the staggered solver with impedance absorbers. Its seismograms lie on the exact solution; the residual
+(gray, 10×) shrinks with the grid:
+
+![Garvin's problem with the staggered SBP operators](assets/staggered_sbp_garvin.png)
+
+The time-frequency misfits (worst over the receivers and both components) from 10 m to 1.25 m:
+
+![Convergence of the staggered and collocated SBP operators](assets/staggered_sbp_convergence.png)
+
+| Grid | tilt | collocated EM / PM (%) | staggered EM / PM (%) |
+|---|---|---|---|
+| 10 m | 0° | 40 / 9.3 | 16 / 12 |
+| 10 m | 30° | 4.1 / 1.2 | 13 / 3.3 |
+| 5 m | 0° | 0.55 / 0.10 | 3.6 / 3.5 |
+| 5 m | 30° | 0.05 / 0.04 | 1.8 / 0.75 |
+| 2.5 m | 0° | 0.04 / 0.03 | 1.1 / 1.0 |
+| 2.5 m | 30° | 0.04 / 0.01 | 0.6 / 0.14 |
+| 1.25 m | 0° | 0.03 / 0.01 | 0.34 / 0.28 |
+| 1.25 m | 30° | 0.02 / 0.01 | 0.19 / 0.05 |
+
+The staggered operators converge at close to second order (3–5× per halving of the spacing) and are stable on the tilted
+surface. At equal spacing the collocated upwind operators of order 7 are 10–30× more accurate (at 10 m, about 4 points per
+minimum S wavelength, both are under-resolved).
+
+**Topography, a curved interface and attenuation.** A thrust (Mw 3) under a 1.2 km high Gaussian hill, a sinusoidal
+interface at about 4 km depth, Qp = 200 and Qs = 100; stations A and B on the surface, C at 8 km depth. The staggered
+solver against the collocated one (62.5 m):
+
+![Staggered and collocated SBP operators: hill, interface, Q](assets/staggered_sbp_hill.png)
+
+The waveforms differ by 1–4 % at 100 m and by 0.4–2 % at 50 m.
+
+**Anisotropy and 3D.** Left: the same 2D model with VTI (ε = 0.25, δ = 0.1, γ = 0.15) and a symmetry axis tilted by
+30° + x/km. Right: a 3D model with a Gaussian hill, a curved interface, Q, VTI and an axis tilted by 30° + 2x/km towards the
+azimuth 40° + 3y/km (a double couple at 5.5 km depth). The numbers are the differences to the collocated solver per station
+over all components (traces from bottom to top: v_x, [v_y,] v_z):
+
+![Staggered and collocated SBP operators: TTI in 2D and 3D](assets/staggered_sbp_anisotropy.png)
+
+| Model | Spacing | Station A | Station B | Station C |
+|---|---|---|---|---|
+| 2D TTI | 100 m / 50 m | 2.4 / 1.1 % | 2.3 / 1.0 % | 3.4 / 1.7 % |
+| 3D TTI | 250 m / 125 m | 8.5 / 4.4 % | 6.8 / 3.5 % | 5.4 / 2.7 % |
+
+The differences halve with the spacing, as for isotropic media (3D isotropic and VTI: 6–8 % at 250 m, 3–4 % at 125 m).
+A second-order scheme needs more points per wavelength than the collocated operators of order 7 for the same accuracy.
+
 ## Rayleigh waves in firn
 
 Firn (compacting snow over glacial ice) has a strong velocity gradient: vs grows from about 300 m/s at the surface to

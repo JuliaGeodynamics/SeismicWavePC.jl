@@ -1,6 +1,6 @@
 # Curvilinear (terrain-following) grids: SBP operators, the mesh and its blocks, agreement with the staggered solver on a
 # flat model (moment tensor source, attenuation), Rayleigh waves with stations exactly on the surface, and a model with
-# topography and a curved interface (stability, Float32); the staggered SBP 2/1 operators (sbp = :staggered).
+# topography and a curved interface (stability, Float32); the staggered SBP 2/1 operators (sbp = :staggered, 2D and 3D).
 using SeismicWavePC, GeophysicalModelGenerator, LinearAlgebra, NCDatasets, Test
 const SW = SeismicWavePC
 isdefined(@__MODULE__, :rayleigh_modes) || include("rayleigh_modes.jl")
@@ -905,6 +905,43 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             a, b = at(rs, rs.u[:, c, k])[1:480], at(rc, rc.u[:, c, k])[1:480]
             @test norm(a - b) / norm(b) < 0.03
         end
+        # anisotropy: TTI keeps the energy form (tilted axis, topography, an interface); tilt 0 = VTI and tilt 90° = VTI with
+        # x and z swapped (homogeneous, equal spacing, before boundary waves); against the collocated solver (measured: VTI
+        # 0.6–4.9 %, TTI 0.7–4.3 % at 100 m, half that at 50 m)
+        th = (; epsilon=0.25, delta=0.1, gamma=0.15)
+        ani(mesh; tilt=nothing) = (o = ones(size(mesh.z.val)); m = addfield(lay(mesh), map(v -> v .* o, th));
+                                   tilt === nothing ? m : addfield(m, (; tilt=tilt .+ 0 .* o)))
+        tl(mesh) = addfield(ani(mesh), (; tilt=30 .+ mesh.x.val))
+        O = SW.ssbp_operators(tl(curvilinear_mesh(range(-10, 10, length=41), [hill, mh]; dz=0.5, bottom=-12, sbp=:staggered)); absorber=:none)
+        @test O.tti
+        u, v = map(V -> randn(size(V)), O.vel), map(V -> randn(size(V)), O.vel)
+        @test ip(u, K(v)) ≈ ip(K(u), v) rtol = 1e-12
+        @test ip(v, K(v)) < 0
+        hm = (; rho=2500.0, vp=4.0, vs=2.3, epsilon=0.25, delta=0.1, gamma=0.2, Qp=80.0, Qs=40.0)
+        hmesh = curvilinear_mesh(range(-6, 6, length=61), [x -> 0.0]; dz=0.2, bottom=-12, sbp=:staggered)
+        x0, z0 = hmesh.x.val[31, 1, 31], hmesh.z.val[31, 1, 31]
+        hmed(; kw...) = addfield(hmesh, map(v -> v .* ones(size(hmesh.z.val)), merge(hm, values(kw))))
+        offs = [(a, b) for a in (-4, 0, 3) for b in (-3, 0, 4) if (a, b) != (0, 0)]
+        hst(swap) = [Station("r$j", x0 + 0.2(swap ? b : a), 0.0, z0 + 0.2(swap ? a : b)) for (j, (a, b)) in enumerate(offs)]
+        hrun(m, f, sts) = simulate(m; grid=:curvilinear, sbp=:staggered, dt=0.01, tmax=1.2, T=Float64, verbose=false, stations=sts,
+                                   sources=ForceSource(x0, 0.0, z0; f..., trise=0.3, t0=0.3))
+        hv = hrun(hmed(), (; fz=1e15), hst(false))
+        rmax(a, b) = maximum(abs, a - b) / maximum(abs, b)
+        @test rmax(hrun(hmed(tilt=0.0), (; fz=1e15), hst(false)).v, hv.v) < 1e-12
+        h90 = hrun(hmed(tilt=90.0), (; fx=1e15), hst(true))
+        @test rmax(h90.v[:, 1, :], hv.v[:, 2, :]) < 1e-12 && rmax(h90.v[:, 2, :], hv.v[:, 1, :]) < 1e-12
+        for mk in (ani, tl)
+            rc = simulate(mk(curvilinear_mesh(range(-15, 15, length=241), [hill, mh]; dz=0.125, bottom=-14)); grid=:curvilinear, tmax=8.0,
+                          sources=src, stations=st, T=Float64, verbose=false)
+            rs = simulate(mk(curvilinear_mesh(range(-15, 15, length=301), [hill, mh]; dz=0.1, bottom=-14, sbp=:staggered)); grid=:curvilinear,
+                          sbp=:staggered, tmax=8.0, sources=src, stations=st, T=Float64, verbose=false)
+            for n in 1:3, c in 1:2
+                a, b = at(rs, rs.v[:, c, n]), at(rc, rc.v[:, c, n])
+                @test norm(a - b) / norm(b) < 0.06
+            end
+        end
+        @test_throws "azimuth" simulate(hmed(azimuth=10.0); grid=:curvilinear, sbp=:staggered, tmax=0.1, verbose=false,
+                                        sources=ForceSource(x0, 0.0, z0; fz=1.0))
         # stable and absorbing (impedance, sponge), Float32, the wavefield and snapshots
         m = lay(curvilinear_mesh(range(-20, 20, length=161), [hill, mh]; dz=0.25, bottom=-30, sbp=:staggered))
         fsrc = ForceSource(0.0, 0.0, -10.0; fz=1e15, trise=2.0)
@@ -924,5 +961,86 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "P-SV only" simulate(m; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "absorber" simulate(m; grid=:curvilinear, sbp=:staggered, absorber=:pml, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "sbp = :collocated or :staggered" simulate(m; grid=:curvilinear, sbp=:other, tmax=0.1, sources=fsrc, verbose=false)
+    end
+    cvpart(2) && @testset "staggered SBP 2/1 in 3D (sbp = :staggered): energy, TTI, against the collocated solver" begin
+        topo3(x, y) = 0.8 * exp(-(x^2 + (y - 0.5)^2) / (2 * 2.0^2))
+        moho3(x, y) = -4.0 + 0.5 * sin(2π * x / 10) * cos(2π * y / 12)
+        function model3(mesh, kind)
+            X, Y, Z = mesh.x.val, mesh.y.val, mesh.z.val
+            low = Z .< moho3.(X, Y) .- 1e-9
+            o = ones(size(Z))
+            fl = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o)
+            kind === :iso || (fl = merge(fl, (; epsilon=ifelse.(low, 0.1, 0.2), delta=0.08 .* o, gamma=0.12 .* o)))
+            kind === :tti && (fl = merge(fl, (; tilt=30 .+ 2 .* X, azimuth=40 .+ 3 .* Y)))
+            return addfield(mesh, fl)
+        end
+        # energy form: v -> M⁻¹ 𝔅ᵀ W C 𝔅 v self-adjoint and negative definite (topography, an interface; isotropic, TTI)
+        small = curvilinear_mesh(range(-6, 6, length=13), range(-5, 5, length=11), [topo3, moho3]; dz=1.0, bottom=-10, sbp=:staggered)
+        for kind in (:iso, :tti)
+            O = SW.ssbp3_operators(model3(small, kind); absorber=:none)
+            @test O.tti == (kind === :tti) && length(O.rows) == 1
+            function K3(v)
+                foreach(copyto!, O.vel, v)
+                foreach(S -> fill!(S, 0), O.str)
+                O.stress!(nothing, 1.0)
+                foreach(V -> fill!(V, 0), O.vel)
+                O.momentum!(1.0, false)
+                return map(copy, O.vel)
+            end
+            M = (O.iMx, O.iMy, O.iMz)
+            ip3(a, b) = sum(sum(a[c] .* b[c] ./ M[c]) for c in 1:3)
+            u, v = map(V -> randn(size(V)), O.vel), map(V -> randn(size(V)), O.vel)
+            @test ip3(u, K3(v)) ≈ ip3(K3(u), v) rtol = 1e-12
+            @test ip3(v, K3(v)) < 0
+        end
+        # TTI: tilt 0 with any azimuth = VTI, the axis along y = VTI with y and z swapped (homogeneous, equal spacing)
+        th = (; rho=2500.0, vp=4.0, vs=2.3, epsilon=0.25, delta=0.1, gamma=0.2, Qp=80.0, Qs=40.0)
+        mesh3 = curvilinear_mesh(range(-3, 3, length=31), range(-3, 3, length=31), [(x, y) -> 0.0]; dz=0.2, bottom=-6, sbp=:staggered)
+        p0 = (mesh3.x.val[16, 16, 16], mesh3.y.val[16, 16, 16], mesh3.z.val[16, 16, 16])
+        med3(; kw...) = addfield(mesh3, map(v -> v .* ones(size(mesh3.z.val)), merge(th, values(kw))))
+        d3 = [(2, -1, 3), (-3, 2, 1), (1, 3, -2), (0, 0, 3), (3, 0, 0)]
+        st3(p) = [Station("r$j", (p0 .+ 0.2 .* d[collect(p)])...) for (j, d) in enumerate(d3)]
+        run3(m, f, sts) = simulate(m; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=0.9, T=Float64, verbose=false, stations=sts,
+                                   sources=ForceSource(p0...; f..., trise=0.3, t0=0.3))
+        rmax(a, b) = maximum(abs, a - b) / maximum(abs, b)
+        v3 = run3(med3(), (; fz=1e15), st3((1, 2, 3)))
+        @test rmax(run3(med3(tilt=0.0, azimuth=37.0), (; fz=1e15), st3((1, 2, 3))).v, v3.v) < 1e-12
+        hy = run3(med3(tilt=90.0, azimuth=90.0), (; fy=1e15), st3((1, 3, 2)))
+        @test rmax(hy.v[:, [1, 3, 2], :], v3.v) < 1e-12
+        # stable without absorbing boundaries, absorbed with them (impedance, sponge); Float32; the wavefield and snapshots
+        m = model3(curvilinear_mesh(range(-10, 10, length=21), range(-8, 8, length=17), [topo3, moho3]; dz=1.0, bottom=-15, sbp=:staggered), :iso)
+        src = DoubleCoupleSource(1.0, -2.0, -8.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.5)
+        st = [Station("a", 3.0, 2.0, 0.0; surface=true), Station("b", -4.0, -3.0, -7.0)]
+        r0 = simulate(m; sbp=:staggered, tmax=30.0, sources=src, stations=st, absorber=:none, T=Float64, verbose=false)
+        v0 = vec(maximum(abs, r0.v; dims=(2, 3)))
+        @test maximum(v0[end÷2:end]) < 3maximum(v0[1:end÷2])
+        for absorber in (:impedance, :cerjan)
+            r64 = simulate(m; sbp=:staggered, tmax=30.0, sources=src, stations=st, T=Float64, verbose=false, absorber)
+            r32 = simulate(m; sbp=:staggered, dt=r64.t[2] - r64.t[1], tmax=30.0, sources=src, stations=st, T=Float32, verbose=false, absorber)
+            v = vec(maximum(abs, r64.v; dims=(2, 3)))
+            @test maximum(v[end-50:end]) < 0.05maximum(v)
+            @test norm(r32.v - r64.v) / norm(r64.v) < 1e-4
+            @test size(r64.v, 2) == 3 && size(r64.stress, 2) == 6 && size(r64.wavefield.fields.V[3]) == size(m.z.val)
+        end
+        times = Float64[]
+        simulate(m; sbp=:staggered, tmax=2.0, sources=src, snapshot_every=10, verbose=false,
+                 callback=(w, t) -> (push!(times, t); @assert size(w.fields.V[2]) == size(m.z.val)))
+        @test length(times) > 2 && times[1] == 0
+        # against the collocated solver: topography, a curved interface, Q, TTI (measured: 5.4–8.5 % per station at 250 m,
+        # half that at 125 m)
+        L = 7.0
+        src = DoubleCoupleSource(-1.0, 0.5, -5.5; Mw=3.0, strike=30, dip=60, rake=70, trise=2.0)
+        sts = [Station("a", 2.5, 1.5, 0.0; surface=true), Station("b", 0.0, 0.5, 0.0; surface=true), Station("c", -3.0, -2.0, -6.5)]
+        mk(sbp) = model3(curvilinear_mesh(range(-L, L, length=57), range(-L, L, length=57), [topo3, moho3]; dz=0.25, bottom=-11, sbp), :tti)
+        rc = simulate(mk(:collocated); tmax=7.6, sources=src, stations=sts, T=Float32, verbose=false)
+        rs = simulate(mk(:staggered); sbp=:staggered, tmax=7.6, sources=src, stations=sts, T=Float32, verbose=false)
+        at3(r, u) = [(j = clamp(searchsortedlast(r.t, τ), 1, length(r.t) - 1); u[j] + (u[j+1] - u[j]) * (τ - r.t[j]) / (r.t[j+1] - r.t[j])) for τ in 0.05:0.01:7.5]
+        for n in 1:3
+            a, b = reduce(vcat, at3(rs, rs.v[:, c, n]) for c in 1:3), reduce(vcat, at3(rc, rc.v[:, c, n]) for c in 1:3)
+            @test norm(a - b) / norm(b) < 0.1
+        end
+        # not (yet) supported
+        @test_throws "one process" simulate(m; sbp=:staggered, nproc=2, tmax=0.1, sources=src, verbose=false)
+        @test_throws "absorber" simulate(m; sbp=:staggered, absorber=:pml, tmax=0.1, sources=src, verbose=false)
     end
 end
