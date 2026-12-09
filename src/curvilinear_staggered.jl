@@ -216,63 +216,68 @@ end
     return nothing
 end
 
-# Sources (one thread: they are few and may share points). Forces on the velocities: v += dt F s φ / M; moment tensors on the
-# stresses (stress glut): σ -= M s φ / W, so that -𝔅ᵀ W σ gets the discrete -M : ∇δ. `S.g`: the grid of the entry (forces: 1 vx,
-# 2 vz; moments: 1 cells (σxx, σzz), 2 vertices (σxz)).
-Base.@propagate_inbounds function ssbp_force!(F, S, it, dt)
-    for m in 1:length(S.g)
-        n = S.n[m]
-        s = dt * S.c[m] * S.s[n, it]
-        if S.g[m] == 1
-            F.Vx[S.i[m], S.k[m]] += S.F[n, 1] * s
-        else
-            F.Vz[S.i[m], S.k[m]] += S.F[n, 2] * s
-        end
-    end
-    return nothing
-end
-Base.@propagate_inbounds function ssbp_moment!(F, S, it)
-    for m in 1:length(S.g)
-        n = S.n[m]
-        s = S.c[m] * S.s[n, it]
-        i, k = S.i[m], S.k[m]
-        if S.g[m] == 1
-            F.Sxx[i, k] -= S.M[n, 1] * s
-            F.Szz[i, k] -= S.M[n, 2] * s
-        else
-            F.Sxz[i, k] -= S.M[n, 3] * s
-        end
+# Sources and stations (all staggered SBP solvers; the driver `simulate_ssbp` builds the tables). Sources run in one thread
+# (they are few and may share points): forces on the velocities, v += dt F s φ / M; moment tensors on the stresses (stress
+# glut), σ -= M s φ / W, so that -𝔅ᵀ W σ gets the discrete -M : ∇δ. An entry: field `q`, linear index `L`, amplitude `a`
+# (the interpolation weight times 1/M or 1/W times the source component), source `n`.
+"Sources: `fields[q][L] += f a s(n, it)` (forces: f = dt; moment tensors: f = -1)."
+Base.@propagate_inbounds function ssbp_inject!(fields, S, it, f)
+    for m in 1:S.m
+        fields[S.q[m]][S.L[m]] += f * S.a[m] * S.s[S.n[m], it]
     end
     return nothing
 end
 
-# Stations: bilinear interpolation (linear extrapolation half a cell to the surface) on the grid `g` (1 vx, 2 vz, 3 cells,
-# 4 vertices): first indices `St.i`, `St.k` and the weights `St.w[g, 1:4, n]` of (i, k), (i+1, k), (i, k+1), (i+1, k+1).
-Base.@propagate_inbounds function ss_sample(A, St, g, n)
-    i, k = St.i[g, n], St.k[g, n]
-    return St.w[g, 1, n] * A[i, k] + St.w[g, 2, n] * A[i+1, k] + St.w[g, 3, n] * A[i, k+1] + St.w[g, 4, n] * A[i+1, k+1]
+# Stations: (multi)linear interpolation (linear extrapolation half a cell to the surface) from the table `g` (the
+# velocities, then the stresses, then the recording moduli): linear indices `St.L[g, :, n]` and weights `St.w[g, :, n]`.
+Base.@propagate_inbounds function ss_samp(A, St, g, n)
+    s = zero(eltype(A))
+    for a in axes(St.w, 2)
+        s += St.w[g, a, n] * A[St.L[g, a, n]]
+    end
+    return s
 end
 "v^{n-1/2} at the stations (before the momentum update of a recording step)."
-Base.@propagate_inbounds function ssbp_vprev!(prev, F, St, n)
-    prev[1, n] = ss_sample(F.Vx, St, 1, n)
-    prev[2, n] = ss_sample(F.Vz, St, 2, n)
+Base.@propagate_inbounds function ssbp_vprev!(prev, vel, St, n)
+    for c in 1:length(vel)
+        prev[c, n] = ss_samp(vel[c], St, c, n)
+    end
 end
-"As `record_cv!`: v(tₙ), u(tₙ), σⁿ and the strain at the recording steps; u += v^{n+1/2} dt."
-Base.@propagate_inbounds function ssbp_record!(rec, acc, prev, F, G, St, itw, dt, n)
-    v1, v2 = ss_sample(F.Vx, St, 1, n), ss_sample(F.Vz, St, 2, n)
+"As `record_cv!`: v(tₙ), u(tₙ), σⁿ and the strain (`strain(σ, moduli)`) at the recording steps; u += v^{n+1/2} dt."
+Base.@propagate_inbounds function ssbp_record!(rec, acc, prev, vel, str, grec, strain::S, St, itw, dt, n) where {S}
+    nv, ns = length(vel), length(str)
     if itw > 0
-        s11, s22, s12 = ss_sample(F.Sxx, St, 3, n), ss_sample(F.Szz, St, 3, n), ss_sample(F.Sxz, St, 4, n)
-        l, m = ss_sample(G.lam, St, 3, n), ss_sample(G.mu, St, 3, n)
-        d = 4m * (l + m)
-        e = iszero(m) ? ((s11 + s22) / 4l, (s11 + s22) / 4l, m) : (((l + 2m) * s11 - l * s22) / d, ((l + 2m) * s22 - l * s11) / d, s12 / (2m))
-        q = ((prev[1, n] + v1) / 2, (prev[2, n] + v2) / 2, acc[1, n], acc[2, n], s11, s22, s12, e...)
-        for j in 1:10
-            rec[itw, j, n] = q[j]
+        σ = ntuple(c -> ss_samp(str[c], St, nv + c, n), St.ns)
+        e = strain(σ, map((A, c) -> ss_samp(A, St, nv + ns + c, n), grec, ntuple(identity, Val(length(grec)))))
+        for c in 1:nv
+            rec[itw, c, n] = (prev[c, n] + ss_samp(vel[c], St, c, n)) / 2
+            rec[itw, nv+c, n] = acc[c, n]
+        end
+        for c in 1:ns
+            rec[itw, 2nv+c, n] = σ[c]
+            rec[itw, 2nv+ns+c, n] = e[c]
         end
     end
-    acc[1, n] += v1 * dt
-    acc[2, n] += v2 * dt
+    for c in 1:nv
+        acc[c, n] += ss_samp(vel[c], St, c, n) * dt
+    end
 end
+"The strains of the stations from the stresses: 2D P-SV (moduli λ, μ of the cells; fluids: the volumetric strain, split)."
+@inline function ss_strain_psv(σ, g)
+    s11, s22, s12 = σ
+    l, m = g
+    d = 4m * (l + m)
+    return iszero(m) ? ((s11 + s22) / 4l, (s11 + s22) / 4l, m) : (((l + 2m) * s11 - l * s22) / d, ((l + 2m) * s22 - l * s11) / d, s12 / (2m))
+end
+"3D: (xx, yy, zz, yz, xz, xy) from λ, μ of the cells."
+@inline function ss_strain_3d(σ, g)
+    l, m = g
+    tr = (σ[1] + σ[2] + σ[3]) * l / (3l + 2m)
+    ef = (σ[1] + σ[2] + σ[3]) / 9l
+    return iszero(m) ? (ef, ef, ef, m, m, m) : ((σ[1] - tr) / 2m, (σ[2] - tr) / 2m, (σ[3] - tr) / 2m, σ[4] / 2m, σ[5] / 2m, σ[6] / 2m)
+end
+"SH: εyz = σyz/(2 C44), εxy = σxy/(2 C66)."
+@inline ss_strain_sh(σ, g) = (iszero(g[1]) ? g[1] : σ[1] / (2g[1]), iszero(g[2]) ? g[2] : σ[2] / (2g[2]))
 
 """
 The time step of the staggered SBP solvers: 90 % of the leapfrog limit 2/√λ, λ the largest eigenvalue of
@@ -297,151 +302,185 @@ function ssbp_time_step(vel, str, stress!, momentum!, backend, ::Type{FT}) where
     return 0.9 * 2 / sqrt(λ)
 end
 
+"""
+Checkpoints of the staggered SBP solvers: the state (velocities, stresses, memory variables and `extra`, e.g. the
+recording), the file `checkpoint.jls` and the first step (`restart`: from the file).
+"""
+function ssbp_checkpoint(F, extra, checkpoint, restart, nt, verbose)
+    ckp = checkpoint === nothing ? nothing : "$checkpoint.jls"
+    restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")
+    state = (Tuple(getfield(F, k) for k in keys(F) if occursin(r"^(V[xyz]|S[xyz]{1,2}|R[0-9]+|P[a-z0-9]+)$", string(k)))..., extra...)
+    it0 = restart ? load_state!(state, ckp, nt) + 1 : 1
+    restart && verbose && @printf("  restart from step %d\n", it0 - 1)
+    return ckp, state, it0
+end
+"Write the checkpoint after step `it` (every `every` steps, not after the last)."
+function ssbp_save(ckp, state, it, nt, every, backend)
+    (ckp === nothing || every <= 0 || it % every != 0 || it >= nt) && return nothing
+    KernelAbstractions.synchronize(backend)
+    save_state(ckp, it, nt, state)
+end
+
 # ------------------------------------------------------------------ the solver
 
 """
-    simulate_ssbp(model; ...)
+    simulate_ssbp(model; dims = 2, wave = :psv, ...)
 
-2D P-SV on a deformed `CartData` (or `DistributedModel`, one process) with the staggered SBP 2/1 operators: called by
-[`simulate_curvilinear`](@ref) for `sbp = :staggered` (see the top of curvilinear_staggered.jl). The mesh: vertical columns,
-x and z increasing with the indices (any spacing; a uniform one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers
-`:impedance`, `:cerjan`, `:none`; attenuation; VTI and TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`); force
-and moment-tensor sources and a `TeleseismicWave` (`:p` or `:sv`; see curvilinear_staggered_teleseismic.jl); stations; the
-wavefield and snapshots (`snapshot_every`, `callback`).
+2D (P-SV or SH) or 3D (`dims = 3`) on a deformed `CartData` (or `DistributedModel`, one process) with the staggered SBP
+2/1 operators: called by [`simulate_curvilinear`](@ref) and `simulate_curvilinear3d` for `sbp = :staggered` (see the top of
+curvilinear_staggered.jl). The mesh: vertical columns, x (and y) and z increasing with the indices (any spacing; a uniform
+one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:cerjan`, `:none`; attenuation; VTI and
+TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and in 2D P-SV a
+`TeleseismicWave` (`:p` or `:sv`; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
+(`snapshot_every`, `callback`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
+
+The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describe their layout: the grids of the fields
+(kind t: per axis whether a point lies between two nodes), the force and moment components on each field and the 1/mass,
+1/W of their points, and what the stations record. This driver does the rest the same way for all of them.
 """
-function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, sources, stations, stf, tbeg, absorber, na,
-                       fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback, backend,
-                       T::Type{FT}, verbose, wavefield, jump) where {FT}
+function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, dt, nt, tmax, sources, stations, stf, tbeg,
+                       absorber, na, fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback,
+                       checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump) where {FT}
     srcs = sources isa AbstractVector ? sources : [sources]
     all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("sbp = :staggered: one TeleseismicWave at a time")
+    isempty(tws) || (dims == 2 && wave === :psv) || error("sbp = :staggered: TeleseismicWave in 2D P-SV only")
     srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
-    ops = ssbp_operators(model; absorber, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)
-    (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z) = ops
+    kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)
+    O = dims == 3 ? ssbp3_operators(model; kw...) : wave === :sh ? ssbp_sh_operators(model; kw...) : ssbp_operators(model; kw...)
+    (; N, gax, Zm, F, vel, str, momentum!, stress!) = O
+    sz = size(Zm)
     dt === nothing && (dt = ssbp_time_step(vel, str, stress!, momentum!, backend, FT))
     nt = something(nt, tmax === nothing ? nothing : round(Int, tmax / dt))
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(dt)
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
-    TS = isempty(tws) ? nothing : teleseismic_ssbp(tws[1], ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
-    vc = attenuation ? memory_coefficients(ts, dt, FT) : nothing
-    # Cerjan sponge: per step at the sides and the bottom (node distances, as curvilinear.jl; half a node for the cells)
-    cj(ξ, η) = cerjan_factor(ξ, nx, na) * cerjan_factor(η, typemax(Int), na)
-    sponge = nothing                                          # (vx, vz, σxx, σzz, σxz)
-    if absorber === :cerjan
-        gc = loc([cj(c + 0.5, b + 0.5) for c in 1:nx-1, b in 1:nz-1])
-        sponge = (loc([cj(i, c + 0.5) for i in 1:nx, c in 1:nz-1]), loc([cj(c + 0.5, k) for c in 1:nx-1, k in 1:nz]), gc, gc,
-                  loc([cj(i, k) for i in 1:nx, k in 1:nz]))
+    TS = isempty(tws) ? nothing : teleseismic_ssbp(tws[1], O, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
+    vc = O.attenuation ? memory_coefficients(O.ts, dt, FT) : nothing
+    O.pml === nothing || O.pml_setup!(dt, maximum(s -> 1 / s.trise, srcs))
+    kdims(t) = ntuple(d -> sz[d] - t[d], N)
+    # Cerjan sponge (node distances to the sides and the bottom; half a node for the points between nodes)
+    function sponge_of(t)
+        A = zeros(kdims(t))
+        for I in CartesianIndices(A)
+            p = ntuple(d -> I[d] + 0.5t[d], N)
+            A[I] = prod(cerjan_factor(p[d], d == N ? typemax(Int) : sz[d], na) for d in 1:N)
+        end
+        return O.loc(A)
     end
-    # points → fractional node indices (ξ, η): linear in the columns
-    function xcol(x)
-        gx[1] - 1e-6 <= x <= gx[end] + 1e-6 || error("the point at x = $(x / 1e3) km is outside the model")
-        i0 = clamp(searchsortedlast(gx, x), 1, nx - 1)
-        return i0, (x - gx[i0]) / (gx[i0+1] - gx[i0])
+    sponge = absorber === :cerjan ? (map(sponge_of, O.velk), map(sponge_of, O.strk)) : nothing
+    # points → fractional node indices (ξ, [ψ,] η): linear in the columns
+    function axcol(g, x, name)
+        g[1] - 1e-6 <= x <= g[end] + 1e-6 || error("the point at $name = $(x / 1e3) km is outside the model")
+        i0 = clamp(searchsortedlast(g, x), 1, length(g) - 1)
+        return i0, (x - g[i0]) / (g[i0+1] - g[i0])
     end
-    function locate(x, z)
-        i0, t = xcol(x)
-        col = [(1 - t) * Zm[i0, k] + t * Zm[i0+1, k] for k in 1:nz]
-        col[1] - 1e-6 <= z <= col[end] + 1e-6 || error("the point ($(x / 1e3), $(z / 1e3)) km is outside the model")
-        k0 = clamp(searchsortedlast(col, z), 1, nz - 1)
-        return i0 + t, k0 + (z - col[k0]) / (col[k0+1] - col[k0])
+    horizontal(s) = N == 3 ? (axcol(gax[1], 1e3s.x, "x"), axcol(gax[2], 1e3s.y, "y")) : (axcol(gax[1], 1e3s.x, "x"),)
+    function locate(s)
+        h = horizontal(s)
+        z = 1e3s.z
+        col = if N == 3
+            ((i0, a), (j0, b)) = h
+            [(1 - a) * (1 - b) * Zm[i0, j0, k] + a * (1 - b) * Zm[i0+1, j0, k] + (1 - a) * b * Zm[i0, j0+1, k] + a * b * Zm[i0+1, j0+1, k] for k in 1:sz[N]]
+        else
+            ((i0, a),) = h
+            [(1 - a) * Zm[i0, k] + a * Zm[i0+1, k] for k in 1:sz[N]]
+        end
+        col[1] - 1e-6 <= z <= col[end] + 1e-6 || error("the point ($(s.x), $(s.y), $(s.z)) km is outside the model")
+        k0 = clamp(searchsortedlast(col, z), 1, sz[N] - 1)
+        return (map(sum, h)..., k0 + (z - col[k0]) / (col[k0+1] - col[k0]))
     end
-    # the grids (offset of index 1 in ξ and η, sizes): vx, vz, cells, vertices
-    grids = ((0.0, nx, 0.5, nz - 1), (0.5, nx - 1, 0.0, nz), (0.5, nx - 1, 0.5, nz - 1), (0.0, nx, 0.0, nz))
-    lin(p, off, m) = (j = clamp(floor(Int, p - off), 1, m - 1); t = p - off - j; (j, (1 - t, t)))
-    function bilinear(g, ξ, η)
-        oξ, mξ, oη, mη = grids[g]
-        (i, a), (k, b) = lin(ξ, oξ, mξ), lin(η, oη, mη)
-        return i, k, (a[1] * b[1], a[2] * b[1], a[1] * b[2], a[2] * b[2])
+    "the 2^N points of kind t around p (fractional node indices) and their (multi)linear weights (linear extrapolation outside)"
+    function weights(t, p)
+        m = kdims(t)
+        ax = ntuple(N) do d
+            off = 0.5t[d]
+            j = clamp(floor(Int, p[d] - off), 1, m[d] - 1)
+            f = p[d] - off - j
+            (j, (1 - f, f))
+        end
+        LI = LinearIndices(m)
+        return [(LI[ntuple(d -> ax[d][1] + c[d], N)...], prod(ax[d][2][1+c[d]] for d in 1:N)) for c in Iterators.product(ntuple(_ -> 0:1, N)...)][:]
     end
-    corners(i, k) = ((i, k), (i + 1, k), (i, k + 1), (i + 1, k + 1))
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
-    function source_table(list, gridsof, coef)
-        tab = (g=Int32[], i=Int32[], k=Int32[], c=Float64[], n=Int32[])
+    "the source entries: field q, linear index, amplitude (weight × 1/mass or 1/W × the source component), source"
+    function source_table(list, kinds, amp)
+        tab = (q=Int32[], L=Int32[], a=Float64[], n=Int32[])
         for (n, s) in enumerate(list)
-            ξ, η = locate(1e3s.x, 1e3s.z)
-            for (q, g) in enumerate(gridsof)
-                i, k, w = bilinear(g, ξ, η)
-                for (a, (ii, kk)) in enumerate(corners(i, k))
-                    w[a] == 0 && continue
-                    push!(tab.g, q); push!(tab.i, ii); push!(tab.k, kk); push!(tab.c, w[a] * coef(q, ii, kk)); push!(tab.n, n)
-                end
+            p = locate(s)
+            for q in eachindex(kinds), (L, w) in weights(kinds[q], p)
+                a = w * amp(s, q, L)
+                a == 0 && continue
+                push!(tab.q, q); push!(tab.L, L); push!(tab.a, a); push!(tab.n, n)
             end
         end
-        return tab
+        return (; q=O.dev(tab.q), L=O.dev(tab.L), a=O.dev(FT.(tab.a)), n=O.dev(tab.n), m=length(tab.q))
     end
-    ft = source_table(forces, (1, 2), (q, i, k) -> q == 1 ? iMx[i, k] : iMz[i, k])
-    mt = source_table(moments, (3, 4), (q, i, k) -> q == 1 ? 1 / Jc[i, k] : 1 / Wv[i, k])
+    ft = source_table(forces, O.velk, (s, q, L) -> s.F[O.fcol[q]] * O.iM[q][L])
+    mt = source_table(moments, O.strk, (s, q, L) -> s.M0 * s.M[O.mcol[q]] * O.iW[q][L])
     amp_f(n) = (s = forces[n]; amp_row(source_stf(s, stf), 1, 1, 1, tbeg, 1, dt, s.t0, s.trise))
     amp_m(n) = (s = moments[n]; amp_row(source_stf(s, stf), 1, dt, 1, tbeg, 0.5, dt, s.t0, s.trise))
-    Wf, Wm = source_window(amp_f, length(forces), nt, dev, FT, backend), source_window(amp_m, length(moments), nt, dev, FT, backend)
-    FS = (; g=dev(ft.g), i=dev(ft.i), k=dev(ft.k), c=dev(FT.(ft.c)), n=dev(ft.n), F=dev(FT[s.F[c] for s in forces, c in (1, 3)]), s=Wf.s)
-    MS = (; g=dev(mt.g), i=dev(mt.i), k=dev(mt.k), c=dev(FT.(mt.c)), n=dev(mt.n), M=dev(FT[s.M0 * s.M[c] for s in moments, c in (1, 3, 5)]), s=Wm.s)
-    # stations (surface stations exactly on the top row)
+    Wf, Wm = source_window(amp_f, length(forces), nt, O.dev, FT, backend), source_window(amp_m, length(moments), nt, O.dev, FT, backend)
+    FS, MS = merge(ft, (; s=Wf.s)), merge(mt, (; s=Wm.s))
+    # stations (surface stations exactly on the top row): the tables of the velocities, stresses and recording moduli
     nst = length(stations)
-    sti, stk, stw = zeros(Int32, 4, nst), zeros(Int32, 4, nst), zeros(FT, 4, 4, nst)
+    kinds = (O.velk..., O.strk..., O.greck...)
+    nb = 2^N
+    stL, stw = zeros(Int32, length(kinds), nb, nst), zeros(FT, length(kinds), nb, nst)
     for (n, s) in enumerate(stations)
-        ξ, η = s.surface ? (sum(xcol(1e3s.x)), Float64(nz)) : locate(1e3s.x, 1e3s.z)
-        for g in 1:4
-            i, k, w = bilinear(g, ξ, η)
-            sti[g, n], stk[g, n] = i, k
-            stw[g, :, n] .= w
+        p = s.surface ? (map(sum, horizontal(s))..., Float64(sz[N])) : locate(s)
+        for (g, t) in enumerate(kinds), (a, (L, w)) in enumerate(weights(t, p))
+            stL[g, a, n], stw[g, a, n] = L, w
         end
     end
-    St = (; i=dev(sti), k=dev(stk), w=dev(stw))
+    nv, ns = length(vel), length(str)
+    St = (; L=O.dev(stL), w=O.dev(stw), nv=Val(nv), ns=Val(ns))
     # stations whose interpolation reaches across the box boundary of a teleseismic wave (inside: the total field, outside:
     # the scattered one)
     if TS !== nothing
         (; i1, i2, kB) = TS.info
-        χ(g, i, k) = i1 <= i <= (g in (2, 3) ? i2 - 1 : i2) && k >= kB
+        χ(t, L) = (I = CartesianIndices(kdims(t))[L]; i1 <= I[1] <= i2 - t[1] && I[2] >= kB)
         for (n, s) in enumerate(stations)
-            mixed(g) = length(unique(χ(g, c...) for (a, c) in enumerate(corners(sti[g, n], stk[g, n])) if stw[g, a, n] != 0)) > 1
-            any(mixed, 1:4) && @warn "Station $(s.name) is within a cell of the box boundary of the TeleseismicWave: it records a mix of the total field (inside the box) and the scattered field (outside)"
+            mixed(g) = length(unique(χ(kinds[g], stL[g, a, n]) for a in 1:nb if stw[g, a, n] != 0)) > 1
+            any(mixed, 1:nv+ns) && @warn "Station $(s.name) is within a cell of the box boundary of the TeleseismicWave: it records a mix of the total field (inside the box) and the scattered field (outside)"
         end
     end
     nrec = cld(nt, record_every)
-    rec = z(nrec, 10, nst)
-    acc, prev = z(2, nst), z(2, nst)
-    # the velocity at the nodes (linear inter- and extrapolation of the staggered components)
-    function velocity_field()
-        vx, vz = Array(F.Vx), Array(F.Vz)
-        ex(A, j, m) = j == 1 ? 1.5A(1) - 0.5A(2) : j == m + 1 ? 1.5A(m) - 0.5A(m - 1) : (A(j - 1) + A(j)) / 2
-        v1 = [ex(c -> vx[i, c], k, nz - 1) for i in 1:nx, k in 1:nz]
-        v2 = [ex(c -> vz[c, k], i, nx - 1) for i in 1:nx, k in 1:nz]
-        r(A) = reshape(Float64.(A), nx, 1, nz)
-        Xg = [gx[i] / 1e3 for i in 1:nx, _ in 1:1, _ in 1:nz]
-        return CartData(Xg, zero(Xg), r(Zw), (; V=(r(v1), zero(r(v1)), r(v2))))
-    end
+    rec = O.z(nrec, 2nv + 2ns, nst)
+    acc, prev = O.z(nv, nst), O.z(nv, nst)
     movie = (snapshot_every > 0 && callback === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
-        @printf("SeismicWavePC: PSV on a curvilinear grid, staggered SBP 2/1, %d × %d nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
-                nx, nz, isempty(rows) ? "–" : join(rows, ", "), nt, dt, attenuation ? ", attenuation" : "",
-                tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
-                absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom",
+        @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
+                N == 3 ? "3D" : uppercase(string(wave)), join(sz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "), nt, dt,
+                O.attenuation ? ", attenuation" : "", O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
+                absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" :
+                absorber === :pml ? ", PML of $na nodes" : ", absorbing sides and bottom",
                 TS === nothing ? "" : ", teleseismic wave in the box of columns $(TS.info.i1)–$(TS.info.i2), rows ≥ $(TS.info.kB)")
     end
-    for it in 1:nt
+    ckp, state, it0 = ssbp_checkpoint(F, (rec, acc, prev), checkpoint, restart, nt, verbose)
+    for it in it0:nt
         n = it - 1
         itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
-        itw > 0 && nst > 0 && foreach_item!(backend, ssbp_vprev!, (prev, F, St), nst)
+        itw > 0 && nst > 0 && foreach_item!(backend, ssbp_vprev!, (prev, vel, St), nst)
         momentum!(dtT, true)
         TS === nothing || tfs_momentum!(backend, TS, FT(tbeg + n * dt), dtT)
-        sponge === nothing || (vel[1] .*= sponge[1]; vel[2] .*= sponge[2])
-        isempty(ft.g) || run_once!(backend, ssbp_force!, (F, FS, window_step!(Wf, it), dtT))
-        nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, F, Grec, St, itw, dtT), nst)
+        sponge === nothing || foreach((V, g) -> V .*= g, vel, sponge[1])
+        ft.m > 0 && run_once!(backend, ssbp_inject!, (vel, FS, window_step!(Wf, it), dtT))
+        nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, vel, str, O.grec, O.rec_strain, St, itw, dtT), nst)
         stress!(vc, dtT)
         TS === nothing || tfs_stress!(backend, TS, FT(tbeg + (n + 0.5) * dt), dtT)
-        sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[3:5])
-        isempty(mt.g) || run_once!(backend, ssbp_moment!, (F, MS, window_step!(Wm, it)))
+        sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[2])
+        mt.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(Wm, it), -one(FT)))
         if snapshot_every > 0 && n % snapshot_every == 0
-            data = velocity_field()
+            data = O.velocity_field()
             callback === nothing ? (movie = write_paraview(data, "wavefield_$(lpad(n, 6, '0'))"; directory=snapshot_dir, pvd=movie,
                                                             time=tbeg + n * dt, verbose=false)) : callback(data, tbeg + n * dt)
         end
+        ssbp_save(ckp, state, it, nt, checkpoint_every, backend)
         if verbose && (it % max(1, nt ÷ 10) == 0 || it == nt)
             vmax = Float64(maximum(V -> maximum(abs, V), vel))
             isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it")
@@ -452,22 +491,17 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
     movie === nothing || movie_paraview(movie)
     verbose && @printf("  finished in %.2f s\n", time() - wall)
     traces = Float64.(Array(rec))
-    return Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:2, :], traces[:, 3:4, :],
-                       traces[:, 5:7, :], traces[:, 8:10, :], collect(stations), (:x, :z), (:xx, :zz, :xz),
-                       wavefield ? velocity_field() : nothing)
+    return Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:nv, :], traces[:, nv+1:2nv, :],
+                       traces[:, 2nv+1:2nv+ns, :], traces[:, 2nv+ns+1:2nv+2ns, :], collect(stations), O.vnames, O.snames,
+                       wavefield ? O.velocity_field() : nothing)
 end
 
 """
-    ops = ssbp_operators(model; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05)
-
-The staggered SBP 2/1 discretisation of a 2D curvilinear model (`simulate_ssbp`): the fields `F`, the coefficients of the
-kernels, `momentum!(dt, damp)` (v += dt M⁻¹(-𝔅ᵀ W σ)), `stress!(vc, dt)` (σ += dt C 𝔅 v), the mesh and the norms.
+The mesh and the material of a 2D staggered SBP model (P-SV and SH): node coordinates, interface rows, the material on
+either side of every node (`dn(q)`, `up(q)`, q as in `moduli`) and its means on the grids, the metric, the cell areas `Jc`
+and the dual areas `Wv` of the nodes.
 """
-function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
-                        density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05) where {FT}
-    absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
-    dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
-    loc(A) = dev(FT.(A))
+function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump)
     # the mesh: nodes = the vertices of the staggered grid
     if model isa CartData
         X3 = model.x.val
@@ -546,6 +580,23 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     # the norms: cell areas, the dual areas of the vertices (¼ of the adjacent cells) and of the velocity points (½)
     adj(i, k) = ((a, b) for a in max(i - 1, 1):min(i, nx - 1), b in max(k - 1, 1):min(k, nz - 1))
     Wv = [sum(Jc[a, b] for (a, b) in adj(i, k)) / 4 for i in 1:nx, k in 1:nz]
+    return (; nx, nz, gx, Zw, Zm, f, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv,
+            Jc, adj, Wv)
+end
+
+"""
+    ops = ssbp_operators(model; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05)
+
+The staggered SBP 2/1 discretisation of a 2D curvilinear model (`simulate_ssbp`): the fields `F`, the coefficients of the
+kernels, `momentum!(dt, damp)` (v += dt M⁻¹(-𝔅ᵀ W σ)), `stress!(vc, dt)` (σ += dt C 𝔅 v), the mesh and the norms.
+"""
+function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
+                        density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05) where {FT}
+    absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
+    dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
+    loc(A) = dev(FT.(A))
+    (; nx, nz, gx, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv, Jc, adj, Wv) =
+        ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump)
     Wx = [sum(Jc[a, c] for a in max(i - 1, 1):min(i, nx - 1)) / 2 for i in 1:nx, c in 1:nz-1]
     Wz = [sum(Jc[c, b] for b in max(k - 1, 1):min(k, nz - 1)) / 2 for c in 1:nx-1, k in 1:nz]
     # C55 at the vertices: at an interface row the harmonic mean of both sides, weighted with the areas of the cells below and
@@ -620,7 +671,22 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     G = (; tti, Gq, Gm, Gs, metric, Gt, Gv)
     momentum!(dtT, damp) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
     stress!(vc, dtT) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, nothing)
-    return (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z)
+    # the velocity at the nodes (linear inter- and extrapolation of the staggered components)
+    function velocity_field()
+        vx, vz = Array(F.Vx), Array(F.Vz)
+        ex(A, j, m) = j == 1 ? 1.5A(1) - 0.5A(2) : j == m + 1 ? 1.5A(m) - 0.5A(m - 1) : (A(j - 1) + A(j)) / 2
+        v1 = [ex(c -> vx[i, c], k, nz - 1) for i in 1:nx, k in 1:nz]
+        v2 = [ex(c -> vz[c, k], i, nx - 1) for i in 1:nx, k in 1:nz]
+        r(A) = reshape(Float64.(A), nx, 1, nz)
+        Xg = [gx[i] / 1e3 for i in 1:nx, _ in 1:1, _ in 1:nz]
+        return CartData(Xg, zero(Xg), r(Zw), (; V=(r(v1), zero(r(v1)), r(v2))))
+    end
+    tc, tv = (true, true), (false, false)
+    layout = (; N=2, gax=(gx,), velk=((false, true), (true, false)), strk=(tc, tc, tv), fcol=(1, 3), iM=(iMx, iMz), mcol=(1, 3, 5),
+              iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
+              snames=(:xx, :zz, :xz), velocity_field, pml=nothing, pml_setup! = nothing)
+    return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv,
+                          dev, loc, z))
 end
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of

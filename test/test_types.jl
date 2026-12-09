@@ -118,4 +118,30 @@ end
             @test isempty(reports)
         end
     end
+    # SH (isotropic, TTI), and the generic source and station kernels of simulate_ssbp (P-SV, SH, 3D)
+    for T in (Float32, Float64), vcq in (true, false)
+        vc = vcq ? SW.memory_coefficients(SW.relaxation_times(0.05, 5.0), 0.01, T) : nothing
+        S, St = SW.ssbp_sh_operators(m; T), SW.ssbp_sh_operators(tti; T)
+        for (f, args) in ((SW.sssh_grad!, (S.F,)), (SW.sssh_stress!, (S.F, S.Gs, vc, T(0.01))), (SW.sssh_q!, (S.F, S.Gq)),
+                          (SW.sssh_momentum!, (S.F, S.Gm, T(0.01), true)), (SW.sssh_strain!, (St.F, St.metric)),
+                          (SW.sssh_tti_cells!, (St.F, St.Gt)), (SW.sssh_tti_points!, (St.F, St.Gp, vc, T(0.01))))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
+    for T in (Float32, Float64), O in (SW.ssbp_operators(m; T), SW.ssbp_sh_operators(m; T), SW.ssbp3_operators(m3; T))
+        nv, ns, nb = length(O.vel), length(O.str), 2^O.N
+        ng = nv + ns + length(O.greck)
+        Stab = (; L=ones(Int32, ng, nb, 1), w=zeros(T, ng, nb, 1), nv=Val(nv), ns=Val(ns))
+        rec, acc, prev = zeros(T, 2, 2nv + 2ns, 1), zeros(T, nv, 1), zeros(T, nv, 1)
+        Src = (; q=Int32[1], L=Int32[1], a=T[1], n=Int32[1], m=1, s=zeros(T, 1, 2))
+        for (f, args) in ((SW.ssbp_vprev!, (prev, O.vel, Stab, 1)),
+                          (SW.ssbp_record!, (rec, acc, prev, O.vel, O.str, O.grec, O.rec_strain, Stab, 1, T(0.01), 1)),
+                          (SW.ssbp_inject!, (O.vel, Src, 1, T(0.01))), (SW.ssbp_inject!, (O.str, Src, 1, -one(T))))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
 end

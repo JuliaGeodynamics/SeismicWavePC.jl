@@ -323,9 +323,8 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         nproc == 1 || error("sbp = :staggered: one process (nproc = 1)")
         driver === nothing || error("sbp = :staggered: no misfit gradients or Born modelling (yet)")
         snapshots === nothing || error("sbp = :staggered: no snapshot planes (use snapshot_every with callback, or the wavefield)")
-        checkpoint === nothing && !restart || error("sbp = :staggered: no checkpoints")
-        return simulate_ssbp3d(model; dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
-                               density_unit, snapshot_every, snapshot_dir, callback, backend, T, verbose, wavefield, jump)
+        return simulate_ssbp(model; dims=3, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
+                               density_unit, snapshot_every, snapshot_dir, callback, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump)
     end
     absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||
         error("curvilinear grids: absorber = :impedance, :pml, :mpml (multiaxial PML), :cerjan (with a sponge) or :none")

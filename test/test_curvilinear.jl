@@ -1015,8 +1015,62 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         simulate(m; grid=:curvilinear, sbp=:staggered, tmax=2.0, sources=fsrc, snapshot_every=20, verbose=false,
                  callback=(w, t) -> (push!(times, t); @assert size(w.fields.V[1]) == size(m.z.val)))
         @test length(times) > 2 && times[1] == 0
+        # checkpoints: an interrupted run restarts from the last checkpoint bit for bit (TTI, Q)
+        cmesh = curvilinear_mesh(range(-8, 8, length=49), [hill]; dz=0.33, bottom=-10, sbp=:staggered)
+        cm = addfield(cmesh, map(v -> v .* ones(size(cmesh.z.val)), (; rho=2600.0, vp=5.5, vs=3.2, Qp=100.0, Qs=50.0, epsilon=0.2, delta=0.1,
+                                                                    gamma=0.1, tilt=20.0)))
+        for (wave, csrc) in ((:psv, DoubleCoupleSource(-2.0, 0.0, -5.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0)),
+                             (:sh, MomentTensorSource(-2.0, 0.0, -5.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0)))
+            ckw = (; grid=:curvilinear, sbp=:staggered, wave, tmax=2.0, sources=csrc, verbose=false,
+                   stations=[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -6:3:6])
+            ref = simulate(cm; ckw...)
+            f = joinpath(mktempdir(), "ck")
+            @test_throws "interrupted" simulate(cm; ckw..., checkpoint=f, checkpoint_every=7, snapshot_every=10,
+                                                callback=(w, t) -> t > 0.5 && error("interrupted"))
+            r = simulate(cm; ckw..., checkpoint=f, checkpoint_every=7, restart=true)
+            @test r.v == ref.v && r.u == ref.u && r.stress == ref.stress
+        end
+        # SH (vy at the nodes, σxy and σyz between them): the energy form (VTI, TTI), tilt 0 = VTI, against the collocated
+        # solver (topography, a curved interface, Q, TTI; measured: 0.6–1.4 % at 100 m), stable and absorbing
+        shm(mesh; tilt=nothing) = (q = lay(mesh); o = ones(size(mesh.z.val));
+                                   addfield(q, merge((; epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.15 .* o), tilt === nothing ? (;) : (; tilt=tilt .* o))))
+        for tilt in (nothing, 30.0)
+            O = SW.ssbp_sh_operators(shm(curvilinear_mesh(range(-10, 10, length=41), [hill, mh]; dz=0.5, bottom=-12, sbp=:staggered); tilt); absorber=:none)
+            function Ksh(v)
+                foreach(copyto!, O.vel, v)
+                foreach(S -> fill!(S, 0), O.str)
+                O.stress!(nothing, 1.0)
+                foreach(V -> fill!(V, 0), O.vel)
+                O.momentum!(1.0, false)
+                return map(copy, O.vel)
+            end
+            ipsh(a, b) = sum(a[1] .* b[1] ./ O.iMy)
+            u, v = map(V -> randn(size(V)), O.vel), map(V -> randn(size(V)), O.vel)
+            @test ipsh(u, Ksh(v)) ≈ ipsh(Ksh(u), v) rtol = 1e-12
+            @test ipsh(v, Ksh(v)) < 0
+        end
+        shsrc = MomentTensorSource(-3.0, 0.0, -6.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0)
+        shkw = (; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=4.0, sources=shsrc, stations=st, T=Float64, verbose=false)
+        shmesh = curvilinear_mesh(range(-15, 15, length=151), [hill, mh]; dz=0.2, bottom=-14, sbp=:staggered)
+        r0 = simulate(shm(shmesh); shkw...)
+        @test simulate(shm(shmesh; tilt=0.0); shkw..., dt=r0.t[2] - r0.t[1]).v ≈ r0.v rtol = 1e-12
+        rc = simulate(shm(curvilinear_mesh(range(-15, 15, length=241), [hill, mh]; dz=0.125, bottom=-14); tilt=30.0); grid=:curvilinear,
+                      wave=:sh, tmax=8.0, sources=shsrc, stations=st, T=Float64, verbose=false)
+        rs = simulate(shm(curvilinear_mesh(range(-15, 15, length=301), [hill, mh]; dz=0.1, bottom=-14, sbp=:staggered); tilt=30.0); shkw..., tmax=8.0)
+        @test rs.components == rc.components == (:y,) && size(rs.stress, 2) == size(rc.stress, 2) == 2
+        for n in 1:3
+            a, b = at(rs, rs.v[:, 1, n]), at(rc, rc.v[:, 1, n])
+            @test norm(a - b) / norm(b) < 0.03
+        end
+        a, b = at(rs, rs.stress[:, 1, 3]), at(rc, rc.stress[:, 1, 3])
+        @test norm(a - b) / norm(b) < 0.03
+        for absorber in (:impedance, :cerjan)
+            r64 = simulate(m; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=30.0, stations=fst, T=Float64, verbose=false, absorber,
+                           sources=ForceSource(0.0, 0.0, -10.0; fy=1e15, trise=2.0))
+            @test all(isfinite, r64.v) && maximum(abs, r64.v[end-50:end, :, :]) < 0.02maximum(abs, r64.v)
+            @test r64.wavefield isa CartData && size(r64.wavefield.fields.V[2]) == size(m.z.val)
+        end
         # not (yet) supported
-        @test_throws "P-SV only" simulate(m; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "absorber" simulate(m; grid=:curvilinear, sbp=:staggered, absorber=:pml, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "sbp = :collocated or :staggered" simulate(m; grid=:curvilinear, sbp=:other, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "MomentTensorSource, ForceSource and TeleseismicWave" simulate(m; grid=:curvilinear, sbp=:staggered, tmax=0.1, verbose=false,
@@ -1290,10 +1344,22 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             a, b = reduce(vcat, at3(rs, rs.v[:, c, n]) for c in 1:3), reduce(vcat, at3(rc, rc.v[:, c, n]) for c in 1:3)
             @test norm(a - b) / norm(b) < 0.1
         end
+        # checkpoints: an interrupted run restarts from the last checkpoint bit for bit (TTI, Q)
+        cmesh = curvilinear_mesh(range(-6, 6, length=13), range(-5, 5, length=11), [(x, y) -> 0.5exp(-x^2 / 8)]; dz=1.0, bottom=-8, sbp=:staggered)
+        cm = addfield(cmesh, map(v -> v .* ones(size(cmesh.z.val)), (; rho=2600.0, vp=5.5, vs=3.2, Qp=100.0, Qs=50.0, epsilon=0.2, delta=0.1,
+                                                                    gamma=0.1, tilt=20.0, azimuth=30.0)))
+        ckw = (; sbp=:staggered, tmax=4.0, verbose=false, sources=DoubleCoupleSource(-1.0, 0.0, -4.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0),
+               stations=[Station("s$x", Float64(x), 1.0, 0.0; surface=true) for x in -4:2:4])
+        ref = simulate(cm; ckw...)
+        f = joinpath(mktempdir(), "ck3")
+        @test_throws "interrupted" simulate(cm; ckw..., checkpoint=f, checkpoint_every=4, snapshot_every=6,
+                                            callback=(w, t) -> t > 1.0 && error("interrupted"))
+        r = simulate(cm; ckw..., checkpoint=f, checkpoint_every=4, restart=true)
+        @test r.v == ref.v && r.u == ref.u && r.stress == ref.stress
         # not (yet) supported
         @test_throws "one process" simulate(m; sbp=:staggered, nproc=2, tmax=0.1, sources=src, verbose=false)
         @test_throws "absorber" simulate(m; sbp=:staggered, absorber=:pml, tmax=0.1, sources=src, verbose=false)
-        @test_throws "MomentTensorSource and ForceSource" simulate(m; sbp=:staggered, tmax=0.1, verbose=false,
-                                                                   sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -3.0, 3.0, -8.0), trise=2.0))
+        @test_throws "2D P-SV only" simulate(m; sbp=:staggered, tmax=0.1, verbose=false,
+                                             sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -3.0, 3.0, -8.0), trise=2.0))
     end
 end

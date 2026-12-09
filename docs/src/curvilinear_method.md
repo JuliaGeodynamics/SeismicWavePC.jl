@@ -45,10 +45,12 @@ waves. How to use the solver: [Topography on a curvilinear grid](@ref).
 ## Staggered SBP operators (`sbp = :staggered`)
 
 `simulate(model; grid = :curvilinear, sbp = :staggered)` replaces the collocated operators by staggered SBP 2/1 operators,
-the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV) and 3D:
+the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) and 3D:
 
 - **Layout.** The mesh nodes are the vertices of a staggered (MAC/Virieux) grid on the logical coordinates (ξ, [ψ,] η). In
-  2D: vx at (vertex, cell), vz at (cell, vertex), σxx and σzz in the cells, σxz at the nodes. In 3D: the velocities on the
+  2D P-SV: vx at (vertex, cell), vz at (cell, vertex), σxx and σzz in the cells, σxz at the nodes. In 2D SH: vy at the
+  nodes, σxy at (cell, vertex), σyz at (vertex, cell); a tilted axis couples σxy and σyz as the P-SV stresses (the cells
+  apply the rotated stiffness to both averaged strains). In 3D: the velocities on the
   faces, the normal stresses in the cells, σyz, σxz and σxy on the x-, y- and z-edges. Second order in the interior,
   first-order one-sided closures at the boundaries. The metric terms come from second-order differences of the node
   coordinates, the cross terms through averages, so any vertical-column mesh works; `curvilinear_mesh(...; sbp = :staggered)`
@@ -84,9 +86,10 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV) and 3D:
   or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance` or `:cerjan` (a sponge of
   `na` nodes; no PML). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
   record the total field, outside the scattered one; within a cell of the box boundary a mix of both (a warning).
-- **Scope.** Attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D), stations, the wavefield and
-  snapshots (`snapshot_every`). Not (yet) supported: SH, MPI, the PML, teleseismic waves in 3D, gradients and Born
-  modelling, snapshot planes and checkpoints.
+- **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
+  P-SV), stations, the wavefield, snapshots (`snapshot_every`) and checkpoints (`checkpoint`, `checkpoint_every`,
+  `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on Metal in 2D and 3D).
+  Not (yet) supported: MPI, the PML, teleseismic waves in SH and 3D, gradients and Born modelling, and snapshot planes.
 
 The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
 per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms
