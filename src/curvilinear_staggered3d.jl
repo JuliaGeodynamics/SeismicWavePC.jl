@@ -370,8 +370,9 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     rng(c, i) = c ? (i:i+1) : (i:i)
     dims(t) = (nx - t[1], ny - t[2], nz - t[3])
     "the material q at the points of kind t: the mean of the adjacent nodes (cells in η: the upper side of the lower node and the
-    lower side of the upper one); η on a node row: the mean of both sides, or (`harm`) their harmonic mean"
-    function mat(q, t; harm=false)
+    lower side of the upper one); η on a node row: the mean of both sides, or their harmonic mean weighted with the volumes
+    `w(i, j, k)` (below, above)"
+    function mat(q, t; w=nothing)
         D, U = DN[q], UP[q]
         A = zeros(dims(t))
         for I in CartesianIndices(A)
@@ -381,7 +382,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
                 A[I] = (sum(U[a, b, k] for (a, b) in pts) + sum(D[a, b, k+1] for (a, b) in pts)) / 2length(pts)
             else
                 d, u = sum(D[a, b, k] for (a, b) in pts) / length(pts), sum(U[a, b, k] for (a, b) in pts) / length(pts)
-                A[I] = harm ? (d == u ? d : (d <= 0 || u <= 0) ? 0.0 : 2d * u / (d + u)) : (d + u) / 2
+                A[I] = w === nothing ? (d + u) / 2 : ss_hmean(d, u, w(i, j, k)...)
             end
         end
         return A
@@ -482,8 +483,12 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
                Cx=loc(Cx), Byx=loc(Byx), Cy=loc(Cy), Bxy=loc(Bxy), Byz=loc(Byz), Bxz=loc(Bxz))
     att(A) = attenuation ? loc(A) : nothing
     vti = (; wx=loc(wxc), wz=loc(wzc), s13=loc(s13c), mu66=loc(mu66c), tp=att(tpc), ts=att(tsc))
-    Gs = merge(metricG, vti, (; mux=loc(mat(7, tx; harm=true)), muy=loc(mat(7, ty; harm=true)), muz=loc(mat(8, tz)),
-                              tsx=att(mat(10, tx)), tsy=att(mat(10, ty)), tsz=att(mat(10, tz))))
+    # C55 on the x- and y-edges: at an interface row the harmonic mean of both sides weighted with the volumes of the cells
+    # below and above (those of the vy and vx points there)
+    below_above(W) = (i, j, k) -> (k > 1 ? W[i, j, k-1] : 0.0, k < nz ? W[i, j, k] : 0.0)
+    mux, muy, muz = mat(7, tx; w=below_above(WVy)), mat(7, ty; w=below_above(WVx)), mat(8, tz)
+    tsx, tsy, tsz = mat(10, tx), mat(10, ty), mat(10, tz)
+    Gs = merge(metricG, vti, (; mux=loc(mux), muy=loc(muy), muz=loc(muz), tsx=att(tsx), tsy=att(tsy), tsz=att(tsz)))
     z(s...) = KernelAbstractions.zeros(backend, FT, s...)
     dc = dims(tc)
     if tti

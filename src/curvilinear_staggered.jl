@@ -10,7 +10,8 @@
 # at the vertices; M: ρ times the dual areas of the velocity points). The semi-discrete energy ½ vᵀ M v + ½ σᵀ W C⁻¹ σ is
 # conserved on any mesh and for any material (jumps off the grid rows, fluids with μ = 0), the free surface is natural (no
 # SAT term), and the absorbing sides and bottom remove -Z |v|² ds (impedance, implicit in time). One block: at an interface
-# row (`find_blocks`) the cells on either side take the material of their side, μ at the interface nodes the harmonic mean.
+# row (`find_blocks`) the cells on either side take the material of their side, μ at the interface nodes the harmonic mean
+# weighted with the areas of the cells below and above.
 #
 # Anisotropy. The stiffness in the VTI form of anisotropy.jl (isotropic media: ε = δ = γ = 0, the same numbers as λ, μ):
 # normal stresses in the cells from the normal strains there, σxz at the vertices with C55 (no interpolation). A tilted axis
@@ -84,6 +85,10 @@ end
 "σ̇ = Y + (1 + d₂) F + R(F) (Zener body) from Y (the moduli) and F (the moduli × τ); `vc === nothing`: Y."
 @inline Base.@propagate_inbounds ss_zener(R, I, y, f, vc, dt) = y + (1 + d2(vc)) * f + cmemvar!(R, I, f, vc, dt)
 @inline ss_zener(R, I, y, f, ::Nothing, dt) = y
+
+"The shear modulus at a node between the moduli `a` below and `b` above (interface rows), weighted with the areas (volumes)
+`wa`, `wb` of the cells there: the harmonic mean (zero if either side is a fluid)."
+ss_hmean(a, b, wa, wb) = a == b ? a : (a <= 0 || b <= 0) ? zero(a) : (wa + wb) / (wa / a + wb / b)
 
 # ------------------------------------------------------------------ kernels (one point (i, k) of the vertex range nx × nz)
 
@@ -516,7 +521,6 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
         D, U = dn(q), up(q)
         return [(D[c, k] + D[c+1, k] + U[c, k] + U[c+1, k]) / 4 for c in 1:nx-1, k in 1:nz]
     end
-    hm(a, b) = a == b ? a : (a <= 0 || b <= 0) ? 0.0 : 2a * b / (a + b)
     # the metric: cells (exact differences), vertices (central, one-sided at the ends)
     xξc = [gx[i+1] - gx[i] for i in 1:nx-1, c in 1:nz-1]
     zξc = [(Zm[i+1, c] - Zm[i, c] + Zm[i+1, c+1] - Zm[i, c+1]) / 2 for i in 1:nx-1, c in 1:nz-1]
@@ -532,6 +536,11 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     Wv = [sum(Jc[a, b] for (a, b) in adj(i, k)) / 4 for i in 1:nx, k in 1:nz]
     Wx = [sum(Jc[a, c] for a in max(i - 1, 1):min(i, nx - 1)) / 2 for i in 1:nx, c in 1:nz-1]
     Wz = [sum(Jc[c, b] for b in max(k - 1, 1):min(k, nz - 1)) / 2 for c in 1:nx-1, k in 1:nz]
+    # C55 at the vertices: at an interface row the harmonic mean of both sides, weighted with the areas of the cells below and
+    # above (Wx; σxz is continuous across the interface, the strain of the dual cell their area-weighted mean)
+    wx(i, c) = 1 <= c <= nz - 1 ? Wx[i, c] : 0.0
+    μd, μu = dn(7), up(7)
+    muv = [ss_hmean(μd[i, k], μu[i, k], wx(i, k - 1), wx(i, k)) for i in 1:nx, k in 1:nz]
     Ac, Bc, Cc = 1 ./ xξc, -zξc ./ (xξc .* zηc), 1 ./ zηc
     Av, Bv, Cv = 1 ./ xξv, -zξv ./ (xξv .* zηv), 1 ./ zηv
     ρx, ρz = xptv(1), zptv(1)
@@ -564,7 +573,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     # the device arrays: per kernel what it reads (Metal: 4 kB of arguments)
     metric = (; Ac=loc(Ac), Bc=loc(Bc), Cc=loc(Cc), Av=loc(Av), Bv=loc(Bv), Cv=loc(Cv))
     vti = (; wx=loc(wxc), wz=loc(wzc), s13=loc(s13c), tp=attenuation ? loc(tpc) : nothing, ts=attenuation ? loc(tsc) : nothing)
-    Gs = merge(metric, vti, (; muv=loc(hm.(dn(7), up(7))), tsv=attenuation ? loc((dn(10) .+ up(10)) ./ 2) : nothing))
+    Gs = merge(metric, vti, (; muv=loc(muv), tsv=attenuation ? loc((dn(10) .+ up(10)) ./ 2) : nothing))
     z(s...) = KernelAbstractions.zeros(backend, FT, s...)
     if tti
         # the rotated C55 of the cells (the parts relaxing with Qp and Qs), their J-weighted means at the vertices (C̄55)

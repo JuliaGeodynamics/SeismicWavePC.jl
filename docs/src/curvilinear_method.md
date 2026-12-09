@@ -58,7 +58,8 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV) and 3D:
   on any mesh and for any material. The free surface is natural (no SAT term). The sides and the bottom absorb with an
   impedance condition (`absorber = :impedance`, optionally `:cerjan`).
 - **Materials.** One block: at an interface row the cells on either side take the material of their side, and the shear
-  modulus at the interface nodes is the harmonic mean. Fluids (vs = 0) need no special terms: oceans and also fluid pockets
+  modulus at the interface nodes is the harmonic mean of both sides, weighted with the cell areas below and above (rows of
+  different spacing across the interface, e.g. `dz` per layer). Fluids (vs = 0) need no special terms: oceans and also fluid pockets
   that are not whole layers of the mesh.
 - **Anisotropy.** VTI (Thomsen `epsilon`, `delta`, `gamma`) in the form of the other solvers: the normal stresses need only
   the normal strains of their cell, and every shear stress only its own strain. A tilted symmetry axis (TTI: `tilt`, and in
