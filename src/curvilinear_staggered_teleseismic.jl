@@ -282,13 +282,18 @@ Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, t, dτ
     (; ox, oy, box) = P
     tx, ty, tz = P.t
     (i <= length(ox) && j <= length(oy) && k <= size(Dp, 3) - tz) || return nothing
-    on = ((box[1] <= i <= box[2]) & (box[3] <= j <= box[4]) & (k >= box[5])) == χs
-    zd = zero(t)
-    for c in k:k+tz, b in j:j+ty, a in i:i+tx
-        zd += Dp[a, b, c]
+    # (only the nodes within TFS_H of the box boundary reach the other side: zero further away)
+    inbox(h) = (box[1] + h <= i <= box[2] - h) & (box[3] + h <= j <= box[4] - h) & (k >= box[5] + h)
+    if (inbox(0) == χs) & inbox(-TFS_H) & !inbox(TFS_H)
+        zd = zero(t)
+        for c in k:k+tz, b in j:j+ty, a in i:i+tx
+            zd += Dp[a, b, c]
+        end
+        d, f = tfs_frac(zr, zd / (1 << (tx + ty + tz))), (t - ox[i] - oy[j]) / dτ
+        map((A, tab, s) -> (A[i, j, k] = s * tf_interp(tab, d, f); nothing), As, tabs, flips)
+    else
+        map(A -> (A[i, j, k] = zero(eltype(A)); nothing), As)
     end
-    d, f = tfs_frac(zr, zd / (1 << (tx + ty + tz))), (t - ox[i] - oy[j]) / dτ
-    map((A, tab, s) -> (A[i, j, k] = on ? s * tf_interp(tab, d, f) : zero(eltype(A)); nothing), As, tabs, flips)
     return nothing
 end
 "`tf_frac` on the device: the 0-based fractional column of the depth `d` in the depths `zr` (increasing)."

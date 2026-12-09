@@ -241,6 +241,24 @@ mean gave 2.3 % inside and 0.09 % outside. A tilt of zero is exactly the isotrop
 of an interface row take the arithmetic mean of C55 there (see [Curvilinear solver: method and related work](@ref)), so
 the TTI body sits clear of the interface.
 
+**Teleseismic waves in 3D.** The same layer over a half-space at 500 m (49 × 49 × 41 nodes, `trise` = 3 s), P, SV and SH from
+the backazimuth 240° (oblique to the grid), surface stations; the collocated solver (order 7) on the same model as a
+reference:
+
+| Check | staggered, 500 m | collocated, 500 m |
+|---|---|---|
+| inside the box against the exact layered solution (v_x, v_y, v_z) | 0.4–1.6 % | 0.02–0.09 % |
+| outside the box | 0.2–0.65 % | 0.01–0.02 % |
+| TTI layers with an azimuth (anisotropic layer solver), inside / outside | 2.9 % / 0.8 % | |
+| invariant in y (backazimuth 90° and 270°) against the 2D solver, v_x and v_z | 0.15–0.6 % | |
+| a hill (0.8 km) in the box, against the collocated solver (250 m / 300 m, relative L2 per station) | 1.2–2.1 % | |
+| a TTI body (with an azimuth) in the box, its response alone, against the collocated solver | 8–10 % | |
+
+(The body is weak: its response is 1 % of the total.) The source terms equal their definition to rounding for the windows
+of the scratch fields and for one window of the whole grid (a unit test; windows of 2 instead of 4 nodes around the regions
+give errors of up to 3·10⁻⁶ there). The incoming field half a step early or late at one of the updates doubles or triples
+the errors inside and outside the box. Float32 agrees with Float64 to 3·10⁻⁷, Metal with the CPU (Float32) to 3·10⁻⁷ (identical for isotropic layers).
+
 ## Rayleigh waves in firn
 
 Firn (compacting snow over glacial ice) has a strong velocity gradient: vs grows from about 300 m/s at the surface to
