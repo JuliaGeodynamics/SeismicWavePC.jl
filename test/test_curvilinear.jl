@@ -873,7 +873,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             Dcv = [E(i, n)[c+1] - E(i, n)[c] for c in 1:n-1, i in 1:n]
             @test [SW.ss_dcvT(q -> E(c, n - 1)[q], i, n, Float64) for i in 1:n, c in 1:n-1] == Dcv'
             @test [SW.ss_dvcT(q -> E(i, n)[q], c, n, Float64) for c in 1:n-1, i in 1:n] == Dvc'
-            @test [SW.ss_pcvT(q -> E(i, n)[q], c, n, Float64) for c in 1:n-1, i in 1:n] == Pcv'
+            @test [SW.ss_pcvT(q -> E(i, n)[q], c, n) for c in 1:n-1, i in 1:n] == Pcv'
         end
         lay(mesh) = (Z = mesh.z.val; X = mesh.x.val; low = Z .< mh.(X) .- 1e-9; o = ones(size(Z));
                      addfield(mesh, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o)))

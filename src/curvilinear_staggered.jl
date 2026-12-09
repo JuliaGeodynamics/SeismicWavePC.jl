@@ -46,12 +46,14 @@ end
     c == N - 1 && (r -= t(n)); c == N && (r += t(n))
     return r
 end
-"Pcvᵀ: the cell `c` from the n vertices."
-@inline function ss_pcvT(t::G, c, n, ::Type{T}) where {G,T}
+"Pcvᵀ: the cell `c` from the n vertices. (No type argument: a closure that captures a type, as the nested calls in
+`ssbp_q!` would, dispatches at runtime on Julia 1.10.)"
+@inline function ss_pcvT(t::G, c, n) where {G}
     N = n - 1
-    r = zero(T)
-    c == 1 && (r += t(1)); c == N && (r += t(n))
-    c <= N - 1 && (r += t(c + 1) / 2); c >= 2 && (r += t(c) / 2)
+    tc = t(c)
+    r = zero(tc)
+    c == 1 && (r += tc); c == N && (r += t(n))
+    c <= N - 1 && (r += t(c + 1) / 2); c >= 2 && (r += tc / 2)
     return r
 end
 "Avgᵀ of the vertex → cell average (g(c) + g(c + 1))/2: the vertex `i` of n from the cells."
@@ -184,7 +186,7 @@ end
     end
     Qx[i, k] = G.CWv[i, k] * Sxz[i, k] + s / 4
     if i < nx && k < nz
-        Qz[i, k] = G.CWc[i, k] * Szz[i, k] + ss_pcvT(a -> ss_pcvT(b -> @inbounds(G.BWv[a, b] * Sxz[a, b]), k, nz, T), i, nx, T)
+        Qz[i, k] = G.CWc[i, k] * Szz[i, k] + ss_pcvT(a -> ss_pcvT(b -> @inbounds(G.BWv[a, b] * Sxz[a, b]), k, nz), i, nx)
     end
     return nothing
 end

@@ -182,7 +182,7 @@ end
         end
         r = zero(T)
         for b in ks
-            r += ss_pcvT(a -> @inbounds(G.ByWz[i, a, b] * Sxy[i, a, b]), j, ny, T)
+            r += ss_pcvT(a -> @inbounds(G.ByWz[i, a, b] * Sxy[i, a, b]), j, ny)
         end
         Qx[I] = G.CWy[I] * Sxz[I] + s / 4 + r / 2
     end
@@ -193,13 +193,13 @@ end
         end
         r = zero(T)
         for b in ks
-            r += ss_pcvT(a -> @inbounds(G.BxWz[a, j, b] * Sxy[a, j, b]), i, nx, T)
+            r += ss_pcvT(a -> @inbounds(G.BxWz[a, j, b] * Sxy[a, j, b]), i, nx)
         end
         Qy[I] = G.CWx[I] * Syz[I] + s / 4 + r / 2
     end
     if i < nx && j < ny && k < nz
-        Qz[I] = G.CWc[I] * Szz[I] + ss_pcvT(a -> ss_pcvT(b -> @inbounds(G.BxWy[a, j, b] * Sxz[a, j, b]), k, nz, T), i, nx, T) +
-                ss_pcvT(a -> ss_pcvT(b -> @inbounds(G.ByWx[i, a, b] * Syz[i, a, b]), k, nz, T), j, ny, T)
+        Qz[I] = G.CWc[I] * Szz[I] + ss_pcvT(a -> ss_pcvT(b -> @inbounds(G.BxWy[a, j, b] * Sxz[a, j, b]), k, nz), i, nx) +
+                ss_pcvT(a -> ss_pcvT(b -> @inbounds(G.ByWx[i, a, b] * Syz[i, a, b]), k, nz), j, ny)
     end
     return nothing
 end
