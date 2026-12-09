@@ -41,6 +41,17 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         end
         vc = copy(vp); vc[30:40, r+3:r+6] .= 3.0                                       # a chamber is no interface
         @test first(SW.find_blocks(Z, vc, vc ./ 1.73)) == [r]
+        # dz per layer (top first): the same mesh for equal values; a fine band between two surfaces
+        fl = [x -> 0.0, x -> -3.3, x -> -3.7]
+        for sbp in (:collocated, :staggered)
+            @test curvilinear_mesh(range(-5, 5, length=13), fl; dz=0.1, bottom=-7, sbp).z.val ==
+                  curvilinear_mesh(range(-5, 5, length=13), fl; dz=(0.1, 0.1, 0.1), bottom=-7, sbp).z.val
+        end
+        z = curvilinear_mesh(range(-5, 5, length=11), fl; dz=[0.1, 0.025, 0.1], bottom=-7, sbp=:staggered).z.val[1, 1, :]
+        band = (z[1:end-1] .>= -3.7 - 1e-9) .& (z[2:end] .<= -3.3 + 1e-9)
+        @test count(band) >= 16 && maximum(diff(z)[band]) <= 0.025 && minimum(diff(z)[.!band]) > 0.09
+        @test_throws "one spacing per layer" curvilinear_mesh(range(-5, 5, length=13), fl; dz=(0.1, 0.1), bottom=-7)
+        @test size(curvilinear_mesh(range(-5, 5, length=11), range(-2, 2, length=5), [(x, y) -> 0.0, (x, y) -> -1.0]; dz=(0.1, 0.5), bottom=-3, sbp=:staggered).z.val, 3) == 15
     end
 
     cvpart(1) && @testset "flat model: against the staggered solver ($kind)" for kind in (:isotropic, :vti)
@@ -956,6 +967,20 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         end
         @test_throws "azimuth" simulate(hmed(azimuth=10.0); grid=:curvilinear, sbp=:staggered, tmax=0.1, verbose=false,
                                         sources=ForceSource(x0, 0.0, z0; fz=1.0))
+        # flat surfaces without a jump in the material (a band around a sill), also with 4× finer rows between them (measured:
+        # 0.07 %; 0.2 % against the uniform mesh with the same time step)
+        grad(mesh) = (Z = mesh.z.val; addfield(mesh, (; rho=2600 .+ 0 .* Z, vp=5.0 .- 0.1 .* Z, vs=2.9 .- 0.06 .* Z)))
+        fl = [x -> 0.0, x -> -3.3, x -> -3.7]
+        bmesh(n, dz) = grad(curvilinear_mesh(range(-5, 5, length=101), fl[1:n]; dz, bottom=-7, sbp=:staggered))
+        bsrc = MomentTensorSource(0.3, 0.0, -1.5, 1e15, (1.0, -0.5, 0.0, 0.0, 0.6, 0.0); trise=1.0)
+        bst = [Station("surf", 2.0, 0.0, 0.0; surface=true), Station("above", -1.0, 0.0, -2.8), Station("below", 1.0, 0.0, -4.5)]
+        brun(m; kw...) = simulate(m; grid=:curvilinear, sbp=:staggered, tmax=3.0, sources=bsrc, stations=bst, T=Float64, verbose=false, kw...)
+        ra = brun(bmesh(1, 0.1))
+        rb = brun(bmesh(3, 0.1); dt=ra.t[2] - ra.t[1])
+        rc = brun(bmesh(3, (0.1, 0.025, 0.1)))
+        rac = brun(bmesh(1, 0.1); dt=rc.t[2] - rc.t[1])
+        @test norm(rb.v - ra.v) / norm(ra.v) < 0.005
+        @test norm(rc.v - rac.v) / norm(rac.v) < 0.01
         # stable and absorbing (impedance, sponge), Float32, the wavefield and snapshots
         m = lay(curvilinear_mesh(range(-20, 20, length=161), [hill, mh]; dz=0.25, bottom=-30, sbp=:staggered))
         fsrc = ForceSource(0.0, 0.0, -10.0; fz=1e15, trise=2.0)

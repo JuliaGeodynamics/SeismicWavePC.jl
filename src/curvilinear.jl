@@ -74,7 +74,9 @@ of the `surfaces`, top first: the topography, then interfaces with a jump in the
 z(x) [km] or a surface `CartData` (nx × 1 × 1, linearly interpolated). The bottom is flat at `bottom` [km]; between two
 surfaces z is blended linearly. The columns are vertical, at the nodes of the SBP operator over `first(x)`…`last(x)` with
 `length(x)` points (equidistant except the outermost few); between two surfaces at least 13 nodes, with about `dz` [km]
-spacing where the layer is thickest.
+spacing where the layer is thickest. `dz` may also give one spacing per layer, top first (`length(surfaces)` values: layer
+`b` lies between surface `b` and surface `b + 1` or the bottom), e.g. a fine band around a sill between two flat surfaces
+without a jump in the material.
 
 `sbp = :staggered`: for `simulate(...; sbp = :staggered)`, equidistant columns and rows (per layer, at least 3 nodes).
 
@@ -99,7 +101,7 @@ function curvilinear_mesh(x, surfaces; dz, bottom, sbp=:collocated)
     for b in length(S)-1:-1:1                                          # bottom first (z increases with the index)
         top, bot = S[b], S[b+1]
         all(top .> bot) || error("curvilinear_mesh: surfaces $b and $(b+1) touch or cross")
-        nz = max(stg ? 3 : SBP_NMIN, ceil(Int, maximum(top .- bot) / dz) + 1)
+        nz = max(stg ? 3 : SBP_NMIN, ceil(Int, maximum(top .- bot) / layer_dz(dz, b, length(surfaces))) + 1)
         η = stg ? collect(range(0.0, 1.0, length=nz)) : sbp_grid(0.0, 1.0, nz)[1]
         Zb = [bot[i] + (top[i] - bot[i]) * e for i in 1:nx, e in η]
         Zb[:, end] .= top                                              # exactly on the surface
@@ -116,7 +118,8 @@ end
     mesh = curvilinear_mesh(x, y, surfaces; dz, bottom)
 
 The 3D version: columns at the SBP nodes in x and y, `surfaces` functions z(x, y) [km] or surface `CartData`
-(nx × ny × 1, bilinearly interpolated). `sbp = :staggered`: equidistant columns and rows (per layer, at least 3 nodes).
+(nx × ny × 1, bilinearly interpolated); `dz` a number or one per layer. `sbp = :staggered`: equidistant columns and rows
+(per layer, at least 3 nodes).
 """
 function curvilinear_mesh(x, y, surfaces; dz, bottom, sbp=:collocated)
     sbp in (:collocated, :staggered) || error("curvilinear_mesh: sbp = :collocated or :staggered, got :$sbp")
@@ -136,7 +139,7 @@ function curvilinear_mesh(x, y, surfaces; dz, bottom, sbp=:collocated)
     for b in length(S)-1:-1:1
         top, bot = S[b], S[b+1]
         all(top .> bot) || error("curvilinear_mesh: surfaces $b and $(b+1) touch or cross")
-        nz = max(stg ? 3 : SBP_NMIN, ceil(Int, maximum(top .- bot) / dz) + 1)
+        nz = max(stg ? 3 : SBP_NMIN, ceil(Int, maximum(top .- bot) / layer_dz(dz, b, length(surfaces))) + 1)
         η = stg ? collect(range(0.0, 1.0, length=nz)) : sbp_grid(0.0, 1.0, nz)[1]
         Zb = [bot[i, j] + (top[i, j] - bot[i, j]) * e for i in 1:nx, j in 1:ny, e in η]
         Zb[:, :, end] .= top
@@ -147,6 +150,13 @@ function curvilinear_mesh(x, y, surfaces; dz, bottom, sbp=:collocated)
     X = [gx[i] for i in 1:nx, _ in 1:ny, _ in 1:nz]
     Y = [gy[j] for _ in 1:nx, j in 1:ny, _ in 1:nz]
     return CartData(X, Y, Z, (; z=copy(Z)))
+end
+
+"The spacing `dz` of layer `b` of `n` (a number: all layers)."
+layer_dz(dz::Real, b, n) = dz
+function layer_dz(dz, b, n)
+    length(dz) == n || error("curvilinear_mesh: dz needs one spacing per layer ($n, top first), got $(length(dz))")
+    return dz[b]
 end
 
 "Is the `CartData` a deformed (terrain-following) mesh, i.e. do its rows of nodes vary in depth?"
