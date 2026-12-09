@@ -71,9 +71,9 @@ end
     for T in (Float32, Float64)
         O = SeismicWavePC.ssbp_operators(m; T)
         vc = SeismicWavePC.memory_coefficients(SeismicWavePC.relaxation_times(0.05, 5.0), 0.01, T)
-        for (f, args) in ((SeismicWavePC.ssbp_grad!, (O.F,)), (SeismicWavePC.ssbp_stress!, (O.F, O.Gs, vc, T(0.01))),
-                          (SeismicWavePC.ssbp_stress!, (O.F, O.Gs, nothing, T(1))), (SeismicWavePC.ssbp_q!, (O.F, O.Gq)),
-                          (SeismicWavePC.ssbp_momentum!, (O.F, O.Gm, T(0.01), true)))
+        for (f, args) in ((SeismicWavePC.ssbp_grad!, (O.F,)), (SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, vc, T(0.01))),
+                          (SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, nothing, T(1))), (SeismicWavePC.ssbp_q!, (O.F, O.G.Gq)),
+                          (SeismicWavePC.ssbp_momentum!, (O.F, O.G.Gm, T(0.01), true)))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
@@ -86,8 +86,8 @@ end
     mt = addfield(tm, (; rho=2600 .* ot, vp=5.5 .* ot, vs=3.2 .* ot))
     for T in (Float32, Float64)
         O = SW.ssbp_operators(mt; T)
-        TS = SW.teleseismic_ssbp(TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0), O, mt; absorber=:impedance,
-                                 na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, backend=CPU(), T)
+        TS = SW.teleseismic_ssbp(TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0, t0=1.0), O, mt; absorber=:impedance,
+                                 na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
         Fi, tab, flip = TS.Fi, TS.tab, TS.flip
         for (f, args) in ((SW.tfs_fill!, ((Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), TS.S.c, T(0.5), TS.dτ, Int8(0))),
                           (SW.tfs_fill!, ((Fi.Vx,), (tab.Vx,), (flip.Vx,), TS.S.x, T(0.5), TS.dτ, Int8(1))),
@@ -107,8 +107,8 @@ end
         vc = vcq ? SW.memory_coefficients(SW.relaxation_times(0.05, 5.0), 0.01, T) : nothing
         O = SW.ssbp_operators(tti; T)
         O3, P3 = SW.ssbp3_operators(m3; T), SW.ssbp3_operators(t3; T)
-        for (f, args, ijk) in ((SW.ssbp_strain!, (O.F, O.metric), (3, 4)), (SW.ssbp_tti_cells!, (O.F, O.Gt, vc, T(0.01)), (3, 4)),
-                               (SW.ssbp_tti_vertices!, (O.F, O.Gv, vc, T(0.01)), (3, 4)),
+        for (f, args, ijk) in ((SW.ssbp_strain!, (O.F, O.G.metric), (3, 4)), (SW.ssbp_tti_cells!, (O.F, O.G.Gt, vc, T(0.01)), (3, 4)),
+                               (SW.ssbp_tti_vertices!, (O.F, O.G.Gv, vc, T(0.01)), (3, 4)),
                                (SW.ssbp3_grad!, (O3.F,), (3, 4, 2)), (SW.ssbp3_stress!, (O3.F, O3.Gs, vc, T(0.01)), (3, 4, 2)),
                                (SW.ssbp3_q!, (O3.F, O3.Gq), (3, 4, 2)), (SW.ssbp3_momentum!, (O3.F, O3.Gm, T(0.01), true), (3, 4, 2)),
                                (SW.ssbp3_strain!, (P3.F, P3.metricG), (3, 4, 2)), (SW.ssbp3_tti_cells!, (P3.F, P3.Gt, vc, T(0.01)), (3, 4, 2)),

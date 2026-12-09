@@ -316,7 +316,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
     all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
     tws = filter(s -> s isa TeleseismicWave, srcs)
-    length(tws) <= 1 || error("curvilinear grids: one TeleseismicWave at a time")
+    length(tws) <= 1 || error("sbp = :staggered: one TeleseismicWave at a time")
     srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
     ops = ssbp_operators(model; absorber, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)
@@ -326,7 +326,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(dt)
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
-    TS = isempty(tws) ? nothing : teleseismic_ssbp(tws[1], ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, backend, T)
+    TS = isempty(tws) ? nothing : teleseismic_ssbp(tws[1], ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
     vc = attenuation ? memory_coefficients(ts, dt, FT) : nothing
     # Cerjan sponge: per step at the sides and the bottom (node distances, as curvilinear.jl)
     cj(ξ, η) = cerjan_factor(round(Int, ξ), nx, na) * cerjan_factor(round(Int, η), typemax(Int), na)
@@ -610,8 +610,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     G = (; tti, Gq, Gm, Gs, metric, Gt, Gv)
     momentum!(dtT, damp) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
     stress!(vc, dtT) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, nothing)
-    return (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Grec, Gq, Gm, metric, Gt, Gv, vel, str, momentum!, stress!, iMx,
-            iMz, Jc, Wv, dev, loc, z)
+    return (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv, dev, loc, z)
 end
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of
@@ -619,6 +618,7 @@ end
 "Launch `f(args..., i, k)` on the vertices (`cells`: the cells) of the grid of `nd` vertices, or of the ranges `R`."
 ssbp_launch!(backend, f, args, nd, ::Nothing, cells) = foreach_cell!(backend, f, args, map(zero, nd), cells ? nd .- 1 : nd)
 function ssbp_launch!(backend, f, args, nd, R::Tuple, cells)
+    # (`foreach_region!` passes a payload per region as the last argument: here the same for all, `last(args)`)
     regions = map(((lo, ndr),) -> (lo, cells ? max.(min.(ndr, nd .- 1 .- lo), 0) : ndr, last(args)), R)
     foreach_region!(backend, f, Base.front(args), regions)
 end

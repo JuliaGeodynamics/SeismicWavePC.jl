@@ -13,20 +13,22 @@
 
 "Half-width of the strips (nodes) around the box boundary: more than the reach of an update (TTI: 3 nodes)."
 const TFS_W = 5
+"Nodes between the strips and the sides or the bottom of the mesh (the impedance boundary; the sponge comes on top)."
+const TFS_GAP = 5
 
 """
 The setup of a TeleseismicWave on the staggered SBP grid (`ops`: `ssbp_operators`): the background and its tables (as
 `teleseismic_cv`), the strips around the box boundary, the points of the strips per grid (vx, vz, cells, vertices: index,
 position in the tables, time offset, χ) and the scratch fields.
 """
-function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, backend, T::Type{FT}) where {FT}
+function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T::Type{FT}) where {FT}
     (; nx, nz, gx, Zm, rows, F, dev) = ops
     w.wave === :sh && error("sbp = :staggered: P-SV only (TeleseismicWave :p or :sv)")
     length(w.box) == 3 || error("TeleseismicWave: box needs 3 values in 2D")
     W = TFS_W
     # the box in nodes: columns with x in [xmin, xmax], the row nearest to zmin (`tf_background`)
     i1, i2 = something(findfirst(>=(1e3w.box[1] - 1e-6), gx), nx + 1), something(findlast(<=(1e3w.box[2] + 1e-6), gx), 0)
-    margin = W + 5 + (absorber === :cerjan ? na : 0)
+    margin = W + TFS_GAP + (absorber === :cerjan ? na : 0)
     (i1 > margin && i2 <= nx - margin) ||
         error("TeleseismicWave: the box must keep $margin nodes from the sides (sbp = :staggered: $W around its boundary, and the sponge)")
     i2 - i1 > 2W || error("TeleseismicWave: the box must be wider than $(2W + 1) nodes")
@@ -45,8 +47,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     Zr, mr, _ = columns(ir:ir)
     bg = tf_background(w, vec(Zr), vec(mr), rows, has_anisotropy(model))
     (; zs, kB) = bg
-    (kB - W > 5 + (absorber === :cerjan ? na : 0)) ||
-        error("TeleseismicWave: the bottom of the box must keep $(W + 5 + (absorber === :cerjan ? na : 0)) nodes from the bottom")
+    kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
     kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
     (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip) = tf_tables(w, bg, 2, false, gx, nothing, dt, nt, tbeg, stf, FT)
     # the strips (vertex ranges (lo, ndr), not overlapping): the sides down to the bottom strip, and the bottom strip
