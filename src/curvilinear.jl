@@ -67,7 +67,7 @@ end
 # ------------------------------------------------------------------ the mesh
 
 """
-    mesh = curvilinear_mesh(x, surfaces; dz, bottom)
+    mesh = curvilinear_mesh(x, surfaces; dz, bottom, sbp = :collocated)
 
 A deformed 2D `CartData` (size nx × 1 × nz, km) for `simulate` on a terrain-following grid: one grid line follows each
 of the `surfaces`, top first: the topography, then interfaces with a jump in the material (e.g. a Moho), each a function
@@ -76,12 +76,16 @@ surfaces z is blended linearly. The columns are vertical, at the nodes of the SB
 `length(x)` points (equidistant except the outermost few); between two surfaces at least 13 nodes, with about `dz` [km]
 spacing where the layer is thickest.
 
+`sbp = :staggered`: for `simulate(...; sbp = :staggered)`, equidistant columns and rows (per layer, at least 3 nodes).
+
 Fill the fields `rho` [kg/m³], `vp`, `vs` [km/s] (and optionally `Qp`, `Qs`) at the nodes with the usual GMG tools,
 e.g. layers with `Z .< moho.(X)` and a magma chamber with `add_ellipsoid!`, then `simulate(addfield(mesh, (; rho, vp, vs)); ...)`.
 """
-function curvilinear_mesh(x, surfaces; dz, bottom)
+function curvilinear_mesh(x, surfaces; dz, bottom, sbp=:collocated)
+    sbp in (:collocated, :staggered) || error("curvilinear_mesh: sbp = :collocated or :staggered, got :$sbp")
+    stg = sbp === :staggered
     nx = length(x)
-    gx, _ = sbp_grid(Float64(first(x)), Float64(last(x)), nx)
+    gx = stg ? collect(range(Float64(first(x)), Float64(last(x)), length=nx)) : sbp_grid(Float64(first(x)), Float64(last(x)), nx)[1]
     surf(f::Function) = f.(gx)
     function surf(c::CartData)                                          # linear interpolation of a surface CartData
         xs, zs = c.x.val[:, 1, 1], c.z.val[:, 1, 1]
@@ -95,8 +99,8 @@ function curvilinear_mesh(x, surfaces; dz, bottom)
     for b in length(S)-1:-1:1                                          # bottom first (z increases with the index)
         top, bot = S[b], S[b+1]
         all(top .> bot) || error("curvilinear_mesh: surfaces $b and $(b+1) touch or cross")
-        nz = max(SBP_NMIN, ceil(Int, maximum(top .- bot) / dz) + 1)
-        η, _ = sbp_grid(0.0, 1.0, nz)
+        nz = max(stg ? 3 : SBP_NMIN, ceil(Int, maximum(top .- bot) / dz) + 1)
+        η = stg ? collect(range(0.0, 1.0, length=nz)) : sbp_grid(0.0, 1.0, nz)[1]
         Zb = [bot[i] + (top[i] - bot[i]) * e for i in 1:nx, e in η]
         Zb[:, end] .= top                                              # exactly on the surface
         push!(Zs, isempty(Zs) ? Zb : Zb[:, 2:end])                     # the shared row once
@@ -860,7 +864,8 @@ cv_max(par, x) = par === nothing ? x : MPI.Allreduce(x, max, par.comm)
 model. Keywords as in `simulate`, and: `dt = nothing` (from the spectral radius of the operator: 90 % of the leapfrog
 limit), `tmax` (duration) instead of `nt`, `absorber = :impedance` (or `:pml`: also a PML of `na = 20` nodes at the sides
 and the bottom, `:mpml`: the multiaxial PML with `mpml_ratio = 0.1`, `:cerjan`: a sponge of `na` nodes, or `:none`: free
-sides and bottom), `jump = 0.05`
+sides and bottom), `sbp = :collocated` (the upwind SBP operators of order 7 with SAT terms) or `:staggered` (staggered SBP 2/1
+operators in energy form, as MechanicsSBP: 2D P-SV, one process, see curvilinear_staggered.jl), `jump = 0.05`
 (relative jump of vp or vs that makes a grid row an interface, see `find_blocks`), `nproc` MPI processes along x (2D) or
 `(npx, npy)` (3D): start julia with `mpiexec`; the columns are not split.
 """
@@ -869,8 +874,18 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
                               density_unit=:kg_m3, snapshot_every=0, snapshot_dir="snapshots", callback=nothing, snapshots=nothing, checkpoint=nothing, checkpoint_every=0,
                               restart=false, backend=CPU(),
                               T::Type{FT}=Float32, verbose=true, wavefield=model isa CartData, jump=0.05, wave=:psv, interpolation=:sinc,
-                              free_surface=:openswpc, nproc=1, driver=nothing, mpml_ratio=0.1, kwargs...) where {FT}
+                              free_surface=:openswpc, nproc=1, driver=nothing, mpml_ratio=0.1, sbp=:collocated, kwargs...) where {FT}
     isempty(kwargs) || error("simulate on a curvilinear grid: not (yet) supported: $(join(keys(kwargs), ", "))")
+    sbp in (:collocated, :staggered) || error("curvilinear grids: sbp = :collocated or :staggered, got :$sbp")
+    if sbp === :staggered
+        wave === :psv || error("sbp = :staggered: P-SV only (wave = :psv)")
+        nproc == 1 || error("sbp = :staggered: one process (nproc = 1)")
+        driver === nothing || error("sbp = :staggered: no misfit gradients or Born modelling (yet)")
+        snapshots === nothing || error("sbp = :staggered: no snapshot planes (use snapshot_every with callback, or the wavefield)")
+        checkpoint === nothing && !restart || error("sbp = :staggered: no checkpoints")
+        return simulate_ssbp(model; dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
+                             density_unit, snapshot_every, snapshot_dir, callback, backend, T, verbose, wavefield, jump)
+    end
     wave in (:psv, :sh) || error("curvilinear grids: wave = :psv or :sh")
     sh = wave === :sh                                         # SH: vy (V1), σxy (S1), σyz (S2)
     absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||

@@ -1,6 +1,6 @@
 # Curvilinear (terrain-following) grids: SBP operators, the mesh and its blocks, agreement with the staggered solver on a
 # flat model (moment tensor source, attenuation), Rayleigh waves with stations exactly on the surface, and a model with
-# topography and a curved interface (stability, Float32).
+# topography and a curved interface (stability, Float32); the staggered SBP 2/1 operators (sbp = :staggered).
 using SeismicWavePC, GeophysicalModelGenerator, LinearAlgebra, NCDatasets, Test
 const SW = SeismicWavePC
 isdefined(@__MODULE__, :rayleigh_modes) || include("rayleigh_modes.jl")
@@ -847,5 +847,82 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             fd = (Jof(addfield(mesh, merge(base, (; f => base[f] .+ ε .* δ)))) - Jof(addfield(mesh, merge(base, (; f => base[f] .- ε .* δ))))) / 2ε
             @test sum(g.fields[f] .* δ) ≈ fd rtol = 1e-5
         end
+    end
+    cvpart(2) && @testset "staggered SBP 2/1 (sbp = :staggered)" begin
+        hill(x) = 1.2 * exp(-x^2 / 12)
+        mh(x) = -4.0 + 0.6 * sin(2π * x / 10)
+        # the 1D operators: the transposes against explicit matrices
+        for n in (3, 4, 5, 9)
+            E(j, m) = (e = zeros(m); e[j] = 1; e)
+            Dvc = [SW.ss_dvc(q -> E(c, n - 1)[q], i, n) for i in 1:n, c in 1:n-1]
+            Pcv = [SW.ss_pcv(q -> E(c, n - 1)[q], i, n) for i in 1:n, c in 1:n-1]
+            Dcv = [E(i, n)[c+1] - E(i, n)[c] for c in 1:n-1, i in 1:n]
+            @test [SW.ss_dcvT(q -> E(c, n - 1)[q], i, n, Float64) for i in 1:n, c in 1:n-1] == Dcv'
+            @test [SW.ss_dvcT(q -> E(i, n)[q], c, n, Float64) for c in 1:n-1, i in 1:n] == Dvc'
+            @test [SW.ss_pcvT(q -> E(i, n)[q], c, n, Float64) for c in 1:n-1, i in 1:n] == Pcv'
+        end
+        lay(mesh) = (Z = mesh.z.val; X = mesh.x.val; low = Z .< mh.(X) .- 1e-9; o = ones(size(Z));
+                     addfield(mesh, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o)))
+        # energy form: v -> M⁻¹ 𝔅ᵀ W C 𝔅 v is self-adjoint and negative definite in the M norm (topography, an interface)
+        O = SW.ssbp_operators(lay(curvilinear_mesh(range(-10, 10, length=41), [hill, mh]; dz=0.5, bottom=-12, sbp=:staggered)); absorber=:none)
+        function K(v)
+            foreach(copyto!, O.vel, v)
+            foreach(S -> fill!(S, 0), O.str)
+            O.stress!(nothing, 1.0)
+            foreach(V -> fill!(V, 0), O.vel)
+            O.momentum!(1.0, false)
+            return map(copy, O.vel)
+        end
+        ip(a, b) = sum(a[1] .* b[1] ./ O.iMx) + sum(a[2] .* b[2] ./ O.iMz)
+        u, v = map(V -> randn(size(V)), O.vel), map(V -> randn(size(V)), O.vel)
+        @test ip(u, K(v)) ≈ ip(K(u), v) rtol = 1e-12
+        @test ip(v, K(v)) < 0
+        # against the collocated solver: topography, a curved interface, Q, a double couple (measured: 1–4 % at 100 m)
+        at(r, u) = [(j = clamp(searchsortedlast(r.t, τ), 1, length(r.t) - 1); u[j] + (u[j+1] - u[j]) * (τ - r.t[j]) / (r.t[j+1] - r.t[j])) for τ in 0.05:0.01:7.9]
+        src = DoubleCoupleSource(-3.0, 0.0, -6.0; Mw=3.0, strike=0, dip=45, rake=90, trise=1.0)
+        st = [Station("a", 5.0, 0.0, 0.0; surface=true), Station("b", 0.0, 0.0, 0.0; surface=true), Station("c", -8.0, 0.0, -8.0)]
+        rc = simulate(lay(curvilinear_mesh(range(-15, 15, length=241), [hill, mh]; dz=0.125, bottom=-14)); grid=:curvilinear, tmax=8.0,
+                      sources=src, stations=st, T=Float64, verbose=false)
+        rs = simulate(lay(curvilinear_mesh(range(-15, 15, length=301), [hill, mh]; dz=0.1, bottom=-14, sbp=:staggered)); grid=:curvilinear,
+                      sbp=:staggered, tmax=8.0, sources=src, stations=st, T=Float64, verbose=false)
+        @test rs.components == rc.components && size(rs.v) == (length(rs.t), 2, 3)
+        for n in 1:3, c in 1:2
+            a, b = at(rs, rs.v[:, c, n]), at(rc, rc.v[:, c, n])
+            @test norm(a - b) / norm(b) < 0.06
+        end
+        a, b = at(rs, rs.stress[:, 3, 3]), at(rc, rc.stress[:, 3, 3])
+        @test norm(a - b) / norm(b) < 0.04
+        # an ocean: the fluid–solid interface needs no special terms (μ = 0; measured: 0.2–1.7 % at 50 m)
+        mat(z) = z > -2.0 - 1e-9 ? (1000.0, 1.5, 0.0) : (2700.0, 5.0, 2.9)
+        fl(F) = (; rho=getindex.(F, 1), vp=getindex.(F, 2), vs=getindex.(F, 3))
+        msrc = MomentTensorSource(0.5, 0.0, -4.5, 1e15, (1.0, 0.5, -1.0, 0.0, 0.7, 0.0); trise=1.0)
+        ost = [Station("water", 2.0, 0.0, -0.5), Station("seafloor", -3.0, 0.0, -2.1), Station("solid", 4.0, 0.0, -4.0)]
+        mc = curvilinear_mesh(range(-9, 9, length=181), [x -> 0.0, x -> -2.0]; dz=0.1, bottom=-9)
+        ms = curvilinear_mesh(range(-9, 9, length=361), [x -> 0.0, x -> -2.0]; dz=0.05, bottom=-9, sbp=:staggered)
+        rc = simulate(addfield(mc, fl(mat.(mc.z.val))); grid=:curvilinear, tmax=5.0, sources=msrc, stations=ost, T=Float64, verbose=false)
+        rs = simulate(addfield(ms, fl(mat.(ms.z.val))); grid=:curvilinear, sbp=:staggered, tmax=5.0, sources=msrc, stations=ost, T=Float64, verbose=false)
+        for k in 1:3, c in 1:2
+            a, b = at(rs, rs.u[:, c, k])[1:480], at(rc, rc.u[:, c, k])[1:480]
+            @test norm(a - b) / norm(b) < 0.03
+        end
+        # stable and absorbing (impedance, sponge), Float32, the wavefield and snapshots
+        m = lay(curvilinear_mesh(range(-20, 20, length=161), [hill, mh]; dz=0.25, bottom=-30, sbp=:staggered))
+        fsrc = ForceSource(0.0, 0.0, -10.0; fz=1e15, trise=2.0)
+        fst = [Station("a", 5.0, 0.0, 0.0; surface=true), Station("b", -8.0, 0.0, -8.0)]
+        for absorber in (:impedance, :cerjan)
+            r64 = simulate(m; grid=:curvilinear, sbp=:staggered, tmax=30.0, sources=fsrc, stations=fst, T=Float64, verbose=false, absorber)
+            r32 = simulate(m; grid=:curvilinear, sbp=:staggered, dt=r64.t[2] - r64.t[1], tmax=30.0, sources=fsrc, stations=fst, verbose=false, absorber)
+            @test all(isfinite, r64.v) && maximum(abs, r64.v[end-50:end, :, :]) < 0.02maximum(abs, r64.v)
+            @test norm(r32.v - r64.v) / norm(r64.v) < 1e-4
+            @test r64.wavefield isa CartData && size(r64.wavefield.fields.V[3]) == size(m.z.val)
+        end
+        times = Float64[]
+        simulate(m; grid=:curvilinear, sbp=:staggered, tmax=2.0, sources=fsrc, snapshot_every=20, verbose=false,
+                 callback=(w, t) -> (push!(times, t); @assert size(w.fields.V[1]) == size(m.z.val)))
+        @test length(times) > 2 && times[1] == 0
+        # not (yet) supported
+        @test_throws "P-SV only" simulate(m; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=0.1, sources=fsrc, verbose=false)
+        @test_throws "absorber" simulate(m; grid=:curvilinear, sbp=:staggered, absorber=:pml, tmax=0.1, sources=fsrc, verbose=false)
+        @test_throws "sbp = :collocated or :staggered" simulate(m; grid=:curvilinear, sbp=:other, tmax=0.1, sources=fsrc, verbose=false)
     end
 end

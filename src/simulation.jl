@@ -102,7 +102,8 @@ Keyword arguments
 - `wave = :psv`: `:psv` or `:sh`, for 2D models.
 - `grid = :auto`: a deformed 2D model (a terrain-following mesh, see [`curvilinear_mesh`](@ref)) runs on a curvilinear grid
   ([`SeismicWavePC.simulate_curvilinear`](@ref): SBP finite differences, the free surface at the true topography),
-  any other on the staggered grid; `:curvilinear` or `:staggered` to choose.
+  any other on the staggered grid; `:curvilinear` or `:staggered` to choose. On curvilinear grids `sbp = :collocated`
+  (default: upwind SBP operators of order 7) or `:staggered` (staggered SBP 2/1 operators, 2D P-SV).
 - `free_surface = :openswpc`: the shear modulus at the shear-stress points is the harmonic mean of the four cells around them,
   zero next to air or water (as OpenSWPC). On a stair-stepped topography this also zeroes the shear stress at the inner
   corners of the steps, so a top cell one cell wide in x (or y) has no shear coupling to the ground in that direction and

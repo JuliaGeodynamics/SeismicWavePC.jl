@@ -62,3 +62,21 @@ plane_allocated(args) = (SeismicWavePC.plane_cv!(args..., 1); @allocated Seismic
         @test plane_allocated(args) == 0
     end
 end
+
+# The kernels of the staggered SBP 2/1 operators (sbp = :staggered) also run on GPUs: no runtime dispatch
+@testset "type stability: staggered SBP kernels" begin
+    mesh = curvilinear_mesh(range(-5, 5, length=21), [x -> 0.3exp(-x^2)]; dz=0.5, bottom=-5, sbp=:staggered)
+    o = ones(size(mesh.z.val))
+    m = addfield(mesh, (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o, Qp=100 .* o, Qs=50 .* o))
+    for T in (Float32, Float64)
+        O = SeismicWavePC.ssbp_operators(m; T)
+        vc = SeismicWavePC.memory_coefficients(SeismicWavePC.relaxation_times(0.05, 5.0), 0.01, T)
+        for (f, args) in ((SeismicWavePC.ssbp_grad!, (O.F,)), (SeismicWavePC.ssbp_stress!, (O.F, O.Gs, vc, T(0.01))),
+                          (SeismicWavePC.ssbp_stress!, (O.F, O.Gs, nothing, T(1))), (SeismicWavePC.ssbp_q!, (O.F, O.Gq)),
+                          (SeismicWavePC.ssbp_momentum!, (O.F, O.Gm, T(0.01), true)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
+end
