@@ -328,8 +328,8 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dt, nt, tmax, so
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
     TS = isempty(tws) ? nothing : teleseismic_ssbp(tws[1], ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
     vc = attenuation ? memory_coefficients(ts, dt, FT) : nothing
-    # Cerjan sponge: per step at the sides and the bottom (node distances, as curvilinear.jl)
-    cj(ξ, η) = cerjan_factor(round(Int, ξ), nx, na) * cerjan_factor(round(Int, η), typemax(Int), na)
+    # Cerjan sponge: per step at the sides and the bottom (node distances, as curvilinear.jl; half a node for the cells)
+    cj(ξ, η) = cerjan_factor(ξ, nx, na) * cerjan_factor(η, typemax(Int), na)
     sponge = nothing                                          # (vx, vz, σxx, σzz, σxz)
     if absorber === :cerjan
         gc = loc([cj(c + 0.5, b + 0.5) for c in 1:nx-1, b in 1:nz-1])

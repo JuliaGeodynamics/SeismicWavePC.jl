@@ -582,8 +582,8 @@ function simulate_ssbp3d(model::Union{CartData,DistributedModel}; dt, nt, tmax, 
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(dt)
     vc = attenuation ? memory_coefficients(ts, dt, FT) : nothing
-    # Cerjan sponge (node distances to the sides and the bottom)
-    cj(ξ, ψ, η) = cerjan_factor(round(Int, ξ), nx, na) * cerjan_factor(round(Int, ψ), ny, na) * cerjan_factor(round(Int, η), typemax(Int), na)
+    # Cerjan sponge (node distances to the sides and the bottom; half a node between nodes)
+    cj(ξ, ψ, η) = cerjan_factor(ξ, nx, na) * cerjan_factor(ψ, ny, na) * cerjan_factor(η, typemax(Int), na)
     kinds = ((false, true, true), (true, false, true), (true, true, false), (true, true, true), (true, false, false), (false, true, false), (false, false, true))
     dims(t) = (nx - t[1], ny - t[2], nz - t[3])
     sponge = absorber === :cerjan ? map(t -> loc([cj(i + 0.5t[1], j + 0.5t[2], k + 0.5t[3]) for i in 1:dims(t)[1], j in 1:dims(t)[2], k in 1:dims(t)[3]]), kinds) : nothing
