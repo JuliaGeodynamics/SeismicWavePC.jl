@@ -187,7 +187,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     tyz, txy = (false, true), (true, false)
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
-            pml=nothing, pml_setup! = nothing, ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
+            ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
             momentum!, stress!, iMy, Jc, Wv, dev, loc, z)
 end
 

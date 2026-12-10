@@ -433,7 +433,6 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt=Δt, nt, tbeg, stf, density_unit, T)
     tfs_m!, tfs_s! = N == 3 ? (tfs3_momentum!, tfs3_stress!) : (tfs_momentum!, tfs_stress!)
     vc = O.attenuation ? memory_coefficients(O.ts, Δt, FT) : nothing
-    O.pml === nothing || O.pml_setup!(Δt, maximum(s -> 1 / s.trise, srcs))
     kdims(t) = ntuple(d -> sz[d] - t[d], N)
     # Cerjan sponge (node distances to the sides and the bottom; half a node for the points between nodes)
     function sponge_of(t)
@@ -536,8 +535,8 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
                 N == 3 ? "3D" : uppercase(string(wave)), join(sz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "), nt, Δt,
                 O.attenuation ? ", attenuation" : "", O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
-                absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" :
-                absorber === :pml ? ", PML of $na nodes" : ", absorbing sides and bottom",
+                absorber === :none ? "" :
+                absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom",
                 TS === nothing ? "" : ", teleseismic wave in the box of columns $(TS.info.i1)–$(TS.info.i2)" *
                                       (N == 3 ? " × $(TS.info.j1)–$(TS.info.j2)" : "") * ", rows ≥ $(TS.info.kB)")
     end
@@ -791,7 +790,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     tc, tv = (true, true), (false, false)
     layout = (; N=2, gax=(gx,), velk=((false, true), (true, false)), strk=(tc, tc, tv), fcol=(1, 3), iM=(iMx, iMz), mcol=(1, 3, 5),
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
-              snames=(:xx, :zz, :xz), pml=nothing, pml_setup! = nothing, ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
+              snames=(:xx, :zz, :xz), ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
     return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, iMx, iMz, Jc, Wv,
                           dev, loc, z))
 end
