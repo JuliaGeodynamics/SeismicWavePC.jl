@@ -92,7 +92,7 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
   and bottom, where the topography must be flat), with the exact gradient. `PlaneWave` (OpenSWPC's initial plane wave)
   is not available on curvilinear grids: use `TeleseismicWave`. The background may be VTI or TTI (exact incoming field
   of anisotropic layers, see [Tilted symmetry axis (TTI)](@ref)). Also with the staggered SBP operators (`sbp = :staggered`,
-  2D P-SV, no gradients; see [Curvilinear solver: method and related work](@ref)).
+  2D P-SV and SH, and 3D; no gradients; see [Curvilinear solver: method and related work](@ref)).
 
 ![A hill, a Moho-like interface and a magma chamber on a curvilinear grid](assets/2D_curvilinear.png)
 

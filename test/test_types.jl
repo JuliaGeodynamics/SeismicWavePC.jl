@@ -81,7 +81,7 @@ end
             @test isempty(reports)
         end
     end
-    # a teleseismic wave (TF/SF): the incoming field at the strip points, the scratch updates added to the fields
+    # a teleseismic wave (TF/SF): the incoming field at the strip points, the scratch updates added to the fields (P-SV, SH)
     SW = SeismicWavePC
     tm = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0]; dz=0.5, bottom=-15, sbp=:staggered)
     ot = ones(size(tm.z.val))
@@ -97,6 +97,19 @@ end
                           (SW.tfs_on, (SW.ssbp_q!, Fs, (O.G.Gq,), Int32(1), 3, 4)),
                           (SW.tfs_on, (SW.ssbp_momentum!, Fs, (O.G.Gm, T(0.05), false, nothing), Int32(0), 3, 4)),
                           (SW.tfs_on, (SW.ssbp_stress!, Fs, (O.G.Gs, nothing, T(0.05), nothing), Int32(1), 3, 4)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+        O = SW.ssbp_sh_operators(mt; T)
+        TS = SW.teleseismic_ssbp(TeleseismicWave(:sh; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0, t0=1.0), O, mt; absorber=:impedance,
+                                 na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
+        Fs = TS.sets.Fs
+        for (f, args) in ((SW.tfs_fill!, (TS.momentum.fill, τ, 3)), (SW.tfs_fill!, (TS.stress.fill, τ, 3)),
+                          (SW.tfs_add!, (TS.momentum.add, TS.momentum.reset, 3)), (SW.tfs_add!, (TS.stress.add, TS.stress.reset, 3)),
+                          (SW.tfs_on, (SW.sssh_q!, Fs, (O.Gq,), Int32(1), 3, 4)),
+                          (SW.tfs_on, (SW.sssh_momentum!, Fs, (O.Gm, T(0.05), false), Int32(0), 3, 4)),
+                          (SW.tfs_on, (SW.sssh_stress!, Fs, (O.Gs, nothing, T(0.05)), Int32(1), 3, 4)))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
@@ -211,7 +224,7 @@ wavefield_allocated(W) = (SeismicWavePC.ssbp_wavefield!(W); @allocated SeismicWa
 end
 
 # The time steps of the staggered SBP solver (`ssbp_steps!`, behind the function barrier of `ssbp_setup`) allocate nothing:
-# sources, stations, sponge, teleseismic wave, frames to a callback (models of < 4096 nodes: one task per loop, no threads
+# sources, stations, sponge, teleseismic wave (P-SV, SH, 3D), frames to a callback (models of < 4096 nodes: one task per loop, no threads
 # to start), and JET finds no runtime dispatch in them
 ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
 @testset "staggered SBP: the time steps" begin
@@ -240,6 +253,7 @@ ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
     sh = [ForceSource(2.0, 0.0, -5.0; fy=1e15, trise=0.8), MomentTensorSource(-2.0, 0.0, -6.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0)]
     st = [Station("a", 3.0, 0.0, 0.0; surface=true), Station("b", -1.0, 0.0, -7.0)]
     wave = TeleseismicWave(:p; angle=30.0, box=(-5.0, 5.0, -9.0), backazimuth=270.0, t0=1.5, trise=1.0)
+    shwave = TeleseismicWave(:sh; angle=30.0, box=(-5.0, 5.0, -9.0), backazimuth=270.0, t0=1.5, trise=1.0)
     st3 = [Station("a", 2.0, 1.0, 0.0; surface=true), Station("b", -1.0, 2.0, -5.0)]
     wave3 = TeleseismicWave(:p; angle=30.0, box=(-3.5, 3.5, -3.5, 3.5, -7.0), backazimuth=240.0, t0=2.0, trise=1.5)
     cases = ["elastic" => (med(hill), (; sources=pts, stations=st)),
@@ -249,6 +263,7 @@ ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
              "wave" => (med(flat), (; sources=wave, stations=st)),
              "wave TTI Q body" => (med(flat; q=true, tti=true, body=true), (; sources=wave, stations=st)),
              "SH TTI Q" => (med(hill; q=true, tti=true), (; sources=sh, stations=st, wave=:sh)),
+             "SH wave TTI Q body" => (med(flat; q=true, tti=true, body=true), (; sources=shwave, stations=st, wave=:sh)),
              "3D" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3)),
              "3D wave" => (med(mesh3w), (; dims=3, sources=wave3, stations=st3))]
     for (name, (m, k)) in cases

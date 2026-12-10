@@ -401,8 +401,8 @@ end
 2/1 operators: called by [`simulate_curvilinear`](@ref) and `simulate_curvilinear3d` for `sbp = :staggered` (see the top of
 curvilinear_staggered.jl). The mesh: vertical columns, x (and y) and z increasing with the indices (any spacing; a uniform
 one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:cerjan`, `:none`; attenuation; VTI and
-TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and in 2D P-SV
-and 3D a `TeleseismicWave` (2D `:p` or `:sv`, 3D also `:sh`; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
+TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and a
+`TeleseismicWave` (2D P-SV `:p` or `:sv`, 2D SH `:sh`, 3D any; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
 (`snapshot_every`, `callback`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
 
 The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describe their layout: the grids of the fields
@@ -423,7 +423,6 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("sbp = :staggered: one TeleseismicWave at a time")
-    isempty(tws) || dims == 3 || wave === :psv || error("sbp = :staggered: TeleseismicWave in 2D P-SV and 3D (not SH in 2D)")
     srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
     kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump)

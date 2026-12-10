@@ -1,8 +1,9 @@
-# Teleseismic plane waves on the staggered SBP 2/1 grid (`sbp = :staggered`, 2D P-SV): total-field / scattered-field
+# Teleseismic plane waves on the staggered SBP 2/1 grid (`sbp = :staggered`, 2D P-SV and SH): total-field / scattered-field
 # injection along a box, as on the collocated grid (curvilinear_teleseismic.jl), with the same layered background and tables.
-# The box holds the total field, the outside only the scattered one: with χ = 1 for the unknowns in the box (vertices and vx:
-# columns i1:i2, rows ≥ kB; cells and vz: columns i1:i2-1, rows ≥ kB) the stored field is q = u - (1 - χ) f, f the incoming
-# field, and the updates get the source terms
+# The box holds the total field, the outside only the scattered one: with χ = 1 for the unknowns in the box (those at the
+# vertices or between two rows (vx, σxz; SH vy, σyz): columns i1:i2, rows ≥ kB; those between two columns (cells, vz; SH
+# σxy): columns i1:i2-1, rows ≥ kB) the stored field is q = u - (1 - χ) f, f the incoming field, and the updates get the
+# source terms
 #     v += dt M⁻¹(-𝔅ᵀ W)[(χ_t - χ_s) σ_inc(tₙ)],     σ += dt C 𝔅[(χ_t - χ_s) v_inc(tₙ₊½)]
 # (χ_t at the updated unknown, χ_s at those of its stencil). The operator itself is unchanged: energy form, impedance terms and
 # time step stay as they are. The source terms come from the solver's own kernels, run on scratch fields over strips of ±TFS_W
@@ -28,13 +29,15 @@ function tfs_columns(model, ix, jx, N, density_unit)
 end
 
 """
-The setup of a TeleseismicWave on the staggered SBP grid (`ops`: `ssbp_operators`): the background and its tables (as
-`teleseismic_cv`), the strips around the box boundary, the points of the strips per grid (vx, vz, cells, vertices: index,
-position in the tables, time offset, χ) and the scratch fields.
+The setup of a TeleseismicWave on the staggered SBP grid (`ops`: `ssbp_operators`, or `ssbp_sh_operators` for SH): the
+background and its tables (as `teleseismic_cv`), the strips around the box boundary, the points of the strips per grid (P-SV:
+vx, vz, cells, vertices; SH: vy, σxy, σyz: index, position in the tables, time offset, χ) and the scratch fields.
 """
 function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T::Type{FT}) where {FT}
     (; nx, nz, gx, Zm, rows, F, dev) = ops
-    w.wave === :sh && error("sbp = :staggered: P-SV only (TeleseismicWave :p or :sv)")
+    sh = !haskey(F, :Vx)
+    sh && w.wave !== :sh && error("TeleseismicWave: SH simulations need wave = :sh")
+    !sh && w.wave === :sh && error("TeleseismicWave: P-SV simulations need wave = :p or :sv")
     length(w.box) == 3 || error("TeleseismicWave: box needs 3 values in 2D")
     W = TFS_W
     # the box in nodes: columns with x in [xmin, xmax], the row nearest to zmin (`tf_background`)
@@ -51,7 +54,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     (; zs, kB) = bg
     kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
     kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
-    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 2, false, gx, nothing, dt, nt, tbeg, stf, FT)
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 2, sh, gx, nothing, dt, nt, tbeg, stf, FT)
     # the strips (vertex ranges (lo, ndr), not overlapping): the sides down to the bottom strip, and the bottom strip
     R = (((i1 - W - 1, kB + W), (2W + 1, nz - kB - W)), ((i2 - W - 1, kB + W), (2W + 1, nz - kB - W)),
          ((i1 - W - 1, kB - W - 1), (i2 - i1 + 2W + 1, 2W + 1)))
@@ -68,32 +71,44 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
         tf_layered(bg, mat[q, k], zs - Zm[i, k], hz) ||
             error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((i, k)))")
     end
-    # the points of the strips per grid: (i, k), the position in the table columns (depth), the time offset (horizontal
-    # position, delays; Float64 on the host), χ. Grids: offsets of (x, z) from the vertices (0: vertex, 1: cell) and sizes
+    # the points of the strips per grid: (i, k), the position in the table columns (depth) and a factor, the time offset
+    # (horizontal position, delays; Float64 on the host), χ. Grids: offsets of (x, z) from the vertices (0: vertex, 1: cell)
     zr = view(zt, 1:nreg)
+    # (SH: σxy lies on the rows, and jumps at an interface row, where the scheme holds C̄66 exy with C̄66 the mean of both sides
+    # (`ssbp_sh_operators`): there the strain of the upper side, its one-sided table column / C66 of its layer, times C̄66.
+    # With the value of either side the box leaks a scattered field of first order in the spacing, from these rows alone)
+    tops = view(bg.L.top, 2:length(bg.L.top))
+    c66 = sh ? Array(ops.tti ? ops.Gp.Cxy : ops.Gs.m66) : nothing
+    up66(q) = bg.L isa AnisoLayers ? bg.L.C[q][6, 6] : bg.L.mu[q]
+    function column(sx, sz, i, k, z)
+        q = sh && (sx, sz) == (1, 0) && k in rows ? findlast(t -> abs(zs - z - t) < 1e-3 * hz, tops) : nothing
+        return q === nothing ? (tf_frac(zr, zs - z), 1.0) : (Float64(nreg + 2(q - 1)), c66[i, k] / up66(q))
+    end
     function points(sx, sz)
-        P = (i=Int32[], k=Int32[], d=Float64[], off=Float64[], χ=Int8[])
+        P = (i=Int32[], k=Int32[], d=Float64[], a=Float64[], off=Float64[], χ=Int8[])
         for (i, k) in vertices
             (i + sx <= nx && k + sz <= nz) || continue
             x = (gx[i] + gx[i+sx]) / 2
             z = (Zm[i, k] + Zm[i+sx, k] + Zm[i, k+sz] + Zm[i+sx, k+sz]) / 4
-            push!(P.i, i); push!(P.k, k); push!(P.d, tf_frac(zr, zs - z)); push!(P.off, tshift + pv[1] * x + τ0)
+            d, a = column(sx, sz, i, k, z)
+            push!(P.i, i); push!(P.k, k); push!(P.d, d); push!(P.a, a); push!(P.off, tshift + pv[1] * x + τ0)
             push!(P.χ, i1 <= i <= i2 - sx && k >= kB)
         end
         return P
     end
-    Sh = (; x=points(0, 1), z=points(1, 0), c=points(1, 1), v=points(0, 0))
+    Sh = sh ? (; y=points(0, 0), xy=points(1, 0), yz=points(0, 1)) : (; x=points(0, 1), z=points(1, 0), c=points(1, 1), v=points(0, 0))
     # at rest at the start: the incoming velocities zero in the box
     ins(P) = findall(==(1), P.χ)
-    tf_check_start(tabs, (:Vx, :Vz), [Sh.x.d[ins(Sh.x)]; Sh.z.d[ins(Sh.z)]], [Sh.x.off[ins(Sh.x)]; Sh.z.off[ins(Sh.z)]], tbeg, dτ, peak0)
+    vk = sh ? (Sh.y,) : (Sh.x, Sh.z)
+    tf_check_start(tabs, sh ? (:Vy,) : (:Vx, :Vz), reduce(vcat, [P.d[ins(P)] for P in vk]), reduce(vcat, [P.off[ins(P)] for P in vk]), tbeg, dτ, peak0)
     # (the delays in table steps, split: `tf_steps`)
     S = map(Sh) do P
         o = tf_steps.(P.off ./ dτ, FT)
-        (; i=dev(P.i), k=dev(P.k), d=dev(FT.(P.d)), oi=dev(first.(o)), of=dev(last.(o)), χ=dev(P.χ))
+        (; i=dev(P.i), k=dev(P.k), d=dev(FT.(P.d)), a=dev(FT.(P.a)), oi=dev(first.(o)), of=dev(last.(o)), χ=dev(P.χ))
     end
     # the scratch fields (no memory variables: the strips are elastic), two sets: the passes with the incoming field outside
     # the box (χs = 0) and inside, in the same launches
-    ks = filter(k -> !(k in (:R11, :R22, :R12, :Hxz)), keys(F))
+    ks = filter(k -> !(k in (:R11, :R22, :R12, :R23, :Hxz, :Hxy, :Hyz)), keys(F))
     Fi, Fj = (NamedTuple{ks}(map(k -> zero(getfield(F, k)), ks)) for _ in 1:2)
     reg(cells) = Tuple((lo, cells ? max.(min.(ndr, (nx, nz) .- 1 .- lo), 0) : ndr, Int32(s)) for s in 0:1 for (lo, ndr) in R)
     sets = TFSets((Fi, Fj), ntuple(_ -> reg(false), TFS_H), ntuple(_ -> reg(true), TFS_H))
@@ -102,12 +117,21 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     grp(names, P) = (map(k -> Fi[k], names), map(k -> Fj[k], names), map(k -> tab[k], names), map(k -> flip[k], names), P)
     add(names, P) = (map(k -> F[k], names), map(k -> Fi[k], names), map(k -> Fj[k], names), P)
     rst(names, P) = (map(k -> Fi[k], names), map(k -> Fj[k], names), P)
-    cs, vs = (:Sxx, :Szz), (:Sxz,)
-    momentum = (fill=(grp(cs, S.c), grp(vs, S.v)), nfill=max(n.c, n.v), add=(add((:Vx,), S.x), add((:Vz,), S.z)),
-                reset=(rst(cs, S.c), rst(vs, S.v)), nadd=max(n...))
-    stress = (fill=(grp((:Vx,), S.x), grp((:Vz,), S.z)), nfill=max(n.x, n.z), add=(add(cs, S.c), add(vs, S.v)),
-              reset=(rst((:Vx,), S.x), rst((:Vz,), S.z)), nadd=max(n...))
-    return (; F, Fi, sets, momentum, stress, G=ops.G, nd=(nx, nz), R, S, n, tab, flip, dτ,
+    if sh
+        momentum = (fill=(grp((:Sxy,), S.xy), grp((:Syz,), S.yz)), nfill=max(n.xy, n.yz), add=(add((:Vy,), S.y),),
+                    reset=(rst((:Sxy,), S.xy), rst((:Syz,), S.yz)), nadd=max(n...))
+        stress = (fill=(grp((:Vy,), S.y),), nfill=n.y, add=(add((:Sxy,), S.xy), add((:Syz,), S.yz)), reset=(rst((:Vy,), S.y),),
+                  nadd=max(n...))
+    else
+        cs, vs = (:Sxx, :Szz), (:Sxz,)
+        momentum = (fill=(grp(cs, S.c), grp(vs, S.v)), nfill=max(n.c, n.v), add=(add((:Vx,), S.x), add((:Vz,), S.z)),
+                    reset=(rst(cs, S.c), rst(vs, S.v)), nadd=max(n...))
+        stress = (fill=(grp((:Vx,), S.x), grp((:Vz,), S.z)), nfill=max(n.x, n.z), add=(add(cs, S.c), add(vs, S.v)),
+                  reset=(rst((:Vx,), S.x), rst((:Vz,), S.z)), nadd=max(n...))
+    end
+    # (the updates of the solver on the scratch fields: functions, so the calls resolve at compile time)
+    mom_on!, str_on! = sh ? (sssh_momentum_on!, sssh_stress_on!) : (ssbp_momentum_on!, ssbp_stress_on!)
+    return (; F, Fi, sets, momentum, stress, mom_on!, str_on!, G=ops.G, nd=(nx, nz), R, S, n, tab, flip, dτ,
             info=(; layers=bg.L, zs, kB, i1, i2, p=pv, tshift, τ0, zt=collect(zr)))
 end
 
@@ -124,9 +148,9 @@ Base.@propagate_inbounds function tfs_fill1!(A0s, A1s, tabs, flips, S, τ, n)
     n <= length(S.i) || return nothing
     i, k = S.i[n], S.k[n]
     out = S.χ[n] == 0
-    d, f = S.d[n], tf_sub(τ, (S.oi[n], S.of[n]))
+    d, a, f = S.d[n], S.a[n], tf_sub(τ, (S.oi[n], S.of[n]))
     map(A0s, A1s, tabs, flips) do A0, A1, tab, s
-        v = s * tf_interp(tab, d, f)
+        v = a * s * tf_interp(tab, d, f)
         @inbounds A0[i, k] = out ? v : zero(v)
         @inbounds A1[i, k] = out ? zero(v) : v
         return nothing
@@ -166,14 +190,14 @@ end
 function tfs_momentum!(backend, TS, t, dtT)
     τ = tf_steps(t / TS.dτ, typeof(dtT))
     foreach_item!(backend, tfs_fill!, (TS.momentum.fill, τ), TS.momentum.nfill)
-    ssbp_momentum_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
+    TS.mom_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
     foreach_item!(backend, tfs_add!, (TS.momentum.add, TS.momentum.reset), TS.momentum.nadd)
 end
 "The TF/SF source terms of the stress update: the incoming velocities at the time `t` [s]."
 function tfs_stress!(backend, TS, t, dtT)
     τ = tf_steps(t / TS.dτ, typeof(dtT))
     foreach_item!(backend, tfs_fill!, (TS.stress.fill, τ), TS.stress.nfill)
-    ssbp_stress_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
+    TS.str_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
     foreach_item!(backend, tfs_add!, (TS.stress.add, TS.stress.reset), TS.stress.nadd)
 end
 
@@ -442,6 +466,11 @@ terms on the whole grid): one level less for q, the gradients (TTI) or the TTI c
 tfs_level(f) = TFS_H - 1
 tfs_level(::Union{typeof(ssbp3_momentum!),typeof(ssbp3_stress!),typeof(ssbp3_tti_edges!)}) = 0
 tfs_level(::Union{typeof(ssbp3_q!),typeof(ssbp3_strain!),typeof(ssbp3_tti_cells!)}) = 1
+# (2D: the regions are the same at all levels, `teleseismic_ssbp`; the levels for ranges that differ, as those of processes)
+tfs_level(::Union{typeof(ssbp_momentum!),typeof(ssbp_stress!),typeof(ssbp_tti_vertices!),typeof(sssh_momentum!),
+                  typeof(sssh_stress!),typeof(sssh_tti_points!)}) = 0
+tfs_level(::Union{typeof(ssbp_q!),typeof(ssbp_strain!),typeof(ssbp_tti_cells!),typeof(sssh_q!),typeof(sssh_strain!),
+                  typeof(sssh_tti_cells!)}) = 1
 Base.@propagate_inbounds tfs_on(f::F, Fs, args, w, I::Vararg{Int,N}) where {F,N} = f(tfs_fields(Fs, w), args..., I...)
 @inline tfs_fields(Fi::NamedTuple, w::Tuple) = map(W -> tfw_at(W, w), Fi)
 @inline tfs_fields(Fs::Tuple{S,S}, s::Integer) where {S} = s == 0 ? Fs[1] : Fs[2]

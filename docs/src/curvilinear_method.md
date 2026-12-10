@@ -76,7 +76,7 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   zero is exactly the VTI scheme. Where tilted cells lie on both sides of an interface row, C̄ there is their arithmetic
   mean, not the harmonic one: a limitation for tilted layers that meet at an interface row (the arithmetic mean at an
   interface row of untilted layers changes the results by 2 % at 200 m, 1 % at 100 m). Attenuation uses the same operator with the moduli times τ (generalized Zener body).
-- **Teleseismic waves** (2D P-SV and 3D). A `TeleseismicWave` is injected with the total-field / scattered-field method of the
+- **Teleseismic waves** (2D P-SV and SH, and 3D). A `TeleseismicWave` is injected with the total-field / scattered-field method of the
   collocated solver, with the same exact layered background. With χ = 1 for the unknowns in the box, the stored field
   q = u − (1 − χ) f (f: the incoming field) only adds source terms to the updates, dt M⁻¹(−𝔅ᵀ W)[(χ_t − χ_s) σ_inc] and
   dt C 𝔅[(χ_t − χ_s) v_inc] (χ_t at the updated unknown, χ_s at those of its stencil): the energy form, the absorbing
@@ -86,6 +86,10 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance` or `:cerjan` (a sponge of
   `na` nodes; no PML). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
   record the total field, outside the scattered one; within a cell of the box boundary a mix of both (a warning).
+  In 2D SH σxy lies on the grid rows, and jumps at an interface row: there the incoming σxy is the strain of the upper side
+  times the shear modulus of the scheme at that row (the weighted harmonic mean of both sides), which is what the scheme holds
+  for that field. With the value of either side the box leaks a scattered field of first order in the spacing
+  (2.6·10⁻³ instead of 7·10⁻⁴ of the peak at 200 m).
   In 3D (P, SV and SH, any backazimuth) the boundary lies in five regions of nodes (the sides in x and y, the bottom).
   Strips of scratch fields as in 2D would cost as much memory as the wavefield itself; instead each region gets windows of
   scratch fields (the nodes within 3 of it), all in one storage, so that each stage of an update is one launch for all
@@ -96,11 +100,10 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   grows with the surface of the box, the solver's with the volume: at 101 × 101 × 67 nodes with a box that fills most of
   the model a step costs 1.7–1.9 times one without the wave on the CPU and 2.3–2.4 times on a GPU (Metal, Float32:
   2.5–3.1 ms instead of 1.0–1.3 ms). The injection keeps no state but the time: checkpoints and restarts work with it.
-  In 2D SH: not (yet) supported (an error).
 - **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
-  P-SV and 3D), stations, the wavefield, snapshots (`snapshot_every`) and checkpoints (`checkpoint`, `checkpoint_every`,
+  P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`) and checkpoints (`checkpoint`, `checkpoint_every`,
   `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on Metal in 2D and 3D).
-  Not (yet) supported: MPI, the PML, teleseismic waves in 2D SH, gradients and Born modelling, and snapshot planes.
+  Not (yet) supported: MPI, the PML, gradients and Born modelling, and snapshot planes.
 
 The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
 per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms

@@ -44,6 +44,12 @@ gradients for full-waveform inversion. It started as a Julia port of [OpenSWPC](
   boundary-optimized upwind operators of Mattsson et al. from SummationByPartsOperators.jl, boundary and interface conditions
   as simultaneous approximation terms); 2D and 3D, with oceans, attenuation, VTI anisotropy, PML, gradients and Born modelling, on
   GPUs and MPI. Meshes from GMG (`curvilinear_grid`) or `curvilinear_mesh`.
+- **Fluid pockets on curvilinear grids (`sbp = :staggered`):** staggered SBP 2/1 operators in energy form (as MechanicsSBP),
+  stable on any mesh and for any material, so fluid bodies such as magma chambers or sills need not be whole layers of the
+  mesh (the default operators need fluids as whole layers, e.g. oceans). Second order; 2D P-SV and SH and 3D, with
+  attenuation, VTI and TTI anisotropy, point sources, teleseismic waves (all types, injected along a box), stations,
+  wavefield snapshots and checkpoints, on CPUs and GPUs. Not yet: MPI, the PML (absorbing impedance boundaries or a sponge
+  instead), gradients and Born modelling.
 - **Fast everywhere:** Julia threads (faster than OpenSWPC), GPUs from NVIDIA, AMD and Apple, and MPI for several GPUs or nodes.
 - **Any GMG model:** geology tools, geographic data, thermal models
   ([MagmaThermoKinematics.jl](https://github.com/boriskaus/MagmaThermoKinematics.jl)), phase diagrams

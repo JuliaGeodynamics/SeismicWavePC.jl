@@ -189,22 +189,23 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     tyz, txy = (false, true), (true, false)
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
-            ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
+            ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
             momentum!, stress!, iMy, Jc, Wv, dev, loc, z)
 end
 
+# (on the whole grid, `R = nothing`, or on the ranges `R` of `ssbp_launch!`: the source terms of a teleseismic wave)
 "SH: v += dt M⁻¹(-𝔅ᵀ W σ) (`damp`: with the impedance terms; `G`: the coefficients of `ssbp_sh_operators`)."
-function sssh_momentum_on!(backend, F, G, dtT, damp, nd)
-    foreach_cell!(backend, sssh_q!, (F, G.Gq), (0, 0), nd)
-    foreach_cell!(backend, sssh_momentum!, (F, G.Gm, dtT, damp), (0, 0), nd)
+function sssh_momentum_on!(backend, F, G, dtT, damp, nd, R=nothing)
+    ssbp_launch!(backend, sssh_q!, (F, G.Gq), nd, R, false)
+    ssbp_launch!(backend, sssh_momentum!, (F, G.Gm, dtT, damp), nd, R, false)
 end
 "SH: σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
-function sssh_stress_on!(backend, F, G, vc, dtT, nd)
+function sssh_stress_on!(backend, F, G, vc, dtT, nd, R=nothing)
     if G.Gt !== nothing                               # (TTI; resolved at compile time)
-        foreach_cell!(backend, sssh_strain!, (F, G.metric), (0, 0), nd)
-        foreach_cell!(backend, sssh_tti_cells!, (F, G.Gt), (0, 0), nd .- 1)
-        foreach_cell!(backend, sssh_tti_points!, (F, G.Gp, vc, dtT), (0, 0), nd)
+        ssbp_launch!(backend, sssh_strain!, (F, G.metric), nd, R, false)
+        ssbp_launch!(backend, sssh_tti_cells!, (F, G.Gt), nd, R, true)
+        ssbp_launch!(backend, sssh_tti_points!, (F, G.Gp, vc, dtT), nd, R, false)
     else
-        foreach_cell!(backend, sssh_stress!, (F, G.Gs, vc, dtT), (0, 0), nd)
+        ssbp_launch!(backend, sssh_stress!, (F, G.Gs, vc, dtT), nd, R, false)
     end
 end
