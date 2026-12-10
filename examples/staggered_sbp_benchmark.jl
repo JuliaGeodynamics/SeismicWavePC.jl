@@ -4,7 +4,9 @@
 #      seismograms (staggered_sbp_garvin.png) and the time-frequency misfits from 10 m to 1.25 m (staggered_sbp_convergence.png);
 #   2. a thrust under a hill with a curved interface and Q, against the collocated solver (staggered_sbp_hill.png);
 #   3. anisotropy and 3D: TTI under the hill (2D), and a 3D model with topography, a curved interface, Q and a tilted axis,
-#      against the collocated solver (staggered_sbp_anisotropy.png).
+#      against the collocated solver (staggered_sbp_anisotropy.png);
+#   4. symmetry: a hill, an unmeshed slow body and two explosions placed symmetrically; the mirror residuals of both
+#      solvers (staggered_sbp_symmetry.png).
 #
 #   julia -t auto --project=examples examples/staggered_sbp_benchmark.jl          (about 10 minutes)
 #
@@ -176,3 +178,54 @@ ax3 = panel!(fig[1, 2], "3D TTI, topography, interface, Q: v_x, v_y, v_z (stagge
 Legend(fig[2, :], ax; orientation=:horizontal, unique=true, framevisible=false, labelsize=13)
 Label(fig[3, :], "numbers: relative L2 difference to the collocated solution per station (all components), coarse / fine"; fontsize=12)
 save(joinpath(out, "staggered_sbp_anisotropy.png"), fig; px_per_unit=1.5)
+
+# ---------- Symmetry: a hill, an unmeshed body, two explosions placed symmetrically ----------
+# 10 km thick, a Gaussian hill (1 km) meshed, a slow circular body below it set node by node (not meshed), two identical
+# explosions at x = ±4 km and 7 surface receivers at x = 0, ±3, ±6, ±9 km. The model is mirror-symmetric about x = 0 (x = 0
+# is a node): vz(x) = vz(-x), vx(x) = -vx(-x), vx(0) = 0.
+shill(x) = 1.0 * exp(-x^2 / 12)
+inbody(x, z) = x^2 + (z + 5.0)^2 < 1.5^2
+function symmodel(sbp)
+    m = curvilinear_mesh(range(-15, 15, step=0.1), [shill]; dz=0.1, bottom=-10, sbp)
+    p = inbody.(m.x.val, m.z.val)
+    addfield(m, (; rho=ifelse.(p, 2400.0, 2700.0), vp=ifelse.(p, 3.5, 6.0), vs=ifelse.(p, 1.8, 3.46)))
+end
+ssrc = [ExplosionSource(x, 0.0, -6.0; M0=1e15, trise=0.6) for x in (-4.0, 4.0)]
+xr = -9.0:3.0:9.0
+sst = [Station("r$i", x, 0.0, 0.0; surface=true) for (i, x) in enumerate(xr)]
+SR = Dict(sbp => (println("symmetry: $sbp");
+                  simulate(symmodel(sbp); grid=:curvilinear, sbp, tmax=8.0, sources=ssrc, stations=sst, T=Float64, verbose=false))
+          for sbp in (:collocated, :staggered))
+Amax = maximum(abs, SR[:collocated].v)
+mirror(r, c, i) = i == 4 ? (c == 1 ? r.v[:, 1, 4] : zero(r.t)) : r.v[:, c, i] .+ (c == 1 ? 1 : -1) .* r.v[:, c, 8-i]
+for sbp in (:collocated, :staggered)
+    r = SR[sbp]
+    @printf("symmetry, %s: max|vx(x) + vx(-x)| = %.1e, max|vz(x) - vz(-x)| = %.1e, max|vx(0)| = %.1e (of the peak)\n", sbp,
+            maximum(maximum(abs, mirror(r, 1, i)) for i in 5:7) / Amax, maximum(maximum(abs, mirror(r, 2, i)) for i in 5:7) / Amax,
+            maximum(abs, r.v[:, 1, 4]) / Amax)
+end
+fig = Figure(size=(1200, 1500))
+m = symmodel(:collocated)
+ax = Axis(fig[1, 1:2]; aspect=DataAspect(), xlabel="x [km]", ylabel="z [km]",
+          title="hill (meshed), body (not meshed), two explosions (★), receivers (▼); color: v_s [km/s]")
+s = surface!(ax, m.x.val[:, 1, :], m.z.val[:, 1, :], zero(m.z.val[:, 1, :]); color=m.fields.vs[:, 1, :], colormap=:viridis, shading=NoShading)
+Colorbar(fig[1, 3], s)
+scatter!(ax, [-4.0, 4.0], [-6.0, -6.0]; marker=:star5, markersize=20, color=:gold, strokecolor=:black, strokewidth=1)
+scatter!(ax, collect(xr), shill.(xr) .+ 0.3; marker=:dtriangle, markersize=14, color=:white, strokecolor=:black, strokewidth=1.5)
+labels = ("collocated SBP (upwind, order 7)", "staggered SBP")
+for (c, comp) in enumerate(("v_x", "v_z"))
+    axt = Axis(fig[2, c]; xlabel="time [s]", ylabel="receiver x [km]", title=comp, yticks=(collect(xr), string.(Int.(xr))))
+    ar = Axis(fig[3, c]; xlabel="time [s]", ylabel="pair x [km]", yticks=(collect(0.0:3.0:9.0), ["0", "±3", "±6", "±9"]),
+              title=c == 1 ? "v_x(x) + v_x(-x) (x = 0: v_x(0)), ×50" : "v_z(x) - v_z(-x), ×50")
+    for (k, (sbp, col, ls, lw)) in enumerate(((:collocated, :black, :solid, 2.5), (:staggered, :red, :dash, 1.3)))
+        r = SR[sbp]
+        for (i, x) in enumerate(xr)
+            lines!(axt, r.t, x .+ 1.4 .* r.v[:, c, i] ./ Amax; color=col, linestyle=ls, linewidth=lw, label=labels[k])
+            i >= 4 && lines!(ar, r.t, x .+ 70 .* mirror(r, c, i) ./ Amax; color=col, linestyle=ls, linewidth=lw, label=labels[k])
+        end
+    end
+end
+Legend(fig[4, :], content(fig[2, 1]); orientation=:horizontal, unique=true, framevisible=false, labelsize=13)
+rowsize!(fig.layout, 1, Relative(0.24))
+rowsize!(fig.layout, 3, Relative(0.2))
+save(joinpath(out, "staggered_sbp_symmetry.png"), fig; px_per_unit=1.5)

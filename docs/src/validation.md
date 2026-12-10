@@ -218,6 +218,24 @@ over all components (traces from bottom to top: v_x, [v_y,] v_z):
 The differences halve with the spacing, as for isotropic media (3D isotropic and VTI: 6–8 % at 250 m, 3–4 % at 125 m).
 A second-order scheme needs more points per wavelength than the collocated operators of order 7 for the same accuracy.
 
+**Symmetry: a hill, an unmeshed body, two sources.** A mirror-symmetric model, 10 km thick: a Gaussian hill (1 km) on top,
+meshed, and a slow circular body below it (``v_p`` = 3.5, ``v_s`` = 1.8 km/s, ρ = 2400 kg/m³, radius 1.5 km at 5 km depth, in
+``v_p`` = 6, ``v_s`` = 3.46 km/s, ρ = 2700 kg/m³), set node by node and not meshed. Two identical explosions at x = ±4 km, 6 km deep
+(`trise` = 0.6 s), and seven surface receivers at x = 0, ±3, ±6, ±9 km; both solvers at 100 m, with x = 0 on a node. The
+exact response is symmetric: ``v_z(x) = v_z(-x)``, ``v_x(x) = -v_x(-x)`` and ``v_x(0) = 0``. The seismograms of both solvers lie on top
+of each other; the bottom row shows the mirror residuals, magnified 50×:
+
+![Staggered and collocated SBP operators: symmetry](assets/staggered_sbp_symmetry.png)
+
+| Solver | ``v_x(x) + v_x(-x)`` | ``v_z(x) - v_z(-x)`` | ``v_x(0)`` |
+|---|---|---|---|
+| collocated | 4.4·10⁻³ | 2.7·10⁻³ | 2.4·10⁻³ |
+| staggered | 7·10⁻¹⁵ | 6·10⁻¹⁵ | 7·10⁻¹⁵ |
+
+(maximum absolute value over the receivers and the time, of the peak velocity.) The centred staggered operators keep the
+symmetry to rounding. The upwind operators of the collocated solver lean to one side, and their mirror residuals are
+high-frequency noise of 0.3–0.4 % of the peak.
+
 **Teleseismic waves.** A `TeleseismicWave` on the staggered operators (2D P-SV, `absorber = :cerjan`), a layer over a
 half-space (3 km, an interface row; P at 20° and 45°, SV at 20°, `trise` = 2 s), surface stations:
 
