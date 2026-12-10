@@ -369,21 +369,22 @@ end
 
 """
 Checkpoints of the staggered SBP solvers: the state (velocities, stresses, memory variables and `extra`, e.g. the
-recording), the file `checkpoint.jls` and the first step (`restart`: from the file).
+recording), the file `checkpoint.jls` and the first step (`restart`: from the file). `meta`: the time step and the start
+time, stored with the state and compared at a restart (the tables of a teleseismic wave depend on them).
 """
-function ssbp_checkpoint(F, extra, checkpoint, restart, nt, verbose)
+function ssbp_checkpoint(F, extra, checkpoint, restart, nt, verbose, meta)
     ckp = checkpoint === nothing ? nothing : "$checkpoint.jls"
     restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")
     state = (Tuple(getfield(F, k) for k in keys(F) if occursin(r"^(V[xyz]|S[xyz]{1,2}|R[0-9]+|P[a-z0-9]+)$", string(k)))..., extra...)
-    it0 = restart ? load_state!(state, ckp, nt) + 1 : 1
+    it0 = restart ? load_state!(state, ckp, nt; meta) + 1 : 1
     restart && verbose && @printf("  restart from step %d\n", it0 - 1)
     return ckp, state, it0
 end
 "Write the checkpoint after step `it` (every `every` steps, not after the last)."
-function ssbp_save(ckp, state, it, nt, every, backend)
+function ssbp_save(ckp, state, it, nt, every, backend, meta)
     (ckp === nothing || every <= 0 || it % every != 0 || it >= nt) && return nothing
     KernelAbstractions.synchronize(backend)
-    save_state(ckp, it, nt, state)
+    save_state(ckp, it, nt, state; meta)
 end
 
 # ------------------------------------------------------------------ the solver
@@ -540,11 +541,12 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
                 TS === nothing ? "" : ", teleseismic wave in the box of columns $(TS.info.i1)–$(TS.info.i2)" *
                                       (N == 3 ? " × $(TS.info.j1)–$(TS.info.j2)" : "") * ", rows ≥ $(TS.info.kB)")
     end
-    ckp, state, it0 = ssbp_checkpoint(F, (rec, acc, prev), checkpoint, restart, nt, verbose)
+    ckmeta = (; dt=Δt, tbeg=Float64(tbeg))
+    ckp, state, it0 = ssbp_checkpoint(F, (rec, acc, prev), checkpoint, restart, nt, verbose, ckmeta)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
     return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS, tfs_m!, tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
-            record_every, snapshot_every, snapshot_dir, callback, movie, WF, ckp, state, checkpoint_every, verbose, wall,
+            record_every, snapshot_every, snapshot_dir, callback, movie, WF, ckp, state, ckmeta, checkpoint_every, verbose, wall,
             # (the result)
             nrec, nv, ns, stations, vnames=O.vnames, snames=O.snames, wavefield)
 end
@@ -571,7 +573,7 @@ function ssbp_steps!(P, its)
         ssbp_sponge!(str, sponge, Val(2))
         MS.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(P.Wm, it), -one(dtT)))
         P.snapshot_every > 0 && n % P.snapshot_every == 0 && ssbp_frame(P, n)
-        ssbp_save(P.ckp, P.state, it, P.nt, P.checkpoint_every, backend)
+        ssbp_save(P.ckp, P.state, it, P.nt, P.checkpoint_every, backend, P.ckmeta)
         P.verbose && (it % max(1, P.nt ÷ 10) == 0 || it == P.nt) && ssbp_progress(P, it)
     end
     return nothing

@@ -1186,6 +1186,10 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "interrupted" simulate(m; kw..., sources=wave(:p, 20.0), T=Float64, checkpoint=f, checkpoint_every=50,
                                             snapshot_every=100, callback=(w, t) -> t > 3 && error("interrupted"))
         @test simulate(m; kw..., sources=wave(:p, 20.0), T=Float64, checkpoint=f, checkpoint_every=50, restart=true).v == r20.v
+        # (the checkpoint holds the time step and the start: the tables depend on them; another one is an error)
+        ck2 = (; kw..., sources=wave(:p, 20.0), T=Float64, checkpoint=f, checkpoint_every=50, restart=true, tmax=nothing, nt=length(r20.t))
+        @test_throws "written with" simulate(m; ck2..., dt=0.99dt)
+        @test_throws "written with" simulate(m; ck2..., dt, tbeg=0.1)
         # backazimuth 90°: the mirror image (vx changes sign)
         r90 = simulate(m; kw..., sources=wave(:sv, 20.0; backazimuth=90.0), T=Float64)
         for (a, b) in ((1, 3), (3, 1), (4, 5))

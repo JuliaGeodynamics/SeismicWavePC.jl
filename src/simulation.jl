@@ -477,18 +477,24 @@ function sinc_stations(stations, SI, g::Grid{N}, med, ipos, spec_v, spec_s, off,
 end
 
 "Write the simulation state (all arrays in `state`) after step `it` to `file`."
-function save_state(file, it, nt, state::Tuple)
+function save_state(file, it, nt, state::Tuple; meta=nothing)
     data = collect(map(a -> vec(Array(a)), state))
-    open(io -> serialize(io, (it, nt, data)), file * ".tmp", "w")
+    open(io -> serialize(io, meta === nothing ? (it, nt, data) : (it, nt, data, meta)), file * ".tmp", "w")
     mv(file * ".tmp", file; force=true)                  # never leave a half-written checkpoint
 end
 
-"Read a checkpoint into the arrays of `state` (which must match); returns its step."
-function load_state!(state::Tuple, file, nt)
+"""
+Read a checkpoint into the arrays of `state` (which must match); returns its step. `meta`: further values that must match
+(stored by `save_state`), e.g. the time step and the start time.
+"""
+function load_state!(state::Tuple, file, nt; meta=nothing)
     T = eltype(first(state))
-    it, nt0, data = open(deserialize, file)::Tuple{Int,Int,Vector{Vector{T}}}
+    d = open(deserialize, file)::Tuple
+    it, nt0, data = d[1]::Int, d[2]::Int, d[3]::Vector{Vector{T}}
     nt0 == nt && length(data) == length(state) && sum(length, data) == sum(length, state) ||
         error("checkpoint $file does not belong to this simulation")
+    m = length(d) >= 4 ? d[4] : nothing
+    m == meta || error("checkpoint $file does not belong to this simulation: written with $m, now $meta")
     ntuple(i -> copyto!(state[i], reshape(data[i], size(state[i]))), Val(length(state)))
     return it
 end
