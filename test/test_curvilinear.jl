@@ -1776,7 +1776,8 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test all(>(0), s["max-A"]) && maximum(s["max-V"]) >= maximum(abs, s["Vz", k])
         xy = read_snapshots(joinpath(dir, "swpc.3d.xy.v.nc"))
         air = isnan.(xy["rho"])
-        @test 0 < count(air) < length(air) && all(iszero, xy["Vz", length(xy.t)][air]) && all(r -> isapprox(r, 2600; rtol=1e-6), xy["rho"][.!air])
+        @test 0 < count(air) < length(air) && all(iszero, xy["Vz", length(xy.t)][air]) && all(r -> isapprox(r, 2.6; rtol=1e-6), xy["rho"][.!air]) &&
+              all(r -> isapprox(r, 2.6 * 3.2^2; rtol=1e-6), xy["mu"][.!air])                   # (g/cm³, GPa)
         # restart: the planes go on from the checkpoint (displacement, peaks)
         f = joinpath(mktempdir(), "ck")
         d1, d2 = mktempdir(), mktempdir()

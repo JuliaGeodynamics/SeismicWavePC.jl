@@ -411,11 +411,14 @@ function ssbp_save(ckp, state, it, nt, every, backend, meta)
     save_state(ckp, it, nt, state; meta)
 end
 
-"The elastic medium (ρ, λ, μ) at the nodes, the mean of both sides (`dn(q)`, `up(q)`: ρ, vp, vs for q = 1, 2, 3): snapshot planes."
+"""
+The elastic medium (ρ, λ, μ) at the nodes in g/cm³ and GPa (the units of the plane files, as the Cartesian solver), the mean
+of both sides (`dn(q)`, `up(q)`: ρ, vp, vs in SI for q = 1, 2, 3): snapshot planes.
+"""
 function ss_nodemed(dn, up)
-    mu(S) = S(1) .* S(3) .^ 2
-    lam(S) = S(1) .* S(2) .^ 2 .- 2 .* mu(S)
-    return (; rho=(dn(1) .+ up(1)) ./ 2, lambda=(lam(dn) .+ lam(up)) ./ 2, mu=(mu(dn) .+ mu(up)) ./ 2)
+    mu(S) = S(1) .* S(3) .^ 2 .* 1e-9
+    lam(S) = S(1) .* S(2) .^ 2 .* 1e-9 .- 2 .* mu(S)
+    return (; rho=(dn(1) .+ up(1)) ./ 2e3, lambda=(lam(dn) .+ lam(up)) ./ 2, mu=(mu(dn) .+ mu(up)) ./ 2)
 end
 
 # ------------------------------------------------------------------ the solver
