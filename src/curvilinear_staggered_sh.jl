@@ -169,17 +169,21 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
         Cyzt = [vyz(i, c) ? tsyz[i, c] * m44[i, c] : sum(J2[a, c] * tsc[a, c] * Kyz[a, c] for a in cyz(i)) / Wyz[i, c] for i in 1:nx, c in 1:nz-1]
         Gt = (; tilt=loc(θc), m66=loc(m6c), m44=loc(m4c), J2=loc(J2), ts=att(tsc))
         Gp = (; Cxy=loc(Cxy), Cxyt=att(Cxyt), Cyz4=loc(Cyz4), Cyzt=att(Cyzt), iWxy=loc(1 ./ Wxy), iWyz=loc(1 ./ Wyz))
+        xymean = [!vxy(i, k) for i in 1:nx-1, k in 1:nz]
         tfields = merge((; Exy=z(nx - 1, nz), Eyz=z(nx, nz - 1), Yxy=z(nx - 1, nz - 1), Yyz=z(nx - 1, nz - 1)),
                         attenuation ? (; Hxy=z(nx - 1, nz - 1), Hyz=z(nx - 1, nz - 1)) : (;))
     else
         Gt = Gp = nothing
         tfields = (;)
+        xymean = falses(nx - 1, nz)
     end
     Gq = (; BWxy=loc(Bxy .* Wxy), CWyz=loc(Cyz .* Wyz))
     Gm = (; AWxy=loc(Axy .* Wxy), iMy=loc(iMy), ay=ss_edges(ay, loc))
     mem = attenuation ? (; R12=z(NM, nx - 1, nz), R23=z(NM, nx, nz - 1)) : (;)
     F = merge((; Vy=z(nx, nz), Sxy=z(nx - 1, nz), Syz=z(nx, nz - 1), Qy=z(nx, nz - 1)), mem, tfields)
     vel, str = (F.Vy,), (F.Syz, F.Sxy)                        # (stations: σyz, σxy, as the other solvers)
+    # (`xymean`: the σxy points with the J-weighted mean of the rotated moduli of their cells, not the VTI form: a TeleseismicWave
+    # injects there the J-weighted mean of the stresses of both sides)
     ckfields = (:Vy, :Sxy, :Syz, keys(mem)...)                     # (the fields of a checkpoint)
     nd = (nx, nz)
     # (the coefficients as one value: the closures capture no variable assigned in two branches, which Julia would box)
@@ -190,7 +194,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
             ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
-            momentum!, stress!, iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z)
+            momentum!, stress!, iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, xymean)
 end
 
 # (on the whole grid, `R = nothing`, or on the ranges `R` of `ssbp_launch!`: the source terms of a teleseismic wave)

@@ -1312,7 +1312,8 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
     cvpart(2) && @testset "staggered SBP 2/1: teleseismic SH waves (TF/SF injection)" begin
         # the source terms against their definition, as for P-SV (isotropic with a hill and an interface row, TTI layers, the
         # box bottom on the interface row). σxy lies on the rows: at the interface row the incoming strain of the upper side
-        # (its one-sided table column / its C66) times the modulus of the scheme there
+        # (its one-sided table column / its C66) times the modulus of the scheme there; next to tilted cells (`xymean`) the
+        # J-weighted mean of the stresses of both sides (the two one-sided columns blended)
         hl(x) = abs(x) < 2 ? 0.8 * cos(π * x / 4)^2 : 0.0
         sm = curvilinear_mesh(range(-10, 10, length=81), [hl, x -> -3.0]; dz=0.25, bottom=-15, sbp=:staggered)
         sl = sm.z.val .< -3.0 - 1e-9
@@ -1335,8 +1336,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                 x(i) = (gx[i] + gx[i+sx]) / 2
                 z(i, k) = (Zm[i, k] + Zm[i+sx, k] + Zm[i, k+sz] + Zm[i+sx, k+sz]) / 4
                 up(k) = nm === :Sxy && k == rows[1]
-                d(i, k) = up(k) ? length(zt) : SW.tf_frac(zt, zs - z(i, k))       # (the upper one-sided column, after zt)
-                a(i, k) = up(k) ? c66[i, k] / c66u : 1.0
+                # (the upper one-sided column, after zt, and the lower one next to it)
+                d(i, k) = up(k) ? length(zt) + (O.xymean[i, k] ? O.Jc[i, k-1] / (O.Jc[i, k-1] + O.Jc[i, k]) : 0.0) : SW.tf_frac(zt, zs - z(i, k))
+                a(i, k) = up(k) && !O.xymean[i, k] ? c66[i, k] / c66u : 1.0
                 return [a(i, k) * TS.flip[nm] * SW.tf_interp(TS.tab[nm], d(i, k), (t - tshift - p[1] * x(i) - τ0) / TS.dτ)
                         for i in 1:nx-sx, k in 1:nz-sz]
             end
@@ -1364,7 +1366,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         m = addfield(mesh, layered(mesh))
         Lb = SW.Layers([0.0, 3000.0], [2400.0, 2800.0], [2400 * (4000.0^2 - 2 * 2300.0^2), 2800 * (6000.0^2 - 2 * 3400.0^2)],
                        [2400 * 2300.0^2, 2800 * 3400.0^2])
-        sts = [Station("in", 2.0, 0.0, 0.0; surface=true), Station("out", 14.0, 0.0, 0.0; surface=true)]
+        sts = [Station("in", 2.0, 0.0, 0.0; surface=true), Station("out", 14.0, 0.0, 0.0; surface=true), Station("-out", -14.0, 0.0, 0.0; surface=true)]
         kw = (; grid=:curvilinear, sbp=:staggered, wave=:sh, absorber=:cerjan, tmax=9.0, verbose=false, stations=sts, T=Float64)
         wave(ang; kw...) = TeleseismicWave(:sh; angle=ang, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=1.0, trise=2.0, kw...)
         rs = map((20.0, 45.0)) do ang
@@ -1376,10 +1378,17 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                                            :kupper, Float64)
             ex = [(f = (t - tshift - p * 2000.0 + 5.0) / 1e-3; j = floor(Int, f); a = f - j; (1 - a) * tab.Vy[j+1, 1] + a * tab.Vy[j+2, 1]) for t in r.t]
             @test maximum(abs, r.v[:, 1, 1] .- ex) < 0.018 * maximum(abs, ex)
-            @test maximum(abs, r.v[:, 1, 2]) < 1e-3 * maximum(abs, r.v[:, 1, 1])
+            @test maximum(abs, r.v[:, 1, 2:3]) < 1e-3 * maximum(abs, r.v[:, 1, 1])
             return r
         end
         r20 = rs[1]
+        # tilted TTI layers on both sides of the interface row: there the scheme holds the J-weighted mean of the stresses of
+        # both sides (measured: 8.6e-4, 2.0e-4 at 100 m; with the upper strain times the mean modulus 2.5e-3, 1.1e-3 at 100 m)
+        lt = mesh.z.val .< -3.0 - 1e-9
+        mt = addfield(mesh, merge(layered(mesh), (; epsilon=ifelse.(lt, 0.1, 0.2), delta=ifelse.(lt, 0.03, 0.05), gamma=ifelse.(lt, 0.08, 0.15),
+                                                  tilt=ifelse.(lt, -20.0, 35.0))))
+        rt = simulate(mt; kw..., sources=wave(20.0))
+        @test maximum(abs, rt.v[:, 1, 2:3]) < 1e-3 * maximum(abs, rt.v[:, 1, 1])
         # backazimuth 90°: the mirror image (the SH polarisation turns with the direction of the wave: vy changes sign); Float32
         # (measured: 1.7e-7)
         r90 = simulate(m; kw..., sources=wave(20.0; backazimuth=90.0), stations=[Station("-in", -2.0, 0.0, 0.0; surface=true)])

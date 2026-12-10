@@ -86,10 +86,11 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance` or `:cerjan` (a sponge of
   `na` nodes; no PML). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
   record the total field, outside the scattered one; within a cell of the box boundary a mix of both (a warning).
-  In 2D SH σxy lies on the grid rows, and jumps at an interface row: there the incoming σxy is the strain of the upper side
-  times the shear modulus of the scheme at that row (the weighted harmonic mean of both sides), which is what the scheme holds
-  for that field. With the value of either side the box leaks a scattered field of first order in the spacing
-  (2.6·10⁻³ instead of 7·10⁻⁴ of the peak at 200 m).
+  In 2D SH σxy lies on the grid rows, and jumps at an interface row: there the incoming σxy is what the scheme holds for that
+  field, the strain of the upper side times the shear modulus of the scheme at that row (the weighted harmonic mean of both
+  sides), or, where a cell next to the point is tilted (TTI), the mean of the stresses of both sides weighted with the areas
+  of the cells below and above. With the value of either side the box leaks a scattered field of first order in the spacing
+  (2.6·10⁻³ instead of 7·10⁻⁴ of the peak at 200 m; tilted layers 2.5·10⁻³ instead of 8.6·10⁻⁴).
   In 3D (P, SV and SH, any backazimuth) the boundary lies in five regions of nodes (the sides in x and y, the bottom).
   Strips of scratch fields as in 2D would cost as much memory as the wavefield itself; instead each region gets windows of
   scratch fields (the nodes within 3 of it), all in one storage, so that each stage of an update is one launch for all

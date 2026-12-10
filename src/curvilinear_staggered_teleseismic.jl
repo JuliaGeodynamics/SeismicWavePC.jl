@@ -74,15 +74,19 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     # the points of the strips per grid: (i, k), the position in the table columns (depth) and a factor, the time offset
     # (horizontal position, delays; Float64 on the host), χ. Grids: offsets of (x, z) from the vertices (0: vertex, 1: cell)
     zr = view(zt, 1:nreg)
-    # (SH: σxy lies on the rows, and jumps at an interface row, where the scheme holds C̄66 exy with C̄66 the mean of both sides
-    # (`ssbp_sh_operators`): there the strain of the upper side, its one-sided table column / C66 of its layer, times C̄66.
-    # With the value of either side the box leaks a scattered field of first order in the spacing, from these rows alone)
+    # (SH: σxy lies on the rows, and jumps at an interface row. Where the scheme holds C̄66 exy with C̄66 the harmonic mean
+    # of both sides (VTI form, `ssbp_sh_operators`): the strain of the upper side, its one-sided table column / C66 of its
+    # layer, times C̄66. Where a cell around is tilted (`xymean`) the scheme holds the J-weighted mean of the stresses of the
+    # cells below and above (the cross terms C46 eyz included): the two one-sided columns (upper, lower) blended with these
+    # weights. With the value of either side the box leaks a scattered field of first order in the spacing, from these rows)
     tops = view(bg.L.top, 2:length(bg.L.top))
     c66 = sh ? Array(ops.tti ? ops.Gp.Cxy : ops.Gs.m66) : nothing
     up66(q) = bg.L isa AnisoLayers ? bg.L.C[q][6, 6] : bg.L.mu[q]
     function column(sx, sz, i, k, z)
         q = sh && (sx, sz) == (1, 0) && k in rows ? findlast(t -> abs(zs - z - t) < 1e-3 * hz, tops) : nothing
-        return q === nothing ? (tf_frac(zr, zs - z), 1.0) : (Float64(nreg + 2(q - 1)), c66[i, k] / up66(q))
+        q === nothing && return tf_frac(zr, zs - z), 1.0
+        ops.xymean[i, k] && return nreg + 2(q - 1) + ops.Jc[i, k-1] / (ops.Jc[i, k-1] + ops.Jc[i, k]), 1.0
+        return Float64(nreg + 2(q - 1)), c66[i, k] / up66(q)
     end
     function points(sx, sz)
         P = (i=Int32[], k=Int32[], d=Float64[], a=Float64[], off=Float64[], χ=Int8[])
