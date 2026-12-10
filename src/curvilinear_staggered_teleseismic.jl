@@ -86,19 +86,26 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     # at rest at the start: the incoming velocities zero in the box
     ins(P) = findall(==(1), P.χ)
     tf_check_start(tabs, (:Vx, :Vz), [Sh.x.d[ins(Sh.x)]; Sh.z.d[ins(Sh.z)]], [Sh.x.off[ins(Sh.x)]; Sh.z.off[ins(Sh.z)]], tbeg, dτ, peak0)
-    S = map(P -> (; i=dev(P.i), k=dev(P.k), d=dev(FT.(P.d)), off=dev(FT.(P.off)), χ=dev(P.χ)), Sh)
+    # (the delays in table steps, split: `tf_steps`)
+    S = map(Sh) do P
+        o = tf_steps.(P.off ./ dτ, FT)
+        (; i=dev(P.i), k=dev(P.k), d=dev(FT.(P.d)), oi=dev(first.(o)), of=dev(last.(o)), χ=dev(P.χ))
+    end
     # the scratch fields (no memory variables: the strips are elastic)
     ks = filter(k -> !(k in (:R11, :R22, :R12, :Hxz)), keys(F))
     Fi = NamedTuple{ks}(map(k -> zero(getfield(F, k)), ks))
-    return (; F, Fi, G=ops.G, nd=(nx, nz), R, S, n=map(P -> length(P.i), S), tab=map(dev, tabs), flip, dτ=FT(dτ),
+    return (; F, Fi, G=ops.G, nd=(nx, nz), R, S, n=map(P -> length(P.i), S), tab=map(dev, tabs), flip, dτ,
             info=(; layers=bg.L, zs, kB, i1, i2, p=pv, tshift, τ0, zt=collect(zr)))
 end
 
-"TF/SF: the incoming field (tables `tabs`, signs `flips`) at the time `t` into `As` at the points `S` with χ = `χs`, zero elsewhere."
-Base.@propagate_inbounds function tfs_fill!(As, tabs, flips, S, t, dτ, χs, n)
+"""
+TF/SF: the incoming field (tables `tabs`, signs `flips`) at the time `τ` (table steps, `tf_steps`) into `As` at the points
+`S` with χ = `χs`, zero elsewhere.
+"""
+Base.@propagate_inbounds function tfs_fill!(As, tabs, flips, S, τ, χs, n)
     i, k = S.i[n], S.k[n]
     on = S.χ[n] == χs
-    d, f = S.d[n], (t - S.off[n]) / dτ
+    d, f = S.d[n], tf_sub(τ, (S.oi[n], S.of[n]))
     map((A, tab, s) -> (A[i, k] = on ? s * tf_interp(tab, d, f) : zero(eltype(A)); nothing), As, tabs, flips)
     return nothing
 end
@@ -111,9 +118,10 @@ Base.@propagate_inbounds function tfs_add!(Bs, As, S, χt, n)
     return nothing
 end
 
-"The TF/SF source terms of the momentum update: the incoming stresses at the time `t`."
+"The TF/SF source terms of the momentum update: the incoming stresses at the time `t` [s]."
 function tfs_momentum!(backend, TS, t, dtT)
     (; F, Fi, S, n, tab, flip) = TS
+    t = tf_steps(t / TS.dτ, typeof(dtT))
     for χs in (Int8(0), Int8(1))
         tfs_sources!(backend, TS, (Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), S.c, t, χs)
         tfs_sources!(backend, TS, (Fi.Sxz,), (tab.Sxz,), (flip.Sxz,), S.v, t, χs)
@@ -124,9 +132,10 @@ function tfs_momentum!(backend, TS, t, dtT)
     tfs_sources!(backend, TS, (Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), S.c, t, Int8(-1))   # (reset)
     tfs_sources!(backend, TS, (Fi.Sxz,), (tab.Sxz,), (flip.Sxz,), S.v, t, Int8(-1))
 end
-"The TF/SF source terms of the stress update: the incoming velocities at the time `t`."
+"The TF/SF source terms of the stress update: the incoming velocities at the time `t` [s]."
 function tfs_stress!(backend, TS, t, dtT)
     (; F, Fi, S, n, tab, flip) = TS
+    t = tf_steps(t / TS.dτ, typeof(dtT))
     for χs in (Int8(0), Int8(1))
         tfs_sources!(backend, TS, (Fi.Vx,), (tab.Vx,), (flip.Vx,), S.x, t, χs)
         tfs_sources!(backend, TS, (Fi.Vz,), (tab.Vz,), (flip.Vz,), S.z, t, χs)
@@ -137,7 +146,7 @@ function tfs_stress!(backend, TS, t, dtT)
     tfs_sources!(backend, TS, (Fi.Vx,), (tab.Vx,), (flip.Vx,), S.x, t, Int8(-1))
     tfs_sources!(backend, TS, (Fi.Vz,), (tab.Vz,), (flip.Vz,), S.z, t, Int8(-1))
 end
-tfs_sources!(backend, TS, As, tabs, flips, S, t, χs) = foreach_item!(backend, tfs_fill!, (As, tabs, flips, S, t, TS.dτ, χs), length(S.i))
+tfs_sources!(backend, TS, As, tabs, flips, S, τ, χs) = foreach_item!(backend, tfs_fill!, (As, tabs, flips, S, τ, χs), length(S.i))
 
 # ------------------------------------------------------------------ 3D
 # The same source terms on the 3D grid. Kinds of unknowns t = (tx, ty, tz) (1: between two nodes): vx (0, 1, 1), vy (1, 0, 1),
@@ -231,8 +240,12 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     mid(g) = (g[1:end-1] .+ g[2:end]) ./ 2
     ox = (tshift + τ0 .+ pv[1] .* gx, tshift + τ0 .+ pv[1] .* mid(gx))
     oy = (pv[2] .* gy, pv[2] .* mid(gy))
+    steps(o) = (s = tf_steps.(o ./ dτ, FT); (dev(first.(s)), dev(last.(s))))       # (in table steps, split: `tf_steps`)
     kinds = (vx=(0, 1, 1), vy=(1, 0, 1), vz=(1, 1, 0), c=(1, 1, 1), x=(1, 0, 0), y=(0, 1, 0), z=(0, 0, 1))
-    P = map(t -> (; ox=dev(FT.(ox[t[1]+1])), oy=dev(FT.(oy[t[2]+1])), t=Int32.(t), box=Int32.((i1, i2 - t[1], j1, j2 - t[2], kB))), kinds)
+    P = map(kinds) do t
+        (oxi, oxf), (oyi, oyf) = steps(ox[t[1]+1]), steps(oy[t[2]+1])
+        (; oxi, oxf, oyi, oyf, t=Int32.(t), box=Int32.((i1, i2 - t[1], j1, j2 - t[2], kB)))
+    end
     # at rest at the start: the incoming velocities zero on the boundary of the box (where the wave comes in)
     depth(t, i, j, k) = zs - sum(Zm[a, b, c] for a in i:i+t[1], b in j:j+t[2], c in k:k+t[3]) / 2^sum(t)
     d0, o0 = Float64[], Float64[]
@@ -267,29 +280,30 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
                         src=map(n -> Fi[n], (:Vx, :Vy, :Vz))))
     end
     parts = map(part, parts)
-    return (; F, parts, G=ops.G, nd, zr=dev(FT.(zr)), dτ=FT(dτ), P, tab, flip,
+    return (; F, parts, G=ops.G, nd, zr=dev(FT.(zr)), dτ, P, tab, flip,
             info=(; layers=bg.L, zs, kB, i1, i2, j1, j2, p=pv, tshift, τ0, zt=collect(zr), R,
                   scratch=sum(sizeof, store) + sum(p -> sizeof(p.Dp.parent), parts)))
 end
 
-"TF/SF (3D): the incoming field at the time `t` into the arrays of the `groups` (arrays, tables, signs, kind `P`) at the
-node `(i, j, k)` if its χ is `χs`, zero there otherwise. `Dp`: the depths of the nodes, `zr` those of the table columns."
-Base.@propagate_inbounds function tfs3_fill!(groups, Dp, zr, t, dτ, χs, i, j, k)
-    map(g -> tfs3_fill1!(g..., Dp, zr, t, dτ, χs, i, j, k), groups)
+"TF/SF (3D): the incoming field at the time `τ` (table steps, `tf_steps`) into the arrays of the `groups` (arrays, tables,
+signs, kind `P`) at the node `(i, j, k)` if its χ is `χs`, zero there otherwise. `Dp`: the depths of the nodes, `zr` those of
+the table columns."
+Base.@propagate_inbounds function tfs3_fill!(groups, Dp, zr, τ, χs, i, j, k)
+    map(g -> tfs3_fill1!(g..., Dp, zr, τ, χs, i, j, k), groups)
     return nothing
 end
-Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, t, dτ, χs, i, j, k)
-    (; ox, oy, box) = P
+Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, τ, χs, i, j, k)
+    (; oxi, oxf, oyi, oyf, box) = P
     tx, ty, tz = P.t
-    (i <= length(ox) && j <= length(oy) && k <= size(Dp, 3) - tz) || return nothing
+    (i <= length(oxi) && j <= length(oyi) && k <= size(Dp, 3) - tz) || return nothing
     # (only the nodes within TFS_H of the box boundary reach the other side: zero further away)
     inbox(h) = (box[1] + h <= i <= box[2] - h) & (box[3] + h <= j <= box[4] - h) & (k >= box[5] + h)
     if (inbox(0) == χs) & inbox(-TFS_H) & !inbox(TFS_H)
-        zd = zero(t)
+        zd = zero(τ[2])
         for c in k:k+tz, b in j:j+ty, a in i:i+tx
             zd += Dp[a, b, c]
         end
-        d, f = tfs_frac(zr, zd / (1 << (tx + ty + tz))), (t - ox[i] - oy[j]) / dτ
+        d, f = tfs_frac(zr, zd / (1 << (tx + ty + tz))), (τ[1] - oxi[i] - oyi[j], τ[2] - oxf[i] - oyf[j])
         map((A, tab, s) -> (A[i, j, k] = s * tf_interp(tab, d, f); nothing), As, tabs, flips)
     else
         map(A -> (A[i, j, k] = zero(eltype(A)); nothing), As)
@@ -322,18 +336,20 @@ Base.@propagate_inbounds function tfs3_add1!(Bs, As, box, inR, χt, i, j, k)
     return nothing
 end
 
-"The TF/SF source terms of the momentum update (3D): the incoming stresses at the time `t`."
+"The TF/SF source terms of the momentum update (3D): the incoming stresses at the time `t` [s]."
 function tfs3_momentum!(backend, TS, t, dtT)
+    τ = tf_steps(t / TS.dτ, typeof(dtT))
     for p in TS.parts, χs in (false, true)
-        foreach_cell!(backend, tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, t, TS.dτ, χs), p.B...)
+        foreach_cell!(backend, tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, τ, χs), p.B...)
         ssbp3_momentum_on!(backend, p.Fi, TS.G, dtT, false, TS.nd, (p.K,))
         foreach_cell!(backend, tfs3_add!, (p.momentum.add, p.momentum.src, p.R, !χs), p.B...)
     end
 end
-"The TF/SF source terms of the stress update (3D): the incoming velocities at the time `t`."
+"The TF/SF source terms of the stress update (3D): the incoming velocities at the time `t` [s]."
 function tfs3_stress!(backend, TS, t, dtT)
+    τ = tf_steps(t / TS.dτ, typeof(dtT))
     for p in TS.parts, χs in (false, true)
-        foreach_cell!(backend, tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, t, TS.dτ, χs), p.B...)
+        foreach_cell!(backend, tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, τ, χs), p.B...)
         ssbp3_stress_on!(backend, p.Fi, TS.G, nothing, dtT, TS.nd, (p.K,))
         foreach_cell!(backend, tfs3_add!, (p.stress.add, p.stress.src, p.R, !χs), p.B...)
     end

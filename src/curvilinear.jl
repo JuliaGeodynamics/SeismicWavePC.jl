@@ -1187,9 +1187,9 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     column(ig, jg) = (cz = model_columns(model, ig:ig, 1:1, 2); fz(k, q) = haskey(cz[2], k) ? Float64(cz[2][k][1, q]) : 0.0;
                       (vec(1e3 .* cz[1]), [(Float64(cz[2].rho[1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, q], 1e3cz[2].vs[1, q],
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), 0.0) for q in axes(cz[1], 2)]))
-    TW, ntw = isempty(tws) ? (nothing, 0) :
+    TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
               teleseismic_cv(tws[1], 2, sh, (; hostblocks, gx, nx, ia, ib, ow, ox, dev, FT, dt, nt, tbeg, stf, blocks, na, pml, column, aniso,
-                                              rows, loc=A -> A[xr .- ow, :]))[1:2]
+                                              rows, loc=A -> A[xr .- ow, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     # the nodes of this process, in local indices
@@ -1272,14 +1272,14 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         itw = record && n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, sh ? vprev_sh_cv! : vprev_cv!, (prev, recB, St), nst)
         momentum!(dtT, true)
-        ntw > 0 && foreach_item!(backend, sh ? tf_momentum_sh! : tf_momentum_psv!, (tfB, TW, FT(tbeg + n * dt), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, sh ? tf_momentum_sh! : tf_momentum_psv!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(V -> V .*= B.gs, vel(B)), blocks)
         length(FS.seg) > 1 && foreach_item!(backend, sh ? force_sh_cv! : force_cv!, (forceB, FS, window_step!(Wf, it), dtT), length(FS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)     # (the halos: MPI reads finished fields)
         exchange_v!()
         record && nst > 0 && foreach_item!(backend, sh ? record_sh_cv! : record_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
         stress!(vc, dtT)
-        ntw > 0 && foreach_item!(backend, sh ? tf_stress_sh! : tf_stress_psv!, (updB, TW, vc, FT(tbeg + (n + 0.5) * dt), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, sh ? tf_stress_sh! : tf_stress_psv!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, str(B)), blocks)
         length(MS.seg) > 1 && foreach_item!(backend, sh ? moment_sh_cv! : moment_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
@@ -1302,7 +1302,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         par, me, dt, dtT, nt, nrec, record_every, momentum!, stress!, step!, exchange_v!, exchange_s!, owned, St, nst, FS, forces,
         Hξ, hξ, tbeg, attenuation, dev, model, all_traces, stations, density_unit, vc, own_stations=own, sponge=absorber === :cerjan, nsrc=length(allsrcs), st_all,
         seismograms, ts, fq_ref, loc=A -> A[xr .- ow, :], ftab=ft, mtab=mt, MS, moments, srcs=allsrcs, stf, tables, ow, owy=0, Wf, Wm, amp_f, amp_m,
-        TW, ntw, tfkind=sh ? Val(:sh) : Val(:psv)))
+        TW, ntw, clock, tfkind=sh ? Val(:sh) : Val(:psv)))
     # checkpoints (one file per process): the wavefield and memory variables, the recording and the plane accumulators
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
     restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")

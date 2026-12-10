@@ -853,6 +853,12 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                 rr = simulate(CartData(m.x.val, m.y.val, Zr, m.fields); grid=:curvilinear, tmax=9.0, sources=w, T=Float64, verbose=false,
                               absorber=:pml, stations=[Station("in", 2.0, 0.0, 0.0; surface=true), Station("out", 14.0, 0.0, 0.0; surface=true)])
                 @test norm(rr.v - r.v) < 1e-6 * norm(r.v)
+                # Float32 late in a run (1000 s: the time in table steps and a fraction, split on the host; measured 1.3e-6, the same
+                # as at the start; with the time in Float32 9.4e-6 at 200 s)
+                wl = TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=1001.0, trise=2.0)
+                lk = (; grid=:curvilinear, tbeg=1000.0, tmax=9.0, sources=wl, verbose=false, absorber=:pml, stations=[Station("in", 2.0, 0.0, 0.0; surface=true)])
+                rl = simulate(m; lk..., T=Float64)
+                @test norm(simulate(m; lk..., dt=rl.t[2] - rl.t[1], T=Float32).v - rl.v) / norm(rl.v) < 4e-6
             end
         end
         # gradient: a body in the box; perturbations inside, outside and on the box boundary (there tiny: it must stay layered)
@@ -1215,6 +1221,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # Float32 (measured: 5e-7)
         r32 = simulate(m; kw..., sources=wave(:p, 45.0), dt, T=Float32)
         @test norm(r32.v - r45.v) / norm(r45.v) < 1e-5
+        # Float32 late in a run (1000 s: the time in table steps and a fraction, split on the host; measured 5.4e-7, the same as
+        # at the start; with the time in Float32 8.5e-6 at 200 s)
+        wl(T) = simulate(m; kw..., tbeg=1000.0, sources=TeleseismicWave(:p; angle=45.0, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=1001.0, trise=2.0), dt, T)
+        rl = wl(Float64)
+        @test norm(wl(Float32).v - rl.v) / norm(rl.v) < 2e-6
         # TTI layers: the background of the anisotropic layer solver along the box (measured: 1.3–1.5 %, outside 0.2–0.4 %)
         th = (; epsilon=ifelse.(low, 0.1, 0.2), delta=ifelse.(low, 0.03, 0.05), gamma=ifelse.(low, 0.08, 0.15), tilt=ifelse.(low, -20.0, 35.0))
         C(ρ, vp, vs, l) = SW.tti_voigt(ρ, vp, vs, l ? 0.1 : 0.2, l ? 0.03 : 0.05, l ? 0.08 : 0.15, deg2rad(l ? -20.0 : 35.0), 0.0)
@@ -1490,6 +1501,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # Float32, the first 5 s (measured: 3e-7)
         r32 = simulate(m; kw..., tmax=nothing, nt=115, sources=wave(:p, 20.0), dt, T=Float32)
         @test norm(r32.v - rp.v[1:115, :, :]) / norm(rp.v[1:115, :, :]) < 1e-5
+        # late in a run (1000 s: the time in table steps and a fraction, split on the host; measured 7e-8, the same as at the
+        # start; with the time in Float32 1.7e-6 at 200 s)
+        lw = TeleseismicWave(:p; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -8.0), backazimuth=240.0, t0=1001.0, trise=3.0)
+        rl = simulate(m; kw..., tmax=nothing, nt=115, tbeg=1000.0, sources=lw, dt, T=Float64)
+        @test norm(simulate(m; kw..., tmax=nothing, nt=115, tbeg=1000.0, sources=lw, dt, T=Float32).v - rl.v) / norm(rl.v) < 5e-7
         # checkpoints: an interrupted run restarts bit for bit
         f = joinpath(mktempdir(), "ck")
         ckw = (; kw..., tmax=nothing, nt=115, sources=wave(:p, 20.0), dt, T=Float32, checkpoint=f, checkpoint_every=20)

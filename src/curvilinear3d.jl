@@ -623,9 +623,9 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     column(ig, jg) = (cz = model_columns(model, ig:ig, jg:jg, 3); fz(k, q) = haskey(cz[2], k) ? Float64(cz[2][k][1, 1, q]) : 0.0;
                       (vec(1e3 .* cz[1]), [(Float64(cz[2].rho[1, 1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, 1, q], 1e3cz[2].vs[1, 1, q],
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), deg2rad(fz(:azimuth, q))) for q in axes(cz[1], 3)]))
-    TW, ntw = isempty(tws) ? (nothing, 0) :
+    TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
               teleseismic_cv(tws[1], 3, false, (; hostblocks, gx, nx, ia, ib, ow, ox, gy, ny, ja, jb, owy, oy, dev, FT, dt, nt, tbeg, stf, aniso,
-                                                 blocks, na, pml, column, rows, loc=A -> A[xr .- ow, yr .- owy, :]))[1:2]
+                                                 blocks, na, pml, column, rows, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     mine(t) = (q = findall(n -> ia <= t.i[n] <= ib && ja <= t.j[n] <= jb, eachindex(t.i));
@@ -694,14 +694,14 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         itw = record && n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, vprev3_cv!, (prev, recB, St), nst)
         momentum!(dtT, true)
-        ntw > 0 && foreach_item!(backend, tf_momentum3!, (tfB, TW, FT(tbeg + n * dt), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, tf_momentum3!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> (B.V1 .*= B.gs; B.V2 .*= B.gs; B.V3 .*= B.gs), blocks)
         length(FS.seg) > 1 && foreach_item!(backend, force3_cv!, (forceB, FS, window_step!(Wf, it), dtT), length(FS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
         exchange_v!()
         record && nst > 0 && foreach_item!(backend, record3_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
         stress!(vc, dtT)
-        ntw > 0 && foreach_item!(backend, tf_stress3!, (updB, TW, vc, FT(tbeg + (n + 0.5) * dt), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, tf_stress3!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)), blocks)
         length(MS.seg) > 1 && foreach_item!(backend, moment3_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
@@ -720,7 +720,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         hx, ox, oy, xr, yr, ia, ib, ja, jb, par, me, dt, dtT, nt, nrec, record_every, momentum!, stress!, step!, exchange_v!,
         exchange_s!, FS, forces, Hξ, Hψ, tbeg, attenuation, dev, model, all_traces, stations, density_unit, nsrc=length(allsrcs), st_all, sponge=absorber === :cerjan,
         seismograms, ts, fq_ref, vc, loc=A -> A[xr .- ow, yr .- owy, :], ftab=ft, mtab=mt, MS, moments, srcs=allsrcs, stf, tables, ow, owy, Wf, Wm, amp_f, amp_m,
-        TW, ntw, tfkind=Val(:p3d)))
+        TW, ntw, clock, tfkind=Val(:p3d)))
     # checkpoints (one file per process): the wavefield and memory variables, the recording and the plane accumulators
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
     restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")

@@ -519,12 +519,12 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
         itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, ssbp_vprev!, (prev, vel, St), nst)
         momentum!(dtT, true)
-        TS === nothing || tfs_m!(backend, TS, FT(tbeg + n * dt), dtT)
+        TS === nothing || tfs_m!(backend, TS, tbeg + n * dt, dtT)
         sponge === nothing || foreach((V, g) -> V .*= g, vel, sponge[1])
         ft.m > 0 && run_once!(backend, ssbp_inject!, (vel, FS, window_step!(Wf, it), dtT))
         nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, vel, str, O.grec, O.rec_strain, St, itw, dtT), nst)
         stress!(vc, dtT)
-        TS === nothing || tfs_s!(backend, TS, FT(tbeg + (n + 0.5) * dt), dtT)
+        TS === nothing || tfs_s!(backend, TS, tbeg + (n + 0.5) * dt, dtT)
         sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[2])
         mt.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(Wm, it), -one(FT)))
         if snapshot_every > 0 && n % snapshot_every == 0

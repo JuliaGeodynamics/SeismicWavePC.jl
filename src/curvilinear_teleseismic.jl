@@ -76,12 +76,26 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     tf_check_start(tabs, sh ? (:Vy,) : N == 3 ? (:Vx, :Vy, :Vz) : (:Vx, :Vz), [Zh[band.b[n]][node(n)] for n in ins],
                    [tshift + τ0 + px(band.i[n] + ox, band.j[n] + oy) for n in ins], tbeg, dτ, peak0)
     Zn = Tuple(dev(FT.(P)) for P in Zh)
-    gxd = dev(FT.(gx)); gyd = N == 3 ? dev(FT.(gy)) : nothing
-    W = (; tab=map(dev, tabs), flip, τ0=FT(τ0), dτ=FT(dτ), zs=FT(zs), p=FT.(pv), tshift=FT(tshift), gx=gxd, gy=gyd,
+    # the delays p⋅x of the columns in table steps, split into integers and fractions (`tf_steps`)
+    split(q) = (s = tf_steps.(q, FT); (dev(first.(s)), dev(last.(s))))
+    pxi, pxf = split(pv[1] .* gx ./ dτ)
+    pyi, pyf = N == 3 ? split(pv[2] .* gy ./ dτ) : (nothing, nothing)
+    W = (; tab=map(dev, tabs), flip, zs=FT(zs), pxi, pxf, pyi, pyf,
          i1=Int32(i1), i2=Int32(i2), j1=Int32(j1), j2=Int32(j2), kB=Int32(kB), bB=Int32(bB), r0=Tuple(Int32.(r0)), Zn,
          b=dev(band.b), i=dev(band.i), j=dev(band.j), k=dev(band.k))
-    return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift)
+    return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift, clock=(; tshift, τ0, dτ))
 end
+
+"""
+A time as a number `q` of table steps (Float64, on the host), split into an integer and a fraction in `FT`. The kernels
+subtract the delays, split the same way, from both parts: the fraction keeps its precision late in long runs (Float32:
+t/dτ ~ 10⁵, where `t - delay` in Float32 loses 1e-2 of a table step).
+"""
+tf_steps(q, ::Type{FT}) where {FT} = (f = floor(q); (Int32(f), FT(q - f)))
+"The time `t` [s] of a TeleseismicWave in table steps from the start of the tables (`clock`: the delays of `teleseismic_cv`)."
+tf_time(clock, t, ::Type{FT}) where {FT} = tf_steps((t - clock.tshift - clock.τ0) / clock.dτ, FT)
+"The difference of two split times (`tf_steps`)."
+@inline tf_sub(a, b) = (a[1] - b[1], a[2] - b[2])
 
 """
 The 0-based fractional column of the depth `d` in the regular part `zr` of the depth grid of the tables (`tf_tables`). A
@@ -232,25 +246,37 @@ end
 "Is the node (global column ig, jg, mesh row kg) inside the box?  Is it within 4 rows of its bottom (the η corrections)?"
 @inline tf_bottom(W, b, kg) = (b == W.bB) & (abs(kg - W.kB) <= 4)
 @inline tf_inside(W, ig, jg, kg) = (W.i1 <= ig <= W.i2) & (W.j1 <= jg <= W.j2) & (kg >= W.kB)
-"The incoming field `name` (z up) at the local node `I` of block `b` (global horizontal position `x`) at the time `t`."
+"""
+The incoming field `name` (z up) at the local node `I` of block `b` at the time `t` (table steps, `tf_time`), `x` the delay
+p⋅x of its column (table steps, `tf_px`).
+"""
 Base.@propagate_inbounds function tf_field(W, ::Val{name}, b, I, x, t) where {name}
-    # (the position in the table columns, the fractional time step)
-    return getfield(W.flip, name) * tf_interp(getfield(W.tab, name), W.Zn[b][I], (t - W.tshift - x - W.τ0) / W.dτ)
+    return getfield(W.flip, name) * tf_interp(getfield(W.tab, name), W.Zn[b][I], tf_sub(t, x))
 end
-"The table `A` at the 0-based fractional column `d` and time step `f` (bilinear; zero outside)."
+"""
+The table `A` at the 0-based fractional column `d` and time step `f` (bilinear; zero outside): a number, or an integer and a
+fraction (`tf_steps`).
+"""
 Base.@propagate_inbounds function tf_interp(A, d, f)
+    jt = floor(Int, f)
+    return tf_interp_at(A, d, jt, f - jt)
+end
+Base.@propagate_inbounds function tf_interp(A, d, f::Tuple)
+    fl = floor(f[2])
+    return tf_interp_at(A, d, Int(f[1]) + unsafe_trunc(Int, fl), f[2] - fl)
+end
+Base.@propagate_inbounds function tf_interp_at(A, d, jt, a)
     T = eltype(A)
     jz = floor(Int, d)
     u = d - jz
     (jz < 0 || jz + 1 > size(A, 2)) && return zero(T)
     jz + 2 > size(A, 2) && (u = zero(u))             # (the last column)
-    jt = floor(Int, f)
     (jt < 0 || jt + 2 > size(A, 1)) && return zero(T)
-    a = f - jt
     jz2 = iszero(u) ? jz + 1 : jz + 2                # (a one-sided column alone)
     return (1 - a) * ((1 - u) * A[jt+1, jz+1] + u * A[jt+1, jz2]) + a * ((1 - u) * A[jt+2, jz+1] + u * A[jt+2, jz2])
 end
-@inline tf_px(W, ig, jg) = W.gy === nothing ? W.p[1] * W.gx[ig] : W.p[1] * W.gx[ig] + W.p[2] * W.gy[jg]
+"The delay p⋅x of the column (ig, jg) in table steps (`tf_steps`)."
+@inline tf_px(W, ig, jg) = W.pyi === nothing ? (W.pxi[ig], W.pxf[ig]) : (W.pxi[ig] + W.pyi[jg], W.pxf[ig] + W.pyf[jg])
 
 # --- P-SV: corrections of the momentum update (incoming stresses at time t) and of the stress update (velocities)
 "The corrections of the momentum update (P-SV) at band node `n`: (block, local node, the two divergences)."

@@ -89,8 +89,8 @@ end
         TS = SW.teleseismic_ssbp(TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0, t0=1.0), O, mt; absorber=:impedance,
                                  na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
         Fi, tab, flip = TS.Fi, TS.tab, TS.flip
-        for (f, args) in ((SW.tfs_fill!, ((Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), TS.S.c, T(0.5), TS.dτ, Int8(0))),
-                          (SW.tfs_fill!, ((Fi.Vx,), (tab.Vx,), (flip.Vx,), TS.S.x, T(0.5), TS.dτ, Int8(1))),
+        for (f, args) in ((SW.tfs_fill!, ((Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), TS.S.c, SW.tf_steps(0.5 / TS.dτ, T), Int8(0))),
+                          (SW.tfs_fill!, ((Fi.Vx,), (tab.Vx,), (flip.Vx,), TS.S.x, SW.tf_steps(0.5 / TS.dτ, T), Int8(1))),
                           (SW.tfs_add!, ((O.F.Sxx, O.F.Szz), (Fi.Sxx, Fi.Szz), TS.S.c, Int8(1))), (SW.tfs_add!, ((O.F.Vz,), (Fi.Vz,), TS.S.z, Int8(0))))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3))
             foreach(r -> println(sprint(show, r)), reports)
@@ -109,7 +109,7 @@ end
                                   absorber=:impedance, na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
         p = TS.parts[1]
         Fi = p.Fi
-        calls = [(SW.tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, T(0.5), TS.dτ, false)), (SW.tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, T(0.5), TS.dτ, true)),
+        calls = [(SW.tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, SW.tf_steps(0.5 / TS.dτ, T), false)), (SW.tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, SW.tf_steps(0.5 / TS.dτ, T), true)),
                  (SW.tfs3_add!, (p.momentum.add, p.momentum.src, p.R, true)), (SW.tfs3_add!, (p.stress.add, p.stress.src, p.R, false)),
                  (SW.ssbp3_q!, (Fi, O.G.Gq)), (SW.ssbp3_momentum!, (Fi, O.G.Gm, T(0.05), false)), (SW.ssbp3_grad!, (Fi,))]
         append!(calls, O.G.tti ? [(SW.ssbp3_strain!, (Fi, O.G.metricG)), (SW.ssbp3_tti_cells!, (Fi, O.G.Gt, nothing, T(0.05))),
