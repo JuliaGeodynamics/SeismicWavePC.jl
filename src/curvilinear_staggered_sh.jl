@@ -178,6 +178,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     mem = attenuation ? (; R12=z(NM, nx - 1, nz), R23=z(NM, nx, nz - 1)) : (;)
     F = merge((; Vy=z(nx, nz), Sxy=z(nx - 1, nz), Syz=z(nx, nz - 1), Qy=z(nx, nz - 1)), mem, tfields)
     vel, str = (F.Vy,), (F.Syz, F.Sxy)                        # (stations: σyz, σxy, as the other solvers)
+    ckfields = (:Vy, :Sxy, :Syz, keys(mem)...)                     # (the fields of a checkpoint)
     nd = (nx, nz)
     # (the coefficients as one value: the closures capture no variable assigned in two branches, which Julia would box)
     G = (; Gq, Gm, Gs, metric, Gt, Gp)
@@ -186,7 +187,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     tyz, txy = (false, true), (true, false)
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
-            pml=nothing, pml_setup! = nothing, ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str,
+            pml=nothing, pml_setup! = nothing, ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
             momentum!, stress!, iMy, Jc, Wv, dev, loc, z)
 end
 

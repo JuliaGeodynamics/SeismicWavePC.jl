@@ -471,6 +471,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
                  Syz=z(dims(tx)...), Sxz=z(dims(ty)...), Sxy=z(dims(tz)...), Gx=z(dims(ty)...), Gy=z(dims(tx)...), Gz=z(dc...),
                  Qx=z(dims(ty)...), Qy=z(dims(tx)...), Qz=z(dc...)), mem, tfields)
     vel, str = (F.Vx, F.Vy, F.Vz), (F.Sxx, F.Syy, F.Szz, F.Syz, F.Sxz, F.Sxy)
+    ckfields = (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy, keys(mem)...)     # (the fields of a checkpoint)
     nd = sz
     G = (; tti, Gq, Gm, Gs, metricG, Gt, Ge)
     momentum!(dtT, damp, sp=nothing) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, nothing)      # (sp: no sponge in the kernels, `ksponge`)
@@ -478,7 +479,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     layout = (; N=3, gax=(gx, gy), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
               rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), pml=nothing, pml_setup! = nothing, ksponge=nothing)
-    return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, momentum!,
+    return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!,
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, dev, loc, z))
 end
 

@@ -368,14 +368,14 @@ function ssbp_time_step(vel, str, stress!, momentum!, backend, ::Type{FT}) where
 end
 
 """
-Checkpoints of the staggered SBP solvers: the state (velocities, stresses, memory variables and `extra`, e.g. the
-recording), the file `checkpoint.jls` and the first step (`restart`: from the file). `meta`: the time step and the start
-time, stored with the state and compared at a restart (the tables of a teleseismic wave depend on them).
+Checkpoints of the staggered SBP solvers: the state (the fields `names` of `F`: velocities, stresses, memory
+variables; and `extra`, e.g. the recording), the file `checkpoint.jls` and the first step (`restart`: from the file).
+`meta`: the time step and the start time, stored with the state and compared at a restart (the tables of a teleseismic wave depend on them).
 """
-function ssbp_checkpoint(F, extra, checkpoint, restart, nt, verbose, meta)
+function ssbp_checkpoint(F, names, extra, checkpoint, restart, nt, verbose, meta)
     ckp = checkpoint === nothing ? nothing : "$checkpoint.jls"
     restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")
-    state = (Tuple(getfield(F, k) for k in keys(F) if occursin(r"^(V[xyz]|S[xyz]{1,2}|R[0-9]+|P[a-z0-9]+)$", string(k)))..., extra...)
+    state = (map(k -> getfield(F, k), names)..., extra...)
     it0 = restart ? load_state!(state, ckp, nt; meta) + 1 : 1
     restart && verbose && @printf("  restart from step %d\n", it0 - 1)
     return ckp, state, it0
@@ -542,7 +542,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
                                       (N == 3 ? " × $(TS.info.j1)–$(TS.info.j2)" : "") * ", rows ≥ $(TS.info.kB)")
     end
     ckmeta = (; dt=Δt, tbeg=Float64(tbeg))
-    ckp, state, it0 = ssbp_checkpoint(F, (rec, acc, prev), checkpoint, restart, nt, verbose, ckmeta)
+    ckp, state, it0 = ssbp_checkpoint(F, O.ckfields, (rec, acc, prev), checkpoint, restart, nt, verbose, ckmeta)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
     return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS, tfs_m!, tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
@@ -782,6 +782,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     F = merge((; Vx=z(nx, nz - 1), Vz=z(nx - 1, nz), Sxx=z(nx - 1, nz - 1), Szz=z(nx - 1, nz - 1), Sxz=z(nx, nz),
                  Qx=z(nx, nz), Qz=z(nx - 1, nz - 1)), mem, tfields)
     vel, str = (F.Vx, F.Vz), (F.Sxx, F.Szz, F.Sxz)
+    ckfields = (:Vx, :Vz, :Sxx, :Szz, :Sxz, keys(mem)...)                 # (the fields of a checkpoint)
     nd = (nx, nz)
     G = (; tti, Gq, Gm, Gs, metric, Gt, Gv)
     # (`sp`: the Cerjan sponge, `ksponge`)
@@ -791,7 +792,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     layout = (; N=2, gax=(gx,), velk=((false, true), (true, false)), strk=(tc, tc, tv), fcol=(1, 3), iM=(iMx, iMz), mcol=(1, 3, 5),
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
               snames=(:xx, :zz, :xz), pml=nothing, pml_setup! = nothing, ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
-    return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv,
+    return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, iMx, iMz, Jc, Wv,
                           dev, loc, z))
 end
 
