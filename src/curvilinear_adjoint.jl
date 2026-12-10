@@ -580,6 +580,19 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
 end
 
 """
+∂J/∂t0, ∂J/∂trise of the source `src` from the gradient `gm` with respect to its moment rate (force) at the `times` (central
+differences of the source time function; `NaN` for an impulse).
+"""
+function stf_timing(gm, times, src, stf)
+    source_stf(src, stf) === :delta && return NaN, NaN
+    mr(t, t0, tr) = moment_rate(source_stf(src, stf), t, t0, tr)
+    e = 1e-6 * src.trise
+    dt0 = sum(gm[n] * (mr(times[n], src.t0 + e, src.trise) - mr(times[n], src.t0 - e, src.trise)) / 2e for n in eachindex(times))
+    dtr = sum(gm[n] * (mr(times[n], src.t0, src.trise + e) - mr(times[n], src.t0, src.trise - e)) / 2e for n in eachindex(times))
+    return dt0, dtr
+end
+
+"""
 The source gradients of [`misfit_gradient`](@ref) from the sensitivities per table entry (`AF`, `AM`) and per step (`gmF`,
 `gmM`: ∂J/∂ moment rate). Location: from the derivatives of the interpolation weights (central differences of the tables,
 shifted by 1 mm).
@@ -610,15 +623,6 @@ function curvilinear_source_gradients(c, N, AF, gmF, AM, gmM)
         (sum_(dw(ftab, fp, fm, wf, length(forces))), sum_(dw(mtab, mp, mm, wm, length(moments))))
     end
     xyz(l, q) = N == 2 ? (dloc[1][q][l], 0.0, dloc[2][q][l]) : (dloc[1][q][l], dloc[2][q][l], dloc[3][q][l])
-    # ∂J/∂t0, ∂J/∂trise from the gradient with respect to the moment rate (central differences of the source time function)
-    function timing(gm, times, src)
-        source_stf(src, stf) === :delta && return NaN, NaN        # (an impulse: no derivative with respect to t0, trise)
-        mr(t, t0, tr) = moment_rate(source_stf(src, stf), t, t0, tr)
-        e = 1e-6 * src.trise
-        dt0 = sum(gm[n] * (mr(times[n], src.t0 + e, src.trise) - mr(times[n], src.t0 - e, src.trise)) / 2e for n in 1:nt)
-        dtr = sum(gm[n] * (mr(times[n], src.t0, src.trise + e) - mr(times[n], src.t0, src.trise - e)) / 2e for n in 1:nt)
-        return dt0, dtr
-    end
     tf = [tbeg + (n - 1) * dt for n in 1:nt]                     # times of the force injections
     tm = [tbeg + (n - 0.5) * dt for n in 1:nt]                   # and of the moment tensors
     entries(t, l) = findall(==(l), t.n)
@@ -626,7 +630,7 @@ function curvilinear_source_gradients(c, N, AF, gmF, AM, gmM)
         e = entries(ftab, l)
         dF = sum_([sum(ftab.c[m] * AF[m, q] for m in e; init=0.0) for q in eachindex(fcs)])
         x, y, z = xyz(l, 1)
-        t0, trise = timing(gmF[l, :], tf, src)
+        t0, trise = stf_timing(gmF[l, :], tf, src, stf)
         (; F=ntuple(j -> (q = findfirst(==(j), fcs); q === nothing ? 0.0 : dF[q]), 3), x, y, z, t0, trise, stf=gmF[l, :], t=tf)
     end
     mts = map(enumerate(moments)) do (l, src)
@@ -634,7 +638,7 @@ function curvilinear_source_gradients(c, N, AF, gmF, AM, gmM)
         dM = sum_([-sum(mtab.c[m] * AM[m, q] for m in e; init=0.0) for q in eachindex(mcs)])
         dP = ntuple(j -> (q = findfirst(==(j), mcs); q === nothing ? 0.0 : dM[q]), 6)      # ∂J/∂(M0 M)
         x, y, z = xyz(l, 2)
-        t0, trise = timing(gmM[l, :], tm, src)
+        t0, trise = stf_timing(gmM[l, :], tm, src, stf)
         (; M=dP, M0=sum(src.M[j] * dP[j] for j in 1:6), x, y, z, t0, trise, stf=gmM[l, :], t=tm)
     end
     return map(srcs) do src

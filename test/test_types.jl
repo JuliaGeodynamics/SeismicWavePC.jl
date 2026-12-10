@@ -242,7 +242,34 @@ end
 # sources, stations, sponge, teleseismic wave (P-SV, SH, 3D), frames to a callback (models of < 4096 nodes: one task per loop, no threads
 # to start), and JET finds no runtime dispatch in them
 ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
+adjoint_step_allocated(A, F, E, H, H2, Y, dt) = @allocated (A.strains!(E, F); A.grad!(H, H2, E, dt); A.cst!(Y, H, H2))
 divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.nd)
+@testset "type stability: adjoint kernels of the staggered SBP solvers (gradients)" begin
+    SW = SeismicWavePC
+    mesh = curvilinear_mesh(range(-5, 5, length=21), [x -> 0.3exp(-x^2)]; dz=0.5, bottom=-5, sbp=:staggered)
+    o = ones(size(mesh.z.val))
+    el = (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o, epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.0 .* o)
+    for T in (Float32, Float64), (m, tilted) in ((addfield(mesh, el), false), (addfield(mesh, merge(el, (; Qp=100 .* o, Qs=50 .* o, tilt=10 .* o))), true))
+        O = SW.ssbp_operators(m; T, tilted)
+        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), Val(:psv))
+        str() = map(copy, (O.F.Sxx, O.F.Szz, O.F.Sxz))
+        E, H, Y = str(), str(), str()
+        H2 = O.attenuation ? str() : nothing
+        G = tilted ? merge(O.G.Gt, O.G.Gv) : O.G.Gs
+        kernels = tilted ? ((SW.ssbp_grad_tti!, (A.g, H, H2, E, G, T(0.01))), (SW.ssbp_const_tti_cells!, (Y, similar(O.F.Sxx), H, H2, G)),
+                            (SW.ssbp_const_tti_vertices!, (Y, similar(O.F.Sxx), H, H2, G))) :
+                           ((SW.ssbp_grad!, (A.g, H, H2, E, G, T(0.01))), (SW.ssbp_const!, (Y, H, H2, G)))
+        for (f, args) in ((SW.ssbp_strains!, (E, O.F, O.G.metric)), kernels...)
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+        # (the launches of one adjoint step: no allocations)
+        adjoint_step_allocated(A, O.F, E, H, H2, Y, T(0.01))
+        @test adjoint_step_allocated(A, O.F, E, H, H2, Y, T(0.01)) == 0
+    end
+end
+
 @testset "staggered SBP: the time steps" begin
     SW = SeismicWavePC
     # (the defaults of simulate_curvilinear)

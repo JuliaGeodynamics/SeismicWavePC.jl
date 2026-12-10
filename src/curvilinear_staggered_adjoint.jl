@@ -37,5 +37,543 @@ function drive_ssbp(d::BornDriver, model; kw...)
     return ssbp_seismograms(P, nothing, value), ssbp_seismograms(P, nothing, tangent)
 end
 
-"Misfit gradients with the staggered SBP solvers: not yet."
-drive_ssbp(d::CurvilinearGradient, model; kw...) = error("sbp = :staggered: no misfit gradients (yet)")
+# ------------------------------------------------------------------ misfit gradients: the discrete adjoint of the time loop
+# One step (n = it - 1; b = a dt/2, P = (1 - b)/(1 + b), Q = 1/(1 + b), g_v, g_s the sponge factors, r(σ) = -𝔅ᵀ W σ the
+# momentum operator with unit masses, e = 𝔅 v the strains):
+#   ṽ = P v + Q dt M⁻¹ r(σ),  v⁺ = g_v ṽ + forces,  d_n = S (v + v⁺)/2
+#   Y, F = 𝒞_Y(e), 𝒞_F(e) (e = 𝔅 v⁺; the moduli, the moduli × τ),  R⁺_m = c1_m R_m - c2_m dt F
+#   σ⁺ = g_s [σ + dt (Y + (1 + d2) F + Σ_m d1_m R⁺_m)] - moments
+# 𝒞 = W⁻¹ K with K symmetric (the scheme is the gradient of a stored energy, also with TTI), so the transpose of the stress
+# update is the constitutive part of the stress kernels applied to W⁻¹ × the adjoint stresses, and the transpose of the
+# strains is the momentum operator: the adjoint needs no transposed stencil. Backwards, with λ, η, R̄ the adjoints of v, σ, R
+# (zero at the end) and ρ_n = ∂J/∂d_n:
+#   moments: their sensitivities from η;  η ← g_s η;  R̄_m ← c1_m R̄_m + dt d1_m η;  η₂ = (1 + d2) η - Σ_m c2_m R̄_m
+#   gradient of the stiffness: dt ∂/∂m [⟨η, 𝒞_Y(m; e)⟩ + ⟨η₂, 𝒞_F(m; e)⟩]
+#   λ ← λ - dt r(𝒞_Y(W⁻¹η) + 𝒞_F(W⁻¹η₂));  λ ← λ + ½ Sᵀρ_n;  forces: their sensitivities from λ
+#   λ' = g_v λ;  gradient of M⁻¹: dt Q λ' r(σ);  of the impedance a: -(dt/2) Q λ' (v + ṽ)
+#   η ← η - W 𝔅(dt Q M⁻¹ λ');  λ ← P λ' + ½ Sᵀρ_n
+# The forward wavefield comes from host checkpoints every K steps, recomputed segment by segment (per step v, v⁺, r(σ) on
+# the device). The gradients with respect to the stored coefficients are taken back to the model by
+# `ssbp_coefficients_adjoint` (the transpose of the operators' averaging).
+
+@inline e2at(::Nothing, c, I) = false
+@inline Base.@propagate_inbounds e2at(E, c, I) = E[c][I]
+@inline ss_acc!(::Nothing, I, v) = nothing
+@inline Base.@propagate_inbounds ss_acc!(A, I, v) = (A[I] += v; nothing)
+"∂f/∂m_j at `m` (a tuple), by a tangent in the argument j."
+# (all arguments `Tan`, the others with tangent 0: one argument type, inferred also for many arguments)
+@inline ss_partial(f::F, m, ::Val{j}) where {F,j} = tangent(f(ntuple(q -> Tan(m[q], ifelse(q == j, one(m[q]), zero(m[q]))), Val(length(m)))...))
+"`A[I] += s ∂f/∂m_j` (`A === nothing`: nothing to do, e.g. τ without attenuation)."
+@inline ss_gacc!(::Nothing, I, s, f::F, m, v) where {F} = nothing
+@inline Base.@propagate_inbounds ss_gacc!(A, I, s, f::F, m, v) where {F} = (A[I] += s * ss_partial(f, m, v); nothing)
+
+"2D P-SV: the strains 𝔅 v of `F.Vx`, `F.Vz` into `E` (exx, ezz in the cells, the engineering shear strain at the vertices)."
+@inline Base.@propagate_inbounds function ssbp_strains!(E, F, G, i, k)
+    nx, nz = size(E[3])
+    if i < nx && k < nz
+        E[1][i, k], E[2][i, k] = ss_normal_strain(F, G, i, k)
+    end
+    E[3][i, k] = ss_shear_strain(F, G, i, k)
+    return nothing
+end
+"2D P-SV, no tilt: Y = 𝒞_Y(E1) + 𝒞_F(E2) (`E2 === nothing`: no attenuation)."
+@inline Base.@propagate_inbounds function ssbp_const!(Y, E1, E2, G, i, k)
+    nx, nz = size(Y[3])
+    I = CartesianIndex(i, k)
+    if i < nx && k < nz
+        tp, ts = orzero(G.tp, I), orzero(G.ts, I)
+        z = zero(eltype(Y[1]))
+        P1, S1 = ss_vti2(G.wx[I], G.wz[I], G.s13[I], z, E1[1][I], E1[2][I], z)
+        P2, S2 = ss_vti2(G.wx[I], G.wz[I], G.s13[I], z, e2at(E2, 1, I), e2at(E2, 2, I), z)
+        Y[1][I] = P1[1] + S1[1] + tp * P2[1] + ts * S2[1]
+        Y[2][I] = P1[2] + S1[2] + tp * P2[2] + ts * S2[2]
+    end
+    Y[3][I] = G.muv[I] * (E1[3][I] + orzero(G.tsv, I) * e2at(E2, 3, I))
+    return nothing
+end
+"2D P-SV, no tilt: g += dt ∂/∂m [⟨H, 𝒞_Y(m; E)⟩ + ⟨H2, 𝒞_F(m; E)⟩] for the cell moduli (wx, wz, s13, τp, τs) and C55, τs of the vertices."
+@inline Base.@propagate_inbounds function ssbp_grad!(g, H, H2, E, G, dt, i, k)
+    nx, nz = size(E[3])
+    I = CartesianIndex(i, k)
+    if i < nx && k < nz
+        exx, ezz = E[1][I], E[2][I]
+        hx, hz, qx, qz = H[1][I], H[2][I], e2at(H2, 1, I), e2at(H2, 2, I)
+        z = zero(exx)
+        φ(wx, wz, s, tp, ts) = ((P, S) = ss_vti2(wx, wz, s, z, exx, ezz, z);
+                               hx * (P[1] + S[1]) + hz * (P[2] + S[2]) + qx * (tp * P[1] + ts * S[1]) + qz * (tp * P[2] + ts * S[2]))
+        m = (G.wx[I], G.wz[I], G.s13[I], orzero(G.tp, I), orzero(G.ts, I))
+        g.wx[I] += dt * ss_partial(φ, m, Val(1))
+        g.wz[I] += dt * ss_partial(φ, m, Val(2))
+        g.s13[I] += dt * ss_partial(φ, m, Val(3))
+        ss_gacc!(g.tp, I, dt, φ, m, Val(4))
+        ss_gacc!(g.ts, I, dt, φ, m, Val(5))
+    end
+    γ, q = E[3][I], e2at(H2, 3, I)
+    g.muv[I] += dt * (H[3][I] + q * orzero(G.tsv, I)) * γ
+    ss_acc!(g.tsv, I, dt * q * G.muv[I] * γ)
+    return nothing
+end
+"The mean of the vertex values `A` around the cell (i, k), and of A / W (`iW`: 1/W) summed over its 4 vertices."
+@inline Base.@propagate_inbounds ss_cellmean(A, i, k) = (A[i, k] + A[i+1, k] + A[i, k+1] + A[i+1, k+1]) / 4
+@inline ss_cellmean(::Nothing, i, k) = false
+@inline Base.@propagate_inbounds ss_cellsumw(A, iW, i, k) = A[i, k] * iW[i, k] + A[i+1, k] * iW[i+1, k] + A[i, k+1] * iW[i, k+1] + A[i+1, k+1] * iW[i+1, k+1]
+@inline ss_cellsumw(::Nothing, iW, i, k) = false
+"2D P-SV TTI, cells: the normal parts of 𝒞_Y(E1) + 𝒞_F(E2), and their cross terms × J/4 into `X` (as `ssbp_tti_cells!`)."
+@inline Base.@propagate_inbounds function ssbp_const_tti_cells!(Y, X, E1, E2, G, i, k)
+    I = CartesianIndex(i, k)
+    tp, ts = orzero(G.tp, I), orzero(G.ts, I)
+    sn, cs = sincos(G.tilt[I])
+    g1, g2 = ss_cellmean(E1[3], i, k), ss_cellmean(E2 === nothing ? nothing : E2[3], i, k)
+    P1, S1 = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], E1[1][I], E1[2][I], g1)
+    P2, S2 = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], e2at(E2, 1, I), e2at(E2, 2, I), g2)
+    Y[1][I] = P1[1] + S1[1] + tp * P2[1] + ts * S2[1]
+    Y[2][I] = P1[2] + S1[2] + tp * P2[2] + ts * S2[2]
+    kp, ks = G.Kp[I], G.Ks[I]
+    X[I] = G.J4[I] * (P1[3] + S1[3] - (kp + ks) * g1 + tp * (P2[3] - kp * g2) + ts * (S2[3] - ks * g2))
+    return nothing
+end
+"2D P-SV TTI, vertices: the shear part C̄55 γ1 + C̄55τ γ2 + the cross terms of the adjacent cells / W."
+@inline Base.@propagate_inbounds function ssbp_const_tti_vertices!(Y, X, E1, E2, G, i, k)
+    nx, nz = size(Y[3])
+    I = CartesianIndex(i, k)
+    y = zero(eltype(X))
+    for b in max(k - 1, 1):min(k, nz - 1), a in max(i - 1, 1):min(i, nx - 1)
+        y += X[a, b]
+    end
+    Y[3][I] = G.C55[I] * E1[3][I] + orzero(G.C55t, I) * e2at(E2, 3, I) + y * G.iWv[I]
+    return nothing
+end
+"2D P-SV TTI: the gradient with respect to the cell moduli (wx, wz, s13, C55, tilt, τp, τs, Kp, Ks) and C̄55, C̄55τ of the vertices."
+@inline Base.@propagate_inbounds function ssbp_grad_tti!(g, H, H2, E, G, dt, i, k)
+    nx, nz = size(E[3])
+    I = CartesianIndex(i, k)
+    if i < nx && k < nz
+        exx, ezz, γ = E[1][I], E[2][I], ss_cellmean(E[3], i, k)
+        hx, hz, qx, qz = H[1][I], H[2][I], e2at(H2, 1, I), e2at(H2, 2, I)
+        h1, h2 = ss_cellsumw(H[3], G.iWv, i, k), ss_cellsumw(H2 === nothing ? nothing : H2[3], G.iWv, i, k)
+        J4 = G.J4[I]
+        function φ(wx, wz, s, mu, θ, tp, ts, kp, ks)
+            sn, cs = sincos(θ)
+            P, S = ss_tti2(sn, cs, wx, wz, s, mu, exx, ezz, γ)
+            return hx * (P[1] + S[1]) + hz * (P[2] + S[2]) + qx * (tp * P[1] + ts * S[1]) + qz * (tp * P[2] + ts * S[2]) +
+                   J4 * ((P[3] + S[3] - (kp + ks) * γ) * h1 + (tp * (P[3] - kp * γ) + ts * (S[3] - ks * γ)) * h2)
+        end
+        m = (G.wx[I], G.wz[I], G.s13[I], G.mu[I], G.tilt[I], orzero(G.tp, I), orzero(G.ts, I), G.Kp[I], G.Ks[I])
+        g.wx[I] += dt * ss_partial(φ, m, Val(1))
+        g.wz[I] += dt * ss_partial(φ, m, Val(2))
+        g.s13[I] += dt * ss_partial(φ, m, Val(3))
+        g.mu[I] += dt * ss_partial(φ, m, Val(4))
+        g.tilt[I] += dt * ss_partial(φ, m, Val(5))
+        ss_gacc!(g.tp, I, dt, φ, m, Val(6))
+        ss_gacc!(g.ts, I, dt, φ, m, Val(7))
+        g.Kp[I] += dt * ss_partial(φ, m, Val(8))
+        g.Ks[I] += dt * ss_partial(φ, m, Val(9))
+    end
+    γv = E[3][I]                               # (not γ: captured by φ above)
+    g.C55[I] += dt * H[3][I] * γv
+    ss_acc!(g.C55t, I, dt * e2at(H2, 3, I) * γv)
+    return nothing
+end
+
+"The adjoint residual at the stations: `A[c][L] += s w R[itw, c, n]` (the transpose of the interpolation `ss_samp`)."
+Base.@propagate_inbounds function ssbp_residual!(A, St, R, itw, s)
+    for n in axes(St.w, 3), c in 1:length(A), a in axes(St.w, 2)
+        A[c][St.L[c, a, n]] += s * St.w[c, a, n] * R[itw, c, n]
+    end
+    return nothing
+end
+"""
+Source sensitivities per entry m of the unit table `U` (amplitude u = weight × 1/M or 1/W): `S[m] += f s(n, it) A[q][L]`, and
+∂J/∂(rate) of the source `gm[n, it] += f dt' u c(n, q) A[q][L]` (`c`: the source components of the entries, `dts`: dt for
+forces, -dt for moment tensors).
+"""
+Base.@propagate_inbounds function ssbp_source_sens!(S, gm, A, U, C, it, f, dts)
+    for m in 1:U.m
+        q, L, n = U.q[m], U.L[m], U.n[m]
+        x = A[q][L]
+        S[m] += f * U.s[n, it] * x
+        gm[n, it] += dts * U.a[m] * C[m] * x
+    end
+    return nothing
+end
+
+"The impedance coefficients of `ss_edges` (`E`) as a full array of size `sz` (host)."
+ss_edge_full(E, sz) = (h = map(Array, E); [ss_edge(h, i, k, sz[1]) for i in 1:sz[1], k in 1:sz[2]])
+@inline ss_tangent(x::Tan) = x.d
+@inline ss_tangent(x::Real) = zero(x)
+
+"""
+The parts of the adjoint that depend on the solver (2D P-SV): the gradient arrays `g` of the stored coefficients, the strains
+`strains!(E, F)`, the constitutive part `cst!(Y, E1, E2)`, the stiffness gradient `grad!(H, H2, E, dt)`, the momentum
+operator, the full impedance arrays per velocity, the memory variables per stress component.
+"""
+function ss_adjoint_ops(O, backend, ::Val{:psv})
+    (; G, nd, F) = O
+    z(A) = (B = similar(A); fill!(B, 0); B)
+    zc, zv = () -> z(F.Sxx), () -> z(F.Sxz)
+    att = O.attenuation
+    tti = G.Gt !== nothing
+    Gg = tti ? merge(G.Gt, G.Gv) : G.Gs
+    g = tti ? (; wx=zc(), wz=zc(), s13=zc(), mu=zc(), tilt=zc(), tp=att ? zc() : nothing, ts=att ? zc() : nothing, Kp=zc(), Ks=zc(),
+               C55=zv(), C55t=att ? zv() : nothing) :
+              (; wx=zc(), wz=zc(), s13=zc(), tp=att ? zc() : nothing, ts=att ? zc() : nothing, muv=zv(), tsv=att ? zv() : nothing)
+    X = zc()
+    cst! = if tti
+        (Y, E1, E2) -> (ssbp_launch!(backend, ssbp_const_tti_cells!, (Y, X, E1, E2, Gg), nd, nothing, true);
+                        ssbp_launch!(backend, ssbp_const_tti_vertices!, (Y, X, E1, E2, Gg), nd, nothing, false))
+    else
+        (Y, E1, E2) -> ssbp_launch!(backend, ssbp_const!, (Y, E1, E2, Gg), nd, nothing, false)
+    end
+    gk = tti ? ssbp_grad_tti! : ssbp_grad!
+    grad!(H, H2, E, dt) = ssbp_launch!(backend, gk, (g, H, H2, E, Gg, dt), nd, nothing, false)
+    strains!(E, Fv) = ssbp_launch!(backend, ssbp_strains!, (E, Fv, G.metric), nd, nothing, false)
+    afull = (O.loc(ss_edge_full(G.Gm.ax, size(F.Vx))), O.loc(ss_edge_full(G.Gm.az, size(F.Vz))))
+    return (; g, cst!, grad!, strains!, momentum_on! = ssbp_momentum_on!, afull, rn=(:R11, :R22, :R12))
+end
+
+"""
+Misfit gradients with the staggered SBP solvers (`misfit_gradient`): the forward simulation with checkpoints, the adjoint
+backwards (see above), the gradient with respect to the model fields and the sources.
+"""
+function drive_ssbp(d::CurvilinearGradient, model; kw...)
+    ss_driver_checks("misfit gradients"; kw...)
+    P = ssbp_setup(model; kw..., tilted=true)
+    O = P.ops
+    (O.N == 2 && !haskey(O.F, :Vy)) || error("sbp = :staggered: misfit gradients in 2D P-SV only (not yet SH and 3D)")
+    (; backend, nt, vel, str, F, record_every, dtT, vc, nst) = P
+    FT = eltype(vel[1])
+    nV, nS = length(vel), length(str)
+    A = ss_adjoint_ops(O, backend, Val(:psv))
+    z(X) = (B = similar(X); fill!(B, 0); B)
+    # 1. forward, with checkpoints (host) every K steps; the misfit and its residual
+    K = something(d.checkpoint_steps, max(1, ceil(Int, sqrt(nt))))
+    state = map(k -> getfield(F, k), O.ckfields)
+    ckpt = Dict{Int,Any}()
+    for it in 1:nt
+        (it - 1) % K == 0 && (ckpt[it] = map(Array, state))
+        ssbp_steps!(P, it:it)
+    end
+    KernelAbstractions.synchronize(backend)
+    J, adj = d.misfit(ssbp_seismograms(P, nothing).v, d.observed.v, d.observed.t)
+    Rres = O.dev(FT.(adj))
+    # 2. the adjoint fields and the operators: r(σ) = -𝔅ᵀ W σ (the momentum kernels with unit masses on scratch fields),
+    # the strains 𝔅 v, W and 1/W of the stresses, 1/M, P and Q of the impedance, the sponge factors
+    vn, sn = O.ckfields[1:nV], O.ckfields[nV+1:nV+nS]
+    qn = Tuple(k for k in keys(F) if startswith(string(k), "Q"))
+    Fs = merge(F, NamedTuple{(vn..., sn..., qn...)}(map(z, (vel..., str..., map(k -> getfield(F, k), qn)...))))
+    rv = map(k -> getfield(Fs, k), vn)                                        # (the output of r)
+    mk = Tuple(k for k in keys(O.G.Gm) if startswith(string(k), "iM"))
+    Gu = merge(O.G, (; Gm=merge(O.G.Gm, NamedTuple{mk}(map(k -> fill!(similar(getfield(O.G.Gm, k)), 1), mk)))))
+    function rop!(out, S)
+        foreach(V -> fill!(V, 0), rv)
+        A.momentum_on!(backend, merge(Fs, NamedTuple{sn}(S)), Gu, one(FT), false, O.nd, nothing)
+        foreach(copyto!, out, rv)
+    end
+    strains!(E, V) = A.strains!(E, merge(Fs, NamedTuple{vn}(V)))
+    Wd, iWd, iMd = map(X -> O.loc(1 ./ X), O.iW), map(O.loc, O.iW), map(O.loc, O.iM)
+    Pf, Qf = map(a -> (b = a .* (dtT / 2); (1 .- b) ./ (1 .+ b)), A.afull), map(a -> 1 ./ (1 .+ a .* (dtT / 2)), A.afull)
+    # (in the kernels: the factors per kind of point, `ksponge`; P-SV: the cells (σxx, σzz) and the vertices (σxz))
+    sp2(s) = s[1] .* reshape(s[2], 1, :)
+    gv, gs = P.spm !== nothing ? (map(sp2, P.spm), (sp2(P.sps[1]), sp2(P.sps[1]), sp2(P.sps[2]))) :
+             P.sponge !== nothing ? P.sponge : (nothing, nothing)
+    λ, η = map(z, vel), map(z, str)
+    E, H1, Y = map(z, str), map(z, str), map(z, str)
+    att = vc !== nothing
+    H2 = att ? map(z, str) : nothing
+    Rb = att ? map(k -> z(getfield(F, k)), A.rn) : nothing
+    Qm = att ? map(z, str) : nothing
+    rY, w = map(z, vel), map(z, vel)
+    gM, ga = map(z, vel), map(z, vel)
+    L = d.illumination ? map(z, vel) : nothing
+    store = [(; vold=map(z, vel), vnew=map(z, vel), rs=map(z, vel)) for _ in 1:min(K, nt)]
+    # the sources: unit tables (amplitude 1/M or 1/W × weight; every point with a weight), their components
+    (; forces, moments, source_table, device_table, amp_f, amp_m) = P.srcs
+    unitF(dd) = source_table(forces, O.velk, (s, q, L) -> O.iM[q][L]; d=dd)
+    unitM(dd) = source_table(moments, O.strk, (s, q, L) -> O.iW[q][L]; d=dd)
+    # (with the entries of the sources shifted by ± SS_DLOC along each axis, of amplitude 0 here: a source on a node has
+    # neighbours whose weights start to grow when it moves, the location gradients)
+    shifts = [ntuple(b -> b == a ? s * SS_DLOC : 0.0, 3) for a in (O.N == 3 ? (1, 2, 3) : (1, 3)) for s in (1, -1)]
+    tF, tM = ss_union_table(unitF((0.0, 0.0, 0.0)), map(unitF, shifts)), ss_union_table(unitM((0.0, 0.0, 0.0)), map(unitM, shifts))
+    cF = [forces[tF.n[m]].F[O.fcol[tF.q[m]]] for m in eachindex(tF.n)]
+    cM = [moments[tM.n[m]].M0 * moments[tM.n[m]].M[O.mcol[tM.q[m]]] for m in eachindex(tM.n)]
+    nF, nM = length(forces), length(moments)
+    gmF, gmM = zeros(nF, nt), zeros(nM, nt)
+    collect_gm(gm) = (outs, steps, _) -> (gm[:, steps] .+= view(outs[1], :, 1:length(steps)))
+    Wfb = source_window(amp_f, nF, nt, O.dev, FT, backend; outputs=((nF,),), reduce=collect_gm(gmF))
+    Wmb = source_window(amp_m, nM, nt, O.dev, FT, backend; outputs=((nM,),), reduce=collect_gm(gmM))
+    UF, UM = merge(device_table(tF), (; s=Wfb.s)), merge(device_table(tM), (; s=Wmb.s))
+    CF, CM = O.dev(FT.(cF)), O.dev(FT.(cM))
+    SF, SM = KernelAbstractions.zeros(backend, FT, length(cF)), KernelAbstractions.zeros(backend, FT, length(cM))
+    c1, c2, d1, d2 = att ? vc : (nothing, nothing, nothing, nothing)
+    # 3. backwards, segment by segment
+    for s0 in sort!(collect(keys(ckpt)); rev=true)
+        s1 = min(s0 + K - 1, nt)
+        foreach(copyto!, state, ckpt[s0])
+        for it in s0:s1
+            q = store[it-s0+1]
+            foreach(copyto!, q.vold, vel)
+            rop!(q.rs, str)
+            ssbp_steps!(P, it:it)
+            foreach(copyto!, q.vnew, vel)
+        end
+        for it in s1:-1:s0
+            n = it - 1
+            itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
+            q = store[it-s0+1]
+            # moment tensors (after the sponge), the sponge, the memory variables
+            UM.m > 0 && run_once!(backend, ssbp_source_sens!, (SM, Wmb.out[1], η, UM, CM, window_step!(Wmb, it), one(FT), -dtT))
+            gs === nothing || foreach((X, g) -> (X .*= g), η, gs)
+            if att
+                for c in 1:nS
+                    Qc, R = Qm[c], Rb[c]
+                    fill!(Qc, 0)
+                    for m in 1:NM
+                        Rm = selectdim(R, 1, m)
+                        @. Rm = c1[m] * Rm + dtT * d1[m] * η[c]
+                        @. Qc += c2[m] * Rm
+                    end
+                    @. H2[c] = (1 + d2) * η[c] - Qc
+                end
+            end
+            # the stress update: the gradient of the stiffness, λ -= dt r(𝒞(W⁻¹ η))
+            strains!(E, q.vnew)
+            L === nothing || foreach((l, v) -> (l .+= v .^ 2), L, q.vnew)
+            A.grad!(η, H2, E, dtT)
+            foreach((h, e, iw) -> (h .= e .* iw), H1, η, iWd)
+            att && foreach((h, iw) -> (h .*= iw), H2, iWd)
+            A.cst!(Y, H1, H2)
+            rop!(rY, Y)
+            foreach((l, r) -> (l .-= dtT .* r), λ, rY)
+            itw > 0 && nst > 0 && run_once!(backend, ssbp_residual!, (λ, P.St, Rres, itw, FT(0.5)))
+            # forces, the sponge, the momentum update
+            UF.m > 0 && run_once!(backend, ssbp_source_sens!, (SF, Wfb.out[1], λ, UF, CF, window_step!(Wfb, it), dtT, dtT))
+            gv === nothing || foreach((X, g) -> (X .*= g), λ, gv)
+            for c in 1:nV
+                l, P_, Q_, iM = λ[c], Pf[c], Qf[c], iMd[c]
+                vo, rs = q.vold[c], q.rs[c]
+                @. gM[c] += dtT * Q_ * l * rs
+                @. ga[c] -= dtT / 2 * Q_ * l * (vo + P_ * vo + Q_ * dtT * iM * rs)
+                @. w[c] = dtT * Q_ * iM * l
+                @. l = P_ * l
+            end
+            strains!(E, w)
+            foreach((h, e, W) -> (h .-= W .* e), η, E, Wd)
+            itw > 0 && nst > 0 && run_once!(backend, ssbp_residual!, (λ, P.St, Rres, itw, FT(0.5)))
+        end
+    end
+    KernelAbstractions.synchronize(backend)
+    flush!(Wfb); flush!(Wmb)
+    # 4. the gradient with respect to the stored coefficients (host), the forces' 1/M, then the model
+    host(X) = X === nothing ? nothing : Float64.(Array(X))
+    gh = merge(map(host, A.g), (; iM=map(host, gM), a=map(host, ga)))
+    AF, AM = Float64.(Array(SF)), Float64.(Array(SM))
+    for m in eachindex(tF.n)
+        q, Lm = tF.q[m], tF.L[m]
+        gh.iM[q][Lm] += AF[m] * tF.a[m] / O.iM[q][Lm] * cF[m]
+    end
+    grad = ss_model_gradient(O, ssbp_coefficients_adjoint(O, gh), model, kw[:density_unit], L)
+    return J, grad, ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM)
+end
+
+"""
+The gradient with respect to the model fields from that with respect to the node fields `gn` (ρ, vp, vs, Qp, Qs, ε, δ, γ, θ
+in SI and rad): the units of the model (per kg/m³ or g/cm³, per km/s, per degree), the fields the model has (as
+`misfit_gradient` of the collocated solver), and the illumination `L` (Σ v² per velocity array, at the nodes).
+"""
+function ss_model_gradient(O, gn, model, density_unit, L)
+    u = ss_units(density_unit)
+    shape(X) = reshape(X, size(model.z.val))
+    f = (; rho=gn[1] .* u[1], vp=gn[2] .* u[2], vs=gn[3] .* u[3], epsilon=gn[6], delta=gn[7], gamma=gn[8], tilt=gn[9] .* u[9],
+         Qp=gn[4], Qs=gn[5])
+    aniso = has_anisotropy(model)
+    names = (:rho, :vp, :vs, (aniso ? (:epsilon, :delta, :gamma) : ())..., (haskey(model.fields, :tilt) ? (:tilt,) : ())..., :Qp, :Qs)
+    fields = NamedTuple{names}(map(k -> shape(getfield(f, k)), names))
+    if L !== nothing
+        nodes = zeros(size(O.Zm))
+        for (l, t) in zip(L, O.velk)
+            lh = Array(l)
+            for I in CartesianIndices(nodes)
+                nodes[I] += ss_node2(lh, t, Tuple(I))
+            end
+        end
+        fields = merge(fields, (; illumination=shape(nodes)))
+    end
+    return CartData(model.x.val, model.y.val, model.z.val, fields)
+end
+
+"""
+The transpose of the coefficients of `ssbp_operators` (2D P-SV) with respect to the node fields: from the gradient `g` with
+respect to the stored coefficients (host arrays: the cell moduli, C55 and τs of the vertices or, with TTI, the rotated moduli
+and C̄55; 1/M and the impedance per velocity array) to that with respect to (ρ, vp, vs, Qp, Qs, ε, δ, γ, θ) at the nodes.
+The averages scatter their weights, the harmonic means and `moduli` their partial derivatives (by tangents), as the Born
+simulation differentiates them forwards.
+"""
+function ssbp_coefficients_adjoint(O, g)
+    (; S2, Wx, Wz, absorber) = O.host
+    (; nx, nz, dn, up, cellv, xptv, zptv, Jc, Wv, adj, part, gx, Zm, rows, below, nodes, moduli, tti) = S2
+    gD, gU = [zeros(nx, nz) for _ in 1:12], [zeros(nx, nz) for _ in 1:12]
+    function cellT!(q, G)
+        for c in 1:nz-1, i in 1:nx-1
+            v = G[i, c] / 4
+            gU[q][i, c] += v; gU[q][i+1, c] += v; gD[q][i, c+1] += v; gD[q][i+1, c+1] += v
+        end
+    end
+    xT!(q, G) = for c in 1:nz-1, i in 1:nx
+        gU[q][i, c] += G[i, c] / 2; gD[q][i, c+1] += G[i, c] / 2
+    end
+    zT!(q, G) = for k in 1:nz, c in 1:nx-1
+        v = G[c, k] / 4
+        gD[q][c, k] += v; gD[q][c+1, k] += v; gU[q][c, k] += v; gU[q][c+1, k] += v
+    end
+    # 1/M = 1/(ρ̄ W), the impedance terms
+    ρx, ρz = xptv(1), zptv(1)
+    xT!(1, -g.iM[1] ./ (ρx .^ 2 .* Wx))
+    zT!(1, -g.iM[2] ./ (ρz .^ 2 .* Wz))
+    if absorber !== :none
+        gS = (; vhx=zeros(nx, nz - 1), vsx=zeros(nx, nz - 1), vpz=zeros(nx - 1, nz), vsz=zeros(nx - 1, nz))
+        gA = (; ax=g.a[1], az=g.a[2])
+        ss_impedance2d((a, v, I, f) -> (getfield(gS, v)[I...] += f(1.0) * getfield(gA, a)[I...]; nothing), part, gx, Zm, Wx, Wz)
+        xT!(11, gS.vhx); xT!(3, gS.vsx); zT!(2, gS.vpz); zT!(3, gS.vsz)
+    end
+    # the cell moduli (4 wx, 5 wz, 6 s13, 7 C55, 9 τp, 10 τs, 12 θ), C55 and τs of the vertices
+    gc = Dict(q => zeros(nx - 1, nz - 1) for q in (4, 5, 6, 7, 9, 10, 12))
+    gc[4] .+= g.wx; gc[5] .+= g.wz; gc[6] .+= g.s13
+    g.tp === nothing || (gc[9] .+= g.tp; gc[10] .+= g.ts)
+    wxa(i, c) = 1 <= c <= nz - 1 ? Wx[i, c] : 0.0
+    μd, μu = dn(7), up(7)
+    muv = [ss_hmean(μd[i, k], μu[i, k], wxa(i, k - 1), wxa(i, k)) for i in 1:nx, k in 1:nz]
+    tsv = (dn(10) .+ up(10)) ./ 2
+    gmuv, gtsv = zeros(nx, nz), zeros(nx, nz)
+    if tti
+        gc[7] .+= g.mu; gc[12] .+= g.tilt
+        θc, wxc, wzc, s13c, mu55c, tpc, tsc = cellv(12), cellv(4), cellv(5), cellv(6), cellv(7), cellv(9), cellv(10)
+        K(I, x...) = (r = ss_tti2(sincos(x[1])..., x[2], x[3], x[4], x[5], 0.0, 0.0, 1.0); (r[1][3], r[2][3]))
+        Kps = [K(I, θc[I], wxc[I], wzc[I], s13c[I], mu55c[I]) for I in CartesianIndices(θc)]
+        coupled = [any(x -> !iszero(x), (P[1], P[2], S[1], S[2])) for (P, S) in
+                   (ss_tti2(sincos(θc[I])..., wxc[I], wzc[I], s13c[I], mu55c[I], 0.0, 0.0, 1.0) for I in CartesianIndices(θc))]
+        gKp, gKs = copy(g.Kp), copy(g.Ks)
+        C55t = g.C55t === nothing ? zeros(nx, nz) : g.C55t
+        for k in 1:nz, i in 1:nx
+            if !any(coupled[a, b] for (a, b) in adj(i, k))          # (the VTI form)
+                gmuv[i, k] += g.C55[i, k] + C55t[i, k] * tsv[i, k]
+                gtsv[i, k] += C55t[i, k] * muv[i, k]
+            else
+                for (a, b) in adj(i, k)
+                    w = Jc[a, b] / 4 / Wv[i, k]
+                    gKp[a, b] += w * (g.C55[i, k] + tpc[a, b] * C55t[i, k])
+                    gKs[a, b] += w * (g.C55[i, k] + tsc[a, b] * C55t[i, k])
+                    gc[9][a, b] += w * Kps[a, b][1] * C55t[i, k]
+                    gc[10][a, b] += w * Kps[a, b][2] * C55t[i, k]
+                end
+            end
+        end
+        for I in CartesianIndices(θc)
+            x = (θc[I], wxc[I], wzc[I], s13c[I], mu55c[I])
+            for (j, q) in enumerate((12, 4, 5, 6, 7))
+                t = K(I, ntuple(r -> r == j ? Tan(x[r], 1.0) : x[r], 5)...)
+                gc[q][I] += gKp[I] * ss_tangent(t[1]) + gKs[I] * ss_tangent(t[2])
+            end
+        end
+    else
+        gmuv .+= g.muv
+        g.tsv === nothing || (gtsv .+= g.tsv)
+    end
+    for k in 1:nz, i in 1:nx
+        pa, pb = ss_hmean_partials(μd[i, k], μu[i, k], wxa(i, k - 1), wxa(i, k))
+        gD[7][i, k] += gmuv[i, k] * pa; gU[7][i, k] += gmuv[i, k] * pb
+        gD[10][i, k] += gtsv[i, k] / 2; gU[10][i, k] += gtsv[i, k] / 2
+    end
+    foreach(q -> cellT!(q, gc[q]), keys(gc))
+    return ss_nodes_adjoint(gD, gU, nodes, moduli, rows, below)
+end
+
+"""
+From the gradients `gD`, `gU` with respect to the moduli of either side of the nodes (`moduli` of the fields `nodes` taken
+from the node or, at an interface row, from the next row: `rows`, `below`) to the gradient with respect to the node fields.
+"""
+function ss_nodes_adjoint(gD, gU, nodes, moduli, rows, below)
+    nn = length(nodes)
+    out = [zeros(size(nodes[1])) for _ in 1:nn]
+    flat(A) = reshape(A, :, size(A, ndims(A)))
+    for (G, up) in ((gD, false), (gU, true))
+        for I in CartesianIndices(nodes[1])
+            gm = map(X -> X[I], G)
+            all(iszero, gm) && continue
+            # the node of each side: at an interface row the next row (below: the side above is the row above)
+            c, k = LinearIndices(Base.front(size(nodes[1])))[Base.front(Tuple(I))...], I[ndims(nodes[1])]
+            r = findfirst(==(k), rows)
+            src = r === nothing ? I : (below[r][c] == up ? CartesianIndex(Base.front(Tuple(I))..., k + (up ? 1 : -1)) : I)
+            x = map(X -> X[src], nodes)
+            for j in 1:nn
+                t = moduli(ntuple(q -> q == j ? Tan(x[q], 1.0) : x[q], nn)...)
+                out[j][src] += sum(q -> gm[q] * ss_tangent(t[q]), eachindex(gm))
+            end
+        end
+    end
+    return out
+end
+
+"The shift of the sources [km] for the central differences of the location gradients."
+const SS_DLOC = 1e-6
+"The source table `t` with the entries of the tables `others` that it lacks, of amplitude 0 (`source_table`)."
+function ss_union_table(t, others)
+    have = Set(zip(t.q, t.L, t.n))
+    u = (q=copy(t.q), L=copy(t.L), a=copy(t.a), n=copy(t.n))
+    for o in others, m in eachindex(o.q)
+        k = (o.q[m], o.L[m], o.n[m])
+        k in have && continue
+        push!(have, k)
+        push!(u.q, o.q[m]); push!(u.L, o.L[m]); push!(u.a, zero(eltype(u.a))); push!(u.n, o.n[m])
+    end
+    return u
+end
+
+"""
+The source gradients of `misfit_gradient` (staggered SBP): per unit-table entry the sensitivities `AF`, `AM` (∫ s(t) λ dt and
+∫ s η), per step `gmF`, `gmM` (∂J/∂ force or moment rate); the location from central differences of the unit tables
+(`unitF(d)`, `unitM(d)`: shifted by d [km]); timing from the source time function (as `curvilinear_source_gradients`).
+"""
+function ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM)
+    (; forces, moments, stf) = P.srcs
+    N = O.N
+    h = SS_DLOC
+    key(t, m) = (t.q[m], t.L[m], t.n[m])
+    # ∂J/∂(unit amplitude of entry m) × the source component: forces dt-integrated λ, moments -η
+    wf = AF .* cF
+    wm = -AM .* cM
+    axes_ = N == 3 ? (1, 2, 3) : (1, 3)
+    dloc = map(axes_) do a
+        dd(s) = ntuple(b -> b == a ? s * h : 0.0, 3)
+        dw(t, tp, tm, w, ns) = (G = zeros(ns);
+            cp = Dict(key(tp, m) => tp.a[m] for m in eachindex(tp.a)); cm = Dict(key(tm, m) => tm.a[m] for m in eachindex(tm.a));
+            for m in eachindex(t.a)
+                G[t.n[m]] += w[m] * (get(cp, key(t, m), 0.0) - get(cm, key(t, m), 0.0)) / 2h
+            end; G)
+        (dw(tF, unitF(dd(1)), unitF(dd(-1)), wf, length(forces)), dw(tM, unitM(dd(1)), unitM(dd(-1)), wm, length(moments)))
+    end
+    xyz(l, q) = N == 3 ? (dloc[1][q][l], dloc[2][q][l], dloc[3][q][l]) : (dloc[1][q][l], 0.0, dloc[2][q][l])
+    tf = [P.tbeg + (n - 1) * P.dt for n in 1:P.nt]
+    tm = [P.tbeg + (n - 0.5) * P.dt for n in 1:P.nt]
+    fs = map(enumerate(forces)) do (l, src)
+        dF = zeros(3)
+        for m in eachindex(tF.n)
+            tF.n[m] == l && (dF[O.fcol[tF.q[m]]] += AF[m] * tF.a[m])
+        end
+        x, y, z = xyz(l, 1)
+        t0, trise = stf_timing(gmF[l, :], tf, src, stf)
+        (; F=Tuple(dF), x, y, z, t0, trise, stf=gmF[l, :], t=tf)
+    end
+    mts = map(enumerate(moments)) do (l, src)
+        dP = zeros(6)
+        for m in eachindex(tM.n)
+            tM.n[m] == l && (dP[O.mcol[tM.q[m]]] -= AM[m] * tM.a[m])
+        end
+        x, y, z = xyz(l, 2)
+        t0, trise = stf_timing(gmM[l, :], tm, src, stf)
+        (; M=Tuple(dP), M0=sum(src.M[j] * dP[j] for j in 1:6), x, y, z, t0, trise, stf=gmM[l, :], t=tm)
+    end
+    return map(P.srcs.all) do src
+        src isa Union{MomentTensorSource,ForceSource} || return nothing
+        src isa MomentTensorSource ? mts[findfirst(x -> x === src, moments)] : fs[findfirst(x -> x === src, forces)]
+    end
+end
