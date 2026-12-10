@@ -8,9 +8,9 @@
 
 """
 The planes of `s` for the staggered SBP operators `O` (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`; one process):
-points, device buffers and files, as `setup_planes_cv`; the files in `dir`.
+points, device buffers and files, as `setup_planes_cv`; the files in `dir` (`restart`: those of the interrupted run stay).
 """
-function setup_planes_ssbp(s::Snapshots, O, dir, backend)
+function setup_planes_ssbp(s::Snapshots, O, dir; restart=false)
     (; N, gax, Zm, vel, velk, dev, loc) = O
     sh = length(vel) == 1
     N == 2 && (s.xy !== nothing || s.yz !== nothing || s.fs || s.ob) && error("2D snapshots: only xz")
@@ -60,7 +60,7 @@ function setup_planes_ssbp(s::Snapshots, O, dir, backend)
             end
         end
         medium = map(med, M)
-        files = plane_files(s, name, axes, A1, A2, pp, medium, fields, string(mode === :p3d ? "3d" : mode), dir, 0)
+        files = plane_files(s, name, axes, A1, A2, pp, medium, fields, string(mode === :p3d ? "3d" : mode), dir, 0; keep=restart)
         m = max(length(own), 1)
         (; name, own, npoints=length(pairs), shape, pts=(; L=dev(L), w=loc(w)), files, pieces=false,
            B=O.z(m, 2nc + ps * (2nc - 2)), U=O.z(m, nc), PK=O.z(m, 3))

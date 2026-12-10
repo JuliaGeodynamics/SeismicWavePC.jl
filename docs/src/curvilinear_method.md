@@ -108,7 +108,8 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   divergence in the cells, the rotation where the shear strains live (2D: the nodes; 3D: rot_x, rot_y, rot_z on the x-,
   y- and z-edges), computed at the snapshot steps only. The snapshot at t = tbeg + n dt is taken after the step (as the
   `callback` frames): the velocity v(t + dt/2), the displacement u(t + dt) (the stations: v(t), u(t)). The medium in the
-  files is in g/cm³ and GPa (as the Cartesian solver).
+  files is in g/cm³ and GPa (as the Cartesian solver). A restart (`restart = true`) appends to the files of the
+  interrupted run, which keep the earlier snapshots.
 - **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
   P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`), snapshot planes and checkpoints (`checkpoint`,
   `checkpoint_every`, `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on

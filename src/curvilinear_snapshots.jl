@@ -218,8 +218,11 @@ function plane_pairs(s::Snapshots, A1, A2, mine)
     isown = falses(length(pairs)); isown[own] .= true
     return (; pairs, own, isown, shape=(length(I1), length(I2)), I1, I2, whole, offset)
 end
-"The files of a plane (`plane_pairs`: `pp`; `medium`: ρ, λ, μ at its pairs), written by rank 0, or in pieces by every process with points of it."
-function plane_files(s::Snapshots, name, axes, A1, A2, pp, medium, fields, solver, dir, me)
+"""
+The files of a plane (`plane_pairs`: `pp`; `medium`: ρ, λ, μ at its pairs), written by rank 0, or in pieces by every process
+with points of it. `keep`: files that exist stay as they are (a restart appends to them).
+"""
+function plane_files(s::Snapshots, name, axes, A1, A2, pp, medium, fields, solver, dir, me; keep=false)
     (; pairs, shape, I1, I2, whole, offset) = pp
     files = Dict{Symbol,String}()
     if s.pieces ? !isempty(pairs) : me == 0
@@ -227,7 +230,8 @@ function plane_files(s::Snapshots, name, axes, A1, A2, pp, medium, fields, solve
         for q in s.quantities
             vars, unit, _ = fields[q]
             file = joinpath(mkpath(dir), "$(s.title).$solver.$name.$q" * (s.pieces ? "." * lpad(me, 4, '0') : "") * ".nc")
-            snapshot_create(file, ax, vars, unit, map(A -> reshape(A, shape), medium); piece=s.pieces ? (whole, offset) : nothing)
+            keep && isfile(file) ||
+                snapshot_create(file, ax, vars, unit, map(A -> reshape(A, shape), medium); piece=s.pieces ? (whole, offset) : nothing)
             files[q] = file
         end
     end

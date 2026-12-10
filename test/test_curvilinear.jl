@@ -1778,7 +1778,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         air = isnan.(xy["rho"])
         @test 0 < count(air) < length(air) && all(iszero, xy["Vz", length(xy.t)][air]) && all(r -> isapprox(r, 2.6; rtol=1e-6), xy["rho"][.!air]) &&
               all(r -> isapprox(r, 2.6 * 3.2^2; rtol=1e-6), xy["mu"][.!air])                   # (g/cm³, GPa)
-        # restart: the planes go on from the checkpoint (displacement, peaks)
+        # restart: the planes go on from the checkpoint (displacement, peaks), the earlier snapshots stay in the files
         f = joinpath(mktempdir(), "ck")
         d1, d2 = mktempdir(), mktempdir()
         pk = (; snapshot_every=20, snapshots=Snapshots(fs=true, quantities=(:v, :u)))
@@ -1787,7 +1787,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                                             callback=(w, t) -> t > 0.8 && error("interrupted"))
         simulate(m; kw..., pk..., snapshot_dir=d2, checkpoint=f, checkpoint_every=30, restart=true)
         a, b = (read_snapshots(joinpath(d, "swpc.3d.fs.u.nc")) for d in (d1, d2))
-        @test a["Uz", length(a.t)] == b["Uz", length(b.t)] && a.t[end] == b.t[end]
+        @test a["Uz", length(a.t)] == b["Uz", length(b.t)] && a.t == b.t && a["Uz", 2] == b["Uz", 2]
         @test read_snapshots(joinpath(d1, "swpc.3d.fs.v.nc"))["max-A"] == read_snapshots(joinpath(d2, "swpc.3d.fs.v.nc"))["max-A"]
         # 2D P-SV and SH: the section of the model
         topo2(x) = 1.0 * exp(-x^2 / 10)

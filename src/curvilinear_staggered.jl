@@ -553,7 +553,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     acc, prev = O.z(nv, nst), O.z(nv, nst)
     WF = ssbp_wavefield(O, backend)
     # netCDF planes (curvilinear_staggered_snapshots.jl); the ParaView frames without them, or to the callback
-    planes = snapshots === nothing ? nothing : setup_planes_ssbp(snapshots, O, snapshot_dir, backend)
+    planes = snapshots === nothing ? nothing : setup_planes_ssbp(snapshots, O, snapshot_dir; restart)
     movie = (snapshot_every > 0 && callback === nothing && planes === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
         @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
