@@ -114,7 +114,7 @@ end
                                   absorber=:impedance, na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
         τ = SW.tf_steps(0.5 / TS.dτ, T)
         Fi, w = TS.Fi, TS.sets.v[2][3]
-        calls = [(SW.tfs3_fill!, (TS.momentum.fill, TS.Dp, TS.zr, τ, TS.fillreg[1][3])), (SW.tfs3_fill!, (TS.stress.fill, TS.Dp, TS.zr, τ, TS.fillreg[end][3])),
+        calls = [(SW.tfs3_fill!, (TS.momentum.fill, τ, TS.fillreg[1][3])), (SW.tfs3_fill!, (TS.stress.fill, τ, TS.fillreg[end][3])),
                  (SW.tfs3_add!, (TS.momentum.add, TS.momentum.src, TS.addreg[1][3])), (SW.tfs3_add!, (TS.stress.add, TS.stress.src, TS.addreg[end][3])),
                  (SW.tfs_on, (SW.ssbp3_q!, Fi, (O.G.Gq,), w)), (SW.tfs_on, (SW.ssbp3_momentum!, Fi, (O.G.Gm, T(0.05), false), w)),
                  (SW.tfs_on, (SW.ssbp3_grad!, Fi, (), w))]
