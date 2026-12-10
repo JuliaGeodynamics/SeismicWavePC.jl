@@ -120,13 +120,15 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     # below and above, as C55 in P-SV), C44 at (v, c), ρ at the nodes
     D, U = dn, up
     jc(i, c) = 1 <= c <= nz - 1 ? Jc[i, c] : 0.0
-    # (D(q), U(q) build whole arrays: once per call, not per point)
     function xyp(q; harm=false)
         Dq, Uq = D(q), U(q)
         return [(d = (Dq[i, k] + Dq[i+1, k]) / 2; u = (Uq[i, k] + Uq[i+1, k]) / 2;
                  harm ? ss_hmean(d, u, jc(i, k - 1), jc(i, k)) : (d + u) / 2) for i in 1:nx-1, k in 1:nz]
     end
-    yzp(q) = (Dq = D(q); Uq = U(q); [(Uq[i, c] + Dq[i, c+1]) / 2 for i in 1:nx, c in 1:nz-1])
+    function yzp(q)
+        Dq, Uq = D(q), U(q)
+        return [(Uq[i, c] + Dq[i, c+1]) / 2 for i in 1:nx, c in 1:nz-1]
+    end
     node(q) = (D(q) .+ U(q)) ./ 2
     m66, m44 = xyp(8; harm=true), yzp(7)
     iMy = 1 ./ (node(1) .* Wv)
