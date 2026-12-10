@@ -303,15 +303,20 @@ The value of the staggered component `A` (kind `t`: per axis whether its points 
 Float64: along each such axis the mean of the two points around the node, linear extrapolation at the ends (the last axis
 outermost).
 """
-@inline ss_node(A, t, I, ::Val{0}) = @inbounds Float64(A[I...])
-@inline function ss_node(A, t, I, ::Val{d}) where {d}
-    g(j) = ss_node(A, t, Base.setindex(I, j, d), Val(d - 1))
-    t[d] || return g(I[d])
+@inline ss_node0(A, t, I) = @inbounds Float64(A[I...])
+@inline ss_node1(A, t, I) = ss_node_axis(ss_node0, A, t, I, 1)
+@inline ss_node2(A, t, I) = ss_node_axis(ss_node1, A, t, I, 2)
+@inline ss_node3(A, t, I) = ss_node_axis(ss_node2, A, t, I, 3)
+# (one function per depth, not a recursion on Val(d): Julia 1.10 does not infer that one in 3D and allocates at every node)
+@inline function ss_node_axis(g::G, A, t, I, d) where {G}
+    t[d] || return g(A, t, I)
     m, j = size(A, d), I[d]                          # (m points, m + 1 nodes)
-    return j == 1 ? 1.5g(1) - 0.5g(2) : j == m + 1 ? 1.5g(m) - 0.5g(m - 1) : (g(j - 1) + g(j)) / 2
+    a, b = j == 1 ? (1, 2) : j == m + 1 ? (m, m - 1) : (j - 1, j)
+    ga, gb = g(A, t, Base.setindex(I, a, d)), g(A, t, Base.setindex(I, b, d))
+    return j == 1 || j == m + 1 ? 1.5ga - 0.5gb : (ga + gb) / 2
 end
 "The node `I` of `out` from the staggered component `A` of kind `t` (`foreach_cell!`)."
-@inline Base.@propagate_inbounds ss_node!(out, A, t, I::Vararg{Int,N}) where {N} = (out[I...] = ss_node(A, t, I, Val(N)); nothing)
+@inline Base.@propagate_inbounds ss_node!(out, A, t, I::Vararg{Int,N}) where {N} = (out[I...] = (N == 2 ? ss_node2 : ss_node3)(A, t, I); nothing)
 
 """
     W = ssbp_wavefield(O, backend)
