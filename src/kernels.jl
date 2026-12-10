@@ -580,6 +580,12 @@ function strips_launch!(backend, f, front, rest)
     # groups within the size limit of kernel arguments (Metal: 4 kB; the PML regions carry their memory arrays)
     room = 3500 - sizeof(KernelAbstractions.argconvert(k, front))
     sz = map(r -> sizeof(KernelAbstractions.argconvert(k, r)), rest)
+    # (all in one launch: the tuple as it is, a call of a known type; slices of it are not)
+    if sum(sz) <= room
+        n = sum(r -> prod(r[2]), rest)
+        n > 0 && k(f, front, rest; ndrange=n)
+        return nothing
+    end
     a = 1
     while a <= length(rest)
         b, used = a, sz[a]
@@ -607,6 +613,20 @@ end
     else
         strip_cell(f, front, Base.tail(regions), t - n)
     end
+    return nothing
+end
+# (regions of one type: find the region, then one call of `f`, not one inlined copy per region: on GPUs a launch costs
+# some µs per copy of a large kernel)
+@inline function strip_cell(f, front, regions::Tuple{R,Vararg{R,M}}, t) where {R,M}
+    r, t0 = 1, 0
+    while r <= M && t > t0 + prod(regions[r][2])
+        t0 += prod(regions[r][2])
+        r += 1
+    end
+    lo, ndr, P = regions[r]
+    t - t0 <= prod(ndr) || return nothing
+    I = Tuple(CartesianIndices(ndr)[t-t0])
+    f(front..., P, (I .+ lo)...)
     return nothing
 end
 function foreach_region!(::CPU, f::F, front, regions) where {F}
