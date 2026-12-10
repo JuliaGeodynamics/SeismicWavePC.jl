@@ -5,7 +5,7 @@ using SeismicWavePC, GeophysicalModelGenerator, LinearAlgebra, NCDatasets, Test
 const SW = SeismicWavePC
 isdefined(@__MODULE__, :rayleigh_modes) || include("rayleigh_modes.jl")
 
-# CI runs the testsets in two halves, as parallel jobs (runtests.jl: "curvilinear:1", "curvilinear:2"; default: all)
+# CI runs the testsets in three parts, as parallel jobs (runtests.jl: "curvilinear:1", "curvilinear:2", "curvilinear:3" = the staggered SBP solvers; default: all)
 cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || string(k) in Main.TEST_PARTS[]
 
 @testset verbose = true "curvilinear" begin
@@ -911,7 +911,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test sum(g.fields[f] .* δ) ≈ fd rtol = 1e-5
         end
     end
-    cvpart(2) && @testset "staggered SBP 2/1 (sbp = :staggered)" begin
+    cvpart(3) && @testset "staggered SBP 2/1 (sbp = :staggered)" begin
         hill(x) = 1.2 * exp(-x^2 / 12)
         mh(x) = -4.0 + 0.6 * sin(2π * x / 10)
         # the 1D operators: the transposes against explicit matrices
@@ -1113,7 +1113,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "MomentTensorSource, ForceSource and TeleseismicWave" simulate(m; grid=:curvilinear, sbp=:staggered, tmax=0.1, verbose=false,
                                                                                    sources=PlaneWave(:p; depth=10.0, length=20.0))
     end
-    cvpart(2) && @testset "staggered SBP 2/1: teleseismic waves (TF/SF injection)" begin
+    cvpart(3) && @testset "staggered SBP 2/1: teleseismic waves (TF/SF injection)" begin
         # the source terms against their definition: on zero fields, the TF/SF terms of a momentum (stress) update are
         # χ_t D[(1 - χ) f] - (1 - χ_t) D[χ f], D the update on the full grid, f the incoming stresses (velocities); isotropic
         # with a hill and an interface row, TTI layers, the box bottom on the interface row. The scratch fields are zero after.
@@ -1309,7 +1309,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "flat along the box" simulate(hm(ms); ekw..., sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -12.0), trise=2.0))
         @test_throws "one TeleseismicWave" simulate(m; ekw..., sources=[w45, w45])
     end
-    cvpart(2) && @testset "staggered SBP 2/1: teleseismic SH waves (TF/SF injection)" begin
+    cvpart(3) && @testset "staggered SBP 2/1: teleseismic SH waves (TF/SF injection)" begin
         # the source terms against their definition, as for P-SV (isotropic with a hill and an interface row, TTI layers, the
         # box bottom on the interface row). σxy lies on the rows: at the interface row the incoming strain of the upper side
         # (its one-sided table column / its C66) times the modulus of the scheme there; next to tilted cells (`xymean`) the
@@ -1426,7 +1426,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # errors: a P-SV wave in SH
         @test_throws "SH simulations need wave = :sh" simulate(m; kw..., dt=0.01, tmax=0.05, sources=TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -12.0), trise=2.0))
     end
-    cvpart(2) && @testset "staggered SBP 2/1 in 3D (sbp = :staggered): energy, TTI, against the collocated solver" begin
+    cvpart(3) && @testset "staggered SBP 2/1 in 3D (sbp = :staggered): energy, TTI, against the collocated solver" begin
         topo3(x, y) = 0.8 * exp(-(x^2 + (y - 0.5)^2) / (2 * 2.0^2))
         moho3(x, y) = -4.0 + 0.5 * sin(2π * x / 10) * cos(2π * y / 12)
         function model3(mesh, kind)
@@ -1537,7 +1537,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "MomentTensorSource, ForceSource and TeleseismicWave" simulate(m; sbp=:staggered, tmax=0.1, verbose=false,
                                                                                    sources=PlaneWave(:p; depth=10.0, length=20.0))
     end
-    cvpart(2) && @testset "staggered SBP 2/1 in 3D: teleseismic waves (TF/SF injection)" begin
+    cvpart(3) && @testset "staggered SBP 2/1 in 3D: teleseismic waves (TF/SF injection)" begin
         # the windows of the scratch fields: the indices of the grid on the nodes 2:4 × 3:6 × 4:8; others are an error (also
         # those that land inside the storage)
         tw3 = SW.tfs_window(collect(1.0:60.0), zeros(10, 10, 10), ((2, 3, 4), (4, 6, 8)), (3, 4, 5))
@@ -1745,7 +1745,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         ekw = (; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=0.05, verbose=false, check_resolution=false)
         @test_throws "one TeleseismicWave" simulate(m; ekw..., sources=[w45, w45])
     end
-    cvpart(2) && @testset "staggered SBP 2/1: snapshot planes (netCDF)" begin
+    cvpart(3) && @testset "staggered SBP 2/1: snapshot planes (netCDF)" begin
         # 3D: the free surface against the wavefield at the top nodes, a horizontal plane through the hill (zero and NaN above
         # it), the displacement against that of stations on the same nodes (the plane after step n: u(tₙ₊₁)), the peaks
         topos(x, y) = 1.0 * exp(-(x^2 + y^2) / 10)
