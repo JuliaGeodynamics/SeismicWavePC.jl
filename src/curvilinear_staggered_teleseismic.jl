@@ -151,16 +151,23 @@ tfs_sources!(backend, TS, As, tabs, flips, S, τ, χs) = foreach_item!(backend, 
 # ------------------------------------------------------------------ 3D
 # The same source terms on the 3D grid. Kinds of unknowns t = (tx, ty, tz) (1: between two nodes): vx (0, 1, 1), vy (1, 0, 1),
 # vz (1, 1, 0), cells (1, 1, 1), σyz (1, 0, 0), σxz (0, 1, 0), σxy (0, 0, 1); χ = 1 for i1 ≤ i ≤ i2 - tx, j1 ≤ j ≤ j2 - ty,
-# k ≥ kB. The terms live within ±TFS_W nodes of the box boundary, in five node regions that do not overlap (`R`: the sides in
-# x down to the bottom region, the sides in y between them, the bottom region). Strips of scratch fields as in 2D would cost
-# as much memory as the solution; instead each region gets windows (`TFWindow`) of the scratch fields on the nodes within
-# TFS_H of it (B): the incoming field is set on B, the updates run on the nodes within TFS_H - 1 (K: every stage of an update
-# reads the next nodes, and the TTI stress update has four stages), so they are exact in the region itself, where they are
-# added to the fields. The regions take their turns on the same storage: the scratch memory is that of the largest window.
+# k ≥ kB. The terms (they reach 2 nodes) are computed within ±TFS_R nodes of the box boundary, in five node regions that do
+# not overlap (`R`: the sides in x down to the bottom region, the sides in y between them, the bottom region); the model is
+# checked within ±TFS_W, as in 2D. Strips of scratch fields as in 2D would cost as much memory as the solution; instead each
+# region gets windows (`TFWindow`) of the scratch fields on the nodes within TFS_H of it (B): the incoming field is set on B
+# (zero further than TFS_S from the box boundary), the updates run on the nodes within TFS_H - 1 (K: every stage of an update
+# reads the next nodes), so they are exact in the region itself, where they are added to the fields. The regions take their
+# turns on the same storage: the scratch memory is that of the largest window.
 # `scratch = :full`: one window of the whole grid for all regions (the strips of 2D; a check of the windows).
 
-"Nodes around a region whose incoming field its source terms need (the reach of the TTI stress update, 3, and one)."
-const TFS_H = 4
+"Half-width of the regions (3D, nodes) around the box boundary in which the source terms are computed (they reach 2)."
+const TFS_R = 3
+"Nodes around a region whose incoming field its source terms need (with random numbers in the stage arrays of the scratch,
+rows not flat and TTI: exact with 3, not with 2)."
+const TFS_H = 3
+"The incoming field (3D) is set on the nodes within this distance of the box boundary (zero further away): those that reach
+the other side."
+const TFS_S = 3
 
 """
     TFWindow(parent, lo, ext, dims)
@@ -209,7 +216,7 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     (; nx, ny, nz, gx, gy, Zm, rows, F, dev, z) = ops
     length(w.box) == 5 || error("TeleseismicWave: box needs 5 values in 3D")
     scratch in (:strips, :full) || error("TeleseismicWave: scratch = :strips or :full")
-    W, H = TFS_W, TFS_H
+    W, H, Wr = TFS_W, TFS_H, TFS_R
     # the box in nodes: columns with x in [xmin, xmax] and y in [ymin, ymax], the row nearest to zmin (`tf_background`)
     cols(g, a, b) = (something(findfirst(>=(1e3a - 1e-6), g), length(g) + 1), something(findlast(<=(1e3b + 1e-6), g), 0))
     (i1, i2), (j1, j2) = cols(gx, w.box[1], w.box[2]), cols(gy, w.box[3], w.box[4])
@@ -225,11 +232,12 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
     kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
     (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 3, false, gx, gy, dt, nt, tbeg, stf, FT)
-    # the regions (first and last node)
-    R = (((i1 - W, j1 - W, kB + W + 1), (i1 + W, j2 + W, nz)), ((i2 - W, j1 - W, kB + W + 1), (i2 + W, j2 + W, nz)),
-         ((i1 + W + 1, j1 - W, kB + W + 1), (i2 - W - 1, j1 + W, nz)), ((i1 + W + 1, j2 - W, kB + W + 1), (i2 - W - 1, j2 + W, nz)),
-         ((i1 - W, j1 - W, kB - W), (i2 + W, j2 + W, kB + W)))
-    inR(I) = any(r -> all(r[1] .<= I .<= r[2]), R)
+    # the regions of half-width w (first and last node): the source terms in those of Wr, the checks of the model in those of W
+    regions(w) = (((i1 - w, j1 - w, kB + w + 1), (i1 + w, j2 + w, nz)), ((i2 - w, j1 - w, kB + w + 1), (i2 + w, j2 + w, nz)),
+                  ((i1 + w + 1, j1 - w, kB + w + 1), (i2 - w - 1, j1 + w, nz)), ((i1 + w + 1, j2 - w, kB + w + 1), (i2 - w - 1, j2 + w, nz)),
+                  ((i1 - w, j1 - w, kB - w), (i2 + w, j2 + w, kB + w)))
+    R, Rv = regions(Wr), regions(W)
+    inR(I) = any(r -> all(r[1] .<= I .<= r[2]), Rv)
     # the model in the regions: the layered background (elastic, solid, flat surface), per plane of nodes in y
     for j in j1-W:j2+W
         _, mat, elastic = tfs_columns(model, i1-W:i2+W, j:j, 3, density_unit)
@@ -305,9 +313,9 @@ Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, τ, χ
     (; oxi, oxf, oyi, oyf, box) = P
     tx, ty, tz = P.t
     (i <= length(oxi) && j <= length(oyi) && k <= size(Dp, 3) - tz) || return nothing
-    # (only the nodes within TFS_H of the box boundary reach the other side: zero further away)
+    # (only the nodes within TFS_S of the box boundary reach the other side: zero further away)
     inbox(h) = (box[1] + h <= i <= box[2] - h) & (box[3] + h <= j <= box[4] - h) & (k >= box[5] + h)
-    if (inbox(0) == χs) & inbox(-TFS_H) & !inbox(TFS_H)
+    if (inbox(0) == χs) & inbox(-TFS_S) & !inbox(TFS_S)
         zd = zero(τ[2])
         for c in k:k+tz, b in j:j+ty, a in i:i+tx
             zd += @inbounds Dp[a, b, c]

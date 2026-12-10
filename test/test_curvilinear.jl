@@ -1417,8 +1417,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # the source terms against their definition (as in 2D): on zero fields, χ_t D[(1 - χ) f] - (1 - χ_t) D[χ f], D the
         # update on the full grid; with the windows of the scratch fields (`:strips`) and one window of the whole grid
         # (`:full`). Isotropic with a hill and an interface row (P), TTI layers with an azimuth (SV), SH with the box bottom on
-        # the interface row; oblique backazimuths. (Windows of 2 nodes around the regions instead of TFS_H = 4: errors of up
-        # to 3e-6 in the TTI stress update.) The scratch fields are zero after.
+        # the interface row; oblique backazimuths; rows not flat under a flat surface (iso P, TTI SV) with random numbers in the
+        # stage arrays of the scratch first (what the updates of a region do not recompute then shows: TFS_H = 2 instead of 3
+        # gives errors of 3e5 of the peak in the TTI stress update). The scratch fields are zero after; a second call gives the same.
         hl(x, y) = (r = hypot(x, y); r < 2 ? 0.6 * cos(π * r / 4)^2 : 0.0)
         sm = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [hl, (x, y) -> -3.0]; dz=0.5, bottom=-11, sbp=:staggered)
         sl = sm.z.val .< -3.0 - 1e-9
@@ -1428,9 +1429,20 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         kd = (Vx=(0, 1, 1), Vy=(1, 0, 1), Vz=(1, 1, 0), Sxx=(1, 1, 1), Syy=(1, 1, 1), Szz=(1, 1, 1), Syz=(1, 0, 0), Sxz=(0, 1, 0), Sxy=(0, 0, 1))
         tw(kind, ang, baz, zb) = TeleseismicWave(kind; angle=ang, box=(-5.0, 5.0, -5.0, 5.0, zb), backazimuth=baz, t0=1.0, trise=1.0)
         vs, ss = (:Vx, :Vy, :Vz), (:Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
-        for (f, w, scratches) in ((sb, tw(:p, 30.0, 240.0, -6.0), (:strips, :full)), (sth, tw(:sv, 20.0, 130.0, -6.0), (:strips,)),
-                                  (sb, tw(:sh, 25.0, 20.0, -3.0), (:strips,)))
-            mo = addfield(sm, f)
+        m0 = curvilinear_mesh(range(-10, 10, length=41), range(-9, 9, length=46), [(x, y) -> 0.0]; dz=0.5, bottom=-11, sbp=:staggered)
+        Zn = [m0.z.val[i, j, k] + 0.1 * sinpi((k - 1) / (size(m0.z.val, 3) - 1)) * sin(2π * m0.x.val[i, j, k] / 3.7 + 0.3) *
+              cos(2π * m0.y.val[i, j, k] / 4.3) for i in axes(m0.z.val, 1), j in axes(m0.z.val, 2), k in axes(m0.z.val, 3)]
+        on = ones(size(Zn))
+        iso = (; rho=2600.0 .* on, vp=5.5 .* on, vs=3.2 .* on)
+        nfl = (CartData(m0.x.val, m0.y.val, Zn, iso), CartData(m0.x.val, m0.y.val, Zn, merge(iso, (; epsilon=0.2 .* on, delta=0.1 .* on,
+                                                                                            gamma=0.1 .* on, tilt=30.0 .* on, azimuth=20.0 .* on))))
+        twn(kind, ang, baz) = TeleseismicWave(kind; angle=ang, box=(-4.5, 5.0, -4.2, 4.6, -6.0), backazimuth=baz, t0=1.0, trise=1.0)
+        rng = SW.Random.Xoshiro(3)
+        tfs_stage_arrays(TS) = unique(objectid, [getfield(p.Fi, k).parent for p in TS.parts for k in keys(p.Fi) if !(k in (vs..., ss...))])
+        for (mo, w, scratches, poison) in ((addfield(sm, sb), tw(:p, 30.0, 240.0, -6.0), (:strips, :full), false),
+                                           (addfield(sm, sth), tw(:sv, 20.0, 130.0, -6.0), (:strips,), false),
+                                           (addfield(sm, sb), tw(:sh, 25.0, 20.0, -3.0), (:strips,), false),
+                                           (nfl[1], twn(:p, 30.0, 240.0), (:strips,), true), (nfl[2], twn(:sv, 20.0, 130.0), (:strips,), true))
             O = SW.ssbp3_operators(mo)
             (; nx, ny, nz, gx, gy, Zm) = O
             dt, t = 0.01, 2.5
@@ -1456,12 +1468,17 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                 end
                 for TS in TSs
                     foreach(A -> fill!(A, 0), (O.vel..., O.str...))
+                    poison && foreach(P -> P .= 1e3 .* randn(rng, length(P)), tfs_stage_arrays(TS))
                     tfs(SW.KernelAbstractions.CPU(), TS, t, dt)
                     for (q, nm) in enumerate(dst)
                         e = χ[nm] .* D[1][q] .- .!χ[nm] .* D[2][q]
                         @test maximum(abs, getfield(O.F, nm) - e) <= 1e-12 * maximum(abs, e)
                     end
                     @test all(nm -> iszero(getfield(O.F, nm)), src) && all(nm -> iszero(getfield(TS.parts[1].Fi, nm).parent), (vs..., ss...))
+                    r1 = map(nm -> copy(getfield(O.F, nm)), dst)
+                    foreach(A -> fill!(A, 0), (O.vel..., O.str...))
+                    tfs(SW.KernelAbstractions.CPU(), TS, t, dt)
+                    @test map(nm -> getfield(O.F, nm), dst) == r1
                 end
             end
         end
