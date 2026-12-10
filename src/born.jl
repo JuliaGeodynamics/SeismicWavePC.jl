@@ -43,9 +43,13 @@ Base.:<=(a::Tan, b::Tan) = a.v <= b.v
 Base.isfinite(a::Tan) = isfinite(a.v) && isfinite(a.d)
 @inline Base.sqrt(a::Tan) = (r = sqrt(a.v); Tan(r, ifelse(r > 0, a.d / 2r, zero(r))))     # 0 at 0 (air)
 @inline Base.sincos(a::Tan) = ((s, c) = sincos(a.v); (Tan(s, c * a.d), Tan(c, -s * a.d)))         # (TTI: the tilt)
+@inline Base.sin(a::Tan) = Tan(sin(a.v), cos(a.v) * a.d)
+@inline Base.cos(a::Tan) = Tan(cos(a.v), -sin(a.v) * a.d)
 value(x::Tan) = x.v
 value(x::Real) = x
 tangent(x::Tan) = x.d
+"The dispersion factor with the tangent of τ (Born: the node moduli of the staggered solvers)."
+visco_chi(ts, tau::Tan, f) = Tan(visco_chi(ts, tau.v, f), visco_dchi(ts, tau.v, f) * tau.d)
 
 """
 Constants without their (zero) tangents: coefficients, time step, sponge, PML profiles and source amplitudes enter the kernels

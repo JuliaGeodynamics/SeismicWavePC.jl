@@ -97,18 +97,36 @@ end
 end
 
 """
+The impedance terms of a 2D SH grid: the sides with the SH speed of horizontal propagation (`:vh`, C66), the bottom with vs
+(`:vs`); `add(:ay, v, I, f)` for every term `ay[I] += f(v[I])` (as `ss_impedance2d`).
+"""
+function ss_impedance_sh(add, part, gx, Zm, Wv)
+    nx, nz = size(Zm)
+    for k in 1:nz, i in ss_ends(part, 1, nx)              # (the sides of the mesh among the local ends)
+        ds = ((k > 1 ? Zm[i, k] - Zm[i, k-1] : 0.0) + (k < nz ? Zm[i, k+1] - Zm[i, k] : 0.0)) / 2
+        add(:ay, :vh, (i, k), v -> v * ds / Wv[i, k])
+    end
+    seg(i) = hypot(gx[i+1] - gx[i], Zm[i+1, 1] - Zm[i, 1])
+    for i in 1:nx
+        add(:ay, :vs, (i, 1), v -> v * ((i > 1 ? seg(i - 1) : 0.0) + (i < nx ? seg(i) : 0.0)) / 2 / Wv[i, 1])
+    end
+    return nothing
+end
+
+"""
     ops = ssbp_sh_operators(model; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05, par=nothing)
 
 The staggered SBP 2/1 discretisation of 2D SH on a curvilinear model (`simulate_ssbp`): fields, kernels and layout (MPI,
 `par`: on the window of this process, as `ssbp_operators`).
 """
 function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
-                           density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing) where {FT}
+                           density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
-    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, d1, Jc, Wv, nodemed, part) =
-        ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par)
+    S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm, tilted)
+    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, d1, Jc, Wv, nodemed, part) = S2
+    E = eltype(dn(1))                                         # (the node moduli: Float64, or Tan (Born))
     # the metric: (c, v) points (σxy), (v, c) points (σyz)
     xξ = diff(gx)
     zη(i, k) = d1(q -> Zm[i, q], k, nz)
@@ -134,18 +152,11 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     m66, m44 = xyp(8; harm=true), yzp(7)
     iMy = 1 ./ (node(1) .* Wv)
     # impedance: the sides with the SH speed of horizontal propagation (C66), the bottom with vs
-    ay = zeros(nx, nz)
+    ay = zeros(E, nx, nz)
     if absorber !== :none
         vs = node(3)
-        vh = vs .* sqrt.(node(8) ./ max.(node(7), eps()))
-        for k in 1:nz, i in ss_ends(part, 1, nx)              # (the sides of the mesh among the local ends)
-            ds = ((k > 1 ? Zm[i, k] - Zm[i, k-1] : 0.0) + (k < nz ? Zm[i, k+1] - Zm[i, k] : 0.0)) / 2
-            ay[i, k] += vh[i, k] * ds / Wv[i, k]
-        end
-        seg(i) = hypot(gx[i+1] - gx[i], Zm[i+1, 1] - Zm[i, 1])
-        for i in 1:nx
-            ay[i, 1] += vs[i, 1] * ((i > 1 ? seg(i - 1) : 0.0) + (i < nx ? seg(i) : 0.0)) / 2 / Wv[i, 1]
-        end
+        Spd = (; vh=vs .* sqrt.(node(8) ./ max.(node(7), eps())), vs)
+        ss_impedance_sh((a, v, I, f) -> (ay[I...] += f(getfield(Spd, v)[I...]); nothing), part, gx, Zm, Wv)
     end
     att(A) = attenuation ? loc(A) : nothing
     metric = (; Axy=loc(Axy), Bxy=loc(Bxy), Cyz=loc(Cyz))
@@ -158,7 +169,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
         J2 = Jc ./ 2
         # a point whose cells all have no tilt coupling (sin θ cos θ (C44 - C66) = 0, e.g. no tilt) takes the modulus of the
         # VTI form: there the cross terms vanish, any C̄ ≥ 0 keeps the energy form, and tilt = 0 is the VTI scheme exactly
-        coupled = @. sin(θc) * cos(θc) * (m4c - m6c) != 0
+        coupled = @. value(sin(θc) * cos(θc) * (m4c - m6c)) != 0            # (Born: at the background)
         cxy(i, k) = max(k - 1, 1):min(k, nz - 1)
         cyz(i) = max(i - 1, 1):min(i, nx - 1)
         vxy(i, k) = !any(coupled[i, b] for b in cxy(i, k))
@@ -197,6 +208,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     return merge((; N=2, gax=(gxg,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
             ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
+            host=(; S2, Wxy, Wyz, absorber),
             momentum!, stress!, iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, xymean), ss_layout(part))
 end
 

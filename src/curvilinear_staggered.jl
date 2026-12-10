@@ -91,6 +91,27 @@ end
 "The shear modulus at a node between the moduli `a` below and `b` above (interface rows), weighted with the areas (volumes)
 `wa`, `wb` of the cells there: the harmonic mean (zero if either side is a fluid)."
 ss_hmean(a, b, wa, wb) = a == b ? a : (a <= 0 || b <= 0) ? zero(a) : (wa + wb) / (wa / a + wb / b)
+"∂h/∂a, ∂h/∂b of `ss_hmean` (the transpose of its tangent: gradients)."
+function ss_hmean_partials(a, b, wa, wb)
+    (a <= 0 || b <= 0) && return (zero(a), zero(a))
+    h = ss_hmean(a, b, wa, wb)
+    return wa / a^2 * h^2 / (wa + wb), wb / b^2 * h^2 / (wa + wb)
+end
+
+"""
+The node fields `(ρ, vp, vs, Qp, Qs, ε, δ, γ, θ[, φ])` (SI, angles in rad) with the perturbation `δm` of the model (Born) as
+tangents (`cols(δm)`: its fields on the nodes of this process, in the units of the model; missing fields: no perturbation);
+`δm === nothing`: the fields themselves.
+"""
+ss_tangents(nodes, ::Nothing, cols, density_unit, sz) = nodes
+function ss_tangents(nodes, δm, cols, density_unit, sz)
+    f = cols(δm)
+    names = (:rho, :vp, :vs, :Qp, :Qs, :epsilon, :delta, :gamma, :tilt, :azimuth)
+    scale = ss_units(density_unit)
+    return ntuple(q -> Tan.(nodes[q], haskey(f, names[q]) ? scale[q] .* Float64.(f[names[q]]) : zeros(sz)), length(nodes))
+end
+"The units of the node fields of `ss_tangents` per unit of the model fields (gradients: the chain rule back to the model)."
+ss_units(density_unit) = (density_unit === :g_cm3 ? 1e3 : 1.0, 1e3, 1e3, 1.0, 1.0, 1.0, 1.0, 1.0, π / 180, π / 180)
 
 # ------------------------------------------------------------------ kernels (one point (i, k) of the vertex range nx × nz)
 
@@ -303,17 +324,17 @@ end
     s11, s22, s12 = σ
     l, m = g
     d = 4m * (l + m)
-    return iszero(m) ? ((s11 + s22) / 4l, (s11 + s22) / 4l, m) : (((l + 2m) * s11 - l * s22) / d, ((l + 2m) * s22 - l * s11) / d, s12 / (2m))
+    return iszero(value(m)) ? ((s11 + s22) / 4l, (s11 + s22) / 4l, m) : (((l + 2m) * s11 - l * s22) / d, ((l + 2m) * s22 - l * s11) / d, s12 / (2m))
 end
 "3D: (xx, yy, zz, yz, xz, xy) from λ, μ of the cells."
 @inline function ss_strain_3d(σ, g)
     l, m = g
     tr = (σ[1] + σ[2] + σ[3]) * l / (3l + 2m)
     ef = (σ[1] + σ[2] + σ[3]) / 9l
-    return iszero(m) ? (ef, ef, ef, m, m, m) : ((σ[1] - tr) / 2m, (σ[2] - tr) / 2m, (σ[3] - tr) / 2m, σ[4] / 2m, σ[5] / 2m, σ[6] / 2m)
+    return iszero(value(m)) ? (ef, ef, ef, m, m, m) : ((σ[1] - tr) / 2m, (σ[2] - tr) / 2m, (σ[3] - tr) / 2m, σ[4] / 2m, σ[5] / 2m, σ[6] / 2m)
 end
 "SH: εyz = σyz/(2 C44), εxy = σxy/(2 C66)."
-@inline ss_strain_sh(σ, g) = (iszero(g[1]) ? g[1] : σ[1] / (2g[1]), iszero(g[2]) ? g[2] : σ[2] / (2g[2]))
+@inline ss_strain_sh(σ, g) = (iszero(value(g[1])) ? g[1] : σ[1] / (2g[1]), iszero(value(g[2])) ? g[2] : σ[2] / (2g[2]))
 
 # The wavefield at the nodes (callbacks, ParaView snapshots, `result.wavefield`): one `CartData` built at the setup and
 # refilled at every frame (the host copies of the velocities, then the node values), without allocations.
@@ -322,7 +343,7 @@ The value of the staggered component `A` (kind `t`: per axis whether its points 
 Float64: along each such axis the mean of the two points around the node, linear extrapolation at the ends (the last axis
 outermost).
 """
-@inline ss_node0(A, t, I) = @inbounds Float64(A[I...])
+@inline ss_node0(A, t, I) = @inbounds Float64(value(A[I...]))
 @inline ss_node1(A, t, I) = ss_node_axis(ss_node0, A, t, I, 1)
 @inline ss_node2(A, t, I) = ss_node_axis(ss_node1, A, t, I, 2)
 @inline ss_node3(A, t, I) = ss_node_axis(ss_node2, A, t, I, 3)
@@ -421,8 +442,10 @@ function ssbp_time_step(vel, str, stress!, momentum!, backend, ::Type{FT}, X=not
     return 0.9 * 2 / sqrt(λ)
 end
 "Σ |A|² over the fields `A` (MPI: their own unknowns on all processes)."
-ss_norm2(A, ::Nothing) = sum(V -> sum(abs2, V), A)
-ss_norm2(A, X) = cv_sum(X.par, sum(V -> sum(abs2, ss_owned(V, X.ownr)), A))
+ss_norm2(A, ::Nothing) = sum(V -> ss_sum2(V), A)
+ss_norm2(A, X) = cv_sum(X.par, sum(V -> ss_sum2(ss_owned(V, X.ownr)), A))
+# (Born, `Tan`: of the values, summed as in a simulation, so that the time step is the same; curvilinear_staggered_adjoint.jl)
+ss_sum2(V) = sum(abs2, V)
 "A number in [-½, ½) from the field `c` and the global index `I`: the same on every process."
 ss_noise(c, I) = (hash((c, I)) >>> 11) * 2.0^-53 - 0.5
 
@@ -590,7 +613,8 @@ end
 "The setup of `simulate_ssbp` (same keywords): the operators, the sources and stations, the outputs; `P` for `ssbp_steps!`."
 function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, nproc=1, dt, nt, tmax, sources, stations, stf, tbeg,
                     absorber, na, fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback,
-                    snapshots, checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump) where {FT}
+                    snapshots, checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump, δm=nothing,
+                    tilted=false) where {FT}
     srcs = sources isa AbstractVector ? sources : [sources]
     all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
@@ -602,7 +626,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     par = cv_mpi(nproc, dims - 1)
     me = par === nothing ? 0 : par.me
     verbose = verbose && me == 0
-    kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump, par)
+    kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump, par, δm, tilted)
     O = dims == 3 ? ssbp3_operators(model; kw...) : wave === :sh ? ssbp_sh_operators(model; kw...) : ssbp_operators(model; kw...)
     (; N, gax, Zm, F, vel, str, momentum!, stress!, off, gsz, ownr) = O
     sz = size(Zm)                                    # (the local nodes; global: gsz)
@@ -661,7 +685,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     moments = MomentTensorSource[s for s in srcs if s isa MomentTensorSource]
     "the source entries: field q, linear index, amplitude (weight × 1/mass or 1/W × the source component), source (MPI: the own ones)"
     function source_table(list, kinds, amp)
-        tab = (q=Int32[], L=Int32[], a=Float64[], n=Int32[])
+        tab = (q=Int32[], L=Int32[], a=eltype(O.iM[1])[], n=Int32[])          # (Born: a carries the tangent of 1/M)
         for (n, s) in enumerate(list)
             ownr === nothing || within(horizontal(s), 1) || continue
             p = locate(s)
@@ -792,15 +816,18 @@ function ssbp_progress(P, it)
 end
 "The seismograms (and the wavefield) at the end of the time steps."
 function ssbp_finish(P)
-    (; nrec, nv, ns) = P
     KernelAbstractions.synchronize(P.backend)
     P.movie === nothing || movie_paraview(P.movie)
     P.planes === nothing || write_peaks(P.planes.list, P.planes.quantities, P.planes.mode, 1.0, P.planes.parallel, P.planes.me)
     P.verbose && @printf("  finished in %.2f s\n", time() - P.wall)
-    traces = ss_all_traces(Float64.(Array(P.rec)), P)
+    return ssbp_seismograms(P, P.wavefield ? ssbp_wavefield_copy(P.WF, P.X) : nothing)
+end
+"The seismograms of the stations (`part`: of `Tan` numbers, their `value` or `tangent`; Born) and the wavefield `wf`."
+function ssbp_seismograms(P, wf, part=identity)
+    (; nrec, nv, ns) = P
+    traces = ss_all_traces(Float64.(part.(Array(P.rec))), P)
     return Seismograms(collect(P.tbeg .+ (0:nrec-1) .* (P.record_every * P.dt)), traces[:, 1:nv, :], traces[:, nv+1:2nv, :],
-                       traces[:, 2nv+1:2nv+ns, :], traces[:, 2nv+ns+1:2nv+2ns, :], collect(P.stations), P.vnames, P.snames,
-                       P.wavefield ? ssbp_wavefield_copy(P.WF, P.X) : nothing)
+                       traces[:, 2nv+1:2nv+ns, :], traces[:, 2nv+ns+1:2nv+2ns, :], collect(P.stations), P.vnames, P.snames, wf)
 end
 "The seismograms of all stations from those of this process `tr` (MPI: on every process)."
 ss_all_traces(tr, P) = P.par === nothing ? tr : (A = zeros(size(tr, 1), size(tr, 2), length(P.stations)); A[:, :, P.ownst] .= tr;
@@ -812,7 +839,7 @@ either side of every node (`dn(q)`, `up(q)`, q as in `moduli`) and its means on 
 and the dual areas `Wv` of the nodes. With MPI (`par`) those of the window of this process (`ss_part`; `gxg`: the global
 node coordinates).
 """
-function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=nothing)
+function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=nothing, δm=nothing, tilted=false)
     # the mesh: nodes = the vertices of the staggered grid
     if model isa CartData
         X3 = model.x.val
@@ -842,8 +869,9 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     # anisotropy: Thomsen ε, δ, γ (VTI) and the tilt θ of the symmetry axis in the x-z plane (TTI)
     haskey(f, :azimuth) && error("2D: the symmetry axis tilts in the x-z plane; give a signed `tilt` (positive towards +x), no `azimuth`")
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(nx, nz)
-    # (zero tilt: the VTI kernels, the same scheme; with MPI the same kernels on all processes)
-    tti = cv_max(par, Int(haskey(f, :tilt) && any(!iszero, f.tilt))) == 1
+    # (zero tilt: the VTI kernels, the same scheme; with MPI the same kernels on all processes; `tilted`: the TTI kernels
+    # whenever the model has a field `tilt`, for the derivatives with respect to it)
+    tti = cv_max(par, Int(haskey(f, :tilt) && (tilted || any(!iszero, f.tilt)))) == 1
     εn, δn, γn = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
     θn = haskey(f, :tilt) ? deg2rad.(Float64.(f.tilt)) : zeros(nx, nz)
     ts = relaxation_times(fq_min, fq_max)
@@ -860,11 +888,13 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     # (unrelaxed at fq_ref, as curvilinear.jl) 1 ρ, 2 vp, 3 vs, 4 wx, 5 wz, 6 s13, 7 C55, 8 C66, 9 τp, 10 τs, 11 the horizontal
     # qP speed, 12 θ
     function moduli(ρ, vp, vs, qp, qs, ε, δ, γ, θ)
-        tp, tsv = NM * zeta / qp, vs == 0 ? 0.0 : NM * zeta / qs
+        tp = NM * zeta / qp
+        tsv = iszero(value(vs)) ? zero(tp) : NM * zeta / qs
         V = vti_moduli(ρ, vp, vs, ε, δ, γ, visco_chi(ts, tp, fq_ref), visco_chi(ts, tsv, fq_ref))
         return (ρ, vp, vs, V..., tp, tsv, vp * sqrt(1 + 2ε), θ)
     end
-    nodes = (ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn)
+    # (Born: the node fields carry the perturbation δm as tangents, `ss_tangents`; everything below is generic in their type)
+    nodes = ss_tangents((ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn), δm, f -> model_columns(f, part.win[1], 1:1, 2)[2], density_unit, (nx, nz))
     MD = moduli.(map(A -> sides(A)[1], nodes)...)
     MU = moduli.(map(A -> sides(A)[2], nodes)...)
     dn(q) = getindex.(MD, q)
@@ -901,6 +931,33 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
 end
 
 """
+The impedance terms of a 2D P-SV grid (sides and bottom; normal ≈ horizontal at the sides (exact: vertical columns), vertical
+at the bottom): a = v ds / W, the normal speed (sides: horizontal qP) for the normal component, vs for the tangential one,
+half a cell inside. `add(a, v, I, f)` for every term `a[I] += f(v[I])`: a = :ax or :az, v the speed (:vhx, :vsx at the vx
+points, :vpz, :vsz at the vz points), f linear (the gradient: the same terms backwards).
+"""
+function ss_impedance2d(add, part, gx, Zm, Wx, Wz)
+    nx, nz = size(Zm)
+    xs = ss_ends(part, 1, nx)                       # (the sides of the mesh among the local ends)
+    for c in 1:nz-1, i in xs
+        add(:ax, :vhx, (i, c), v -> v * (Zm[i, c+1] - Zm[i, c]) / Wx[i, c])
+    end
+    for k in 1:nz, ig in xs
+        i = min(ig, nx - 1)
+        ds = ((k > 1 ? Zm[ig, k] - Zm[ig, k-1] : 0.0) + (k < nz ? Zm[ig, k+1] - Zm[ig, k] : 0.0)) / 2
+        add(:az, :vsz, (i, k), v -> v * ds / Wz[i, k])
+    end
+    seg(i) = hypot(gx[i+1] - gx[i], Zm[i+1, 1] - Zm[i, 1])
+    for i in 1:nx-1
+        add(:az, :vpz, (i, 1), v -> v * seg(i) / Wz[i, 1])
+    end
+    for i in 1:nx
+        add(:ax, :vsx, (i, 1), v -> v * ((i > 1 ? seg(i - 1) : 0.0) + (i < nx ? seg(i) : 0.0)) / 2 / Wx[i, 1])
+    end
+    return nothing
+end
+
+"""
     ops = ssbp_operators(model; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05, par=nothing)
 
 The staggered SBP 2/1 discretisation of a 2D curvilinear model (`simulate_ssbp`): the fields `F`, the coefficients of the
@@ -908,12 +965,13 @@ kernels, `momentum!(dt, damp)` (v += dt M⁻¹(-𝔅ᵀ W σ)), `stress!(vc, dt)
 (`par`: `cv_mpi`) on the window of this process (`ss_part`; the updates on its own nodes).
 """
 function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
-                        density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing) where {FT}
+                        density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
-    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv, Jc, adj, Wv, nodemed, part) =
-        ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par)
+    S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm, tilted)
+    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv, Jc, adj, Wv, nodemed, part) = S2
+    E = eltype(dn(1))                                         # (the node moduli: Float64, or Tan (Born))
     Wx = [sum(Jc[a, c] for a in max(i - 1, 1):min(i, nx - 1)) / 2 for i in 1:nx, c in 1:nz-1]
     Wz = [sum(Jc[c, b] for b in max(k - 1, 1):min(k, nz - 1)) / 2 for c in 1:nx-1, k in 1:nz]
     # C55 at the vertices: at an interface row the harmonic mean of both sides, weighted with the areas of the cells below and
@@ -927,25 +985,10 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     # impedance at the sides and the bottom (normal ≈ horizontal at the sides (exact: vertical columns), vertical at the
     # bottom): a = v ds / W (the normal speed (sides: horizontal qP) for the normal component, vs for the tangential one, half
     # a cell inside)
-    ax, az = zeros(nx, nz - 1), zeros(nx - 1, nz)
+    ax, az = zeros(E, nx, nz - 1), zeros(E, nx - 1, nz)
     if absorber !== :none
-        vpx, vhx, vsx, vpz, vsz = xptv(2), xptv(11), xptv(3), zptv(2), zptv(3)
-        xs = ss_ends(part, 1, nx)                       # (the sides of the mesh among the local ends)
-        for c in 1:nz-1, i in xs
-            ax[i, c] += vhx[i, c] * (Zm[i, c+1] - Zm[i, c]) / Wx[i, c]
-        end
-        for k in 1:nz, ig in xs
-            i = min(ig, nx - 1)
-            ds = ((k > 1 ? Zm[ig, k] - Zm[ig, k-1] : 0.0) + (k < nz ? Zm[ig, k+1] - Zm[ig, k] : 0.0)) / 2
-            az[i, k] += vsz[i, k] * ds / Wz[i, k]
-        end
-        seg(i) = hypot(gx[i+1] - gx[i], Zm[i+1, 1] - Zm[i, 1])
-        for i in 1:nx-1
-            az[i, 1] += vpz[i, 1] * seg(i) / Wz[i, 1]
-        end
-        for i in 1:nx
-            ax[i, 1] += vsx[i, 1] * ((i > 1 ? seg(i - 1) : 0.0) + (i < nx ? seg(i) : 0.0)) / 2 / Wx[i, 1]
-        end
+        Imp, Spd = (; ax, az), (; vhx=xptv(11), vsx=xptv(3), vpz=zptv(2), vsz=zptv(3))
+        ss_impedance2d((a, v, I, f) -> (getfield(Imp, a)[I...] += f(getfield(Spd, v)[I...]); nothing), part, gx, Zm, Wx, Wz)
     end
     iMx, iMz = 1 ./ (ρx .* Wx), 1 ./ (ρz .* Wz)
     wxc, wzc, s13c, mu55c = cellv(4), cellv(5), cellv(6), cellv(7)
@@ -966,7 +1009,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
         θc = cellv(12)
         K = [ss_tti2(sincos(θc[I])..., wxc[I], wzc[I], s13c[I], mu55c[I], 0.0, 0.0, 1.0) for I in CartesianIndices(θc)]
         Kp, Ks = [k[1][3] for k in K], [k[2][3] for k in K]
-        coupled = [any(!iszero, (P[1], P[2], S[1], S[2])) for (P, S) in K]
+        coupled = [any(x -> !iszero(value(x)), (P[1], P[2], S[1], S[2])) for (P, S) in K]     # (Born: at the background)
         vti_form(i, k) = !any(coupled[a, b] for (a, b) in adj(i, k))
         J4 = Jc ./ 4
         C55 = [vti_form(i, k) ? muv[i, k] : sum(J4[a, b] * (Kp[a, b] + Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k]
@@ -1000,7 +1043,9 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     layout = (; N=2, gax=(gxg,), velk=((false, true), (true, false)), strk=(tc, tc, tv), fcol=(1, 3), iM=(iMx, iMz), mcol=(1, 3, 5),
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
               snames=(:xx, :zz, :xz), ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
+    # (`host`: what the gradients need of the setup, `ssbp_coefficients_adjoint`)
     return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, iMx, iMz, Jc, Wv,
+                          host=(; S2, Wx, Wz, absorber),
                           nd, divrot, nodemed, dev, loc, z), ss_layout(part))
 end
 

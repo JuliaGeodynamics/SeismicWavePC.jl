@@ -239,6 +239,53 @@ end
 # ------------------------------------------------------------------ the operators
 
 """
+The impedance terms of a 3D grid at the sides (vertical faces) and the bottom: a = speed × face area / W. `add(a, v, I, f)` for
+every term `a[I] += f(v[I])`: a = :ax, :ay, :az, v the speed (x-sides: normal qP `:vh_x`, SH (C66) `:vsh_y`, S `:vs_z`; y-sides
+`:vsh_x`, `:vh_y`, `:vs_z`; bottom: S `:vs_x`, `:vs_y`, vertical P `:vp_z`), f linear (the gradient: the same terms backwards).
+"""
+function ss_impedance3d(add, part, gx, gy, Zm, WVx, WVy, WVz)
+    nx, ny, nz = size(Zm)
+    xξc, yψc = diff(gx), diff(gy)
+    dl(g, p) = ((p > 1 ? g[p] - g[p-1] : 0.0) + (p < length(g) ? g[p+1] - g[p] : 0.0)) / 2       # dual length at node p
+    dzc(i, j, k) = Zm[i, j, k+1] - Zm[i, j, k]
+    dzv(i, j, k) = ((k > 1 ? Zm[i, j, k] - Zm[i, j, k-1] : 0.0) + (k < nz ? Zm[i, j, k+1] - Zm[i, j, k] : 0.0)) / 2
+    xs, ys = ss_ends(part, 1, nx), ss_ends(part, 2, ny)              # (the sides of the mesh among the local ends)
+    for k in 1:nz-1, j in 1:ny-1, i in xs                            # x-sides: normal qP, SH (C66), S
+        add(:ax, :vh_x, (i, j, k), v -> v * yψc[j] * (dzc(i, j, k) + dzc(i, j + 1, k)) / 2 / WVx[i, j, k])
+    end
+    for k in 1:nz-1, j in 1:ny, ig in xs
+        i = min(ig, nx - 1)
+        add(:ay, :vsh_y, (i, j, k), v -> v * dl(gy, j) * dzc(ig, j, k) / WVy[i, j, k])
+    end
+    for k in 1:nz, j in 1:ny-1, ig in xs
+        i = min(ig, nx - 1)
+        add(:az, :vs_z, (i, j, k), v -> v * yψc[j] * (dzv(ig, j, k) + dzv(ig, j + 1, k)) / 2 / WVz[i, j, k])
+    end
+    for k in 1:nz-1, jg in ys, i in 1:nx                             # y-sides
+        j = min(jg, ny - 1)
+        add(:ax, :vsh_x, (i, j, k), v -> v * dl(gx, i) * dzc(i, jg, k) / WVx[i, j, k])
+    end
+    for k in 1:nz-1, j in ys, i in 1:nx-1
+        add(:ay, :vh_y, (i, j, k), v -> v * xξc[i] * (dzc(i, j, k) + dzc(i + 1, j, k)) / 2 / WVy[i, j, k])
+    end
+    for k in 1:nz, jg in ys, i in 1:nx-1
+        j = min(jg, ny - 1)
+        add(:az, :vs_z, (i, j, k), v -> v * xξc[i] * (dzv(i, jg, k) + dzv(i + 1, jg, k)) / 2 / WVz[i, j, k])
+    end
+    slope(i, j) = sqrt(1 + ((Zm[i+1, j, 1] - Zm[i, j, 1]) / xξc[i])^2 + ((Zm[i, j+1, 1] - Zm[i, j, 1]) / yψc[j])^2)
+    for j in 1:ny-1, i in 1:nx-1                                     # bottom: S, S, vertical P
+        add(:az, :vp_z, (i, j, 1), v -> v * xξc[i] * yψc[j] * slope(i, j) / WVz[i, j, 1])
+    end
+    for j in 1:ny-1, i in 1:nx
+        add(:ax, :vs_x, (i, j, 1), v -> v * dl(gx, i) * yψc[j] * slope(clamp(i, 1, nx - 1), j) / WVx[i, j, 1])
+    end
+    for j in 1:ny, i in 1:nx-1
+        add(:ay, :vs_y, (i, j, 1), v -> v * xξc[i] * dl(gy, j) * slope(i, clamp(j, 1, ny - 1)) / WVy[i, j, 1])
+    end
+    return nothing
+end
+
+"""
     ops = ssbp3_operators(model; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05, par=nothing)
 
 The staggered SBP 2/1 discretisation of a 3D curvilinear model (`simulate_ssbp`): the fields `F`, `momentum!(dt, damp)`,
@@ -246,7 +293,7 @@ The staggered SBP 2/1 discretisation of a 3D curvilinear model (`simulate_ssbp`)
 (`ss_part`; the updates on its own nodes).
 """
 function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
-                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing) where {FT}
+                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
@@ -280,8 +327,9 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     qsn = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, sz)
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(sz)
-    # (zero tilt, any azimuth: the VTI kernels, the same scheme; with MPI the same kernels on all processes)
-    tti = cv_max(par, Int(haskey(f, :tilt) && any(!iszero, f.tilt))) == 1
+    # (zero tilt, any azimuth: the VTI kernels, the same scheme; with MPI the same kernels on all processes; `tilted`: the TTI
+    # kernels whenever the model has a field `tilt`, for the derivatives with respect to it)
+    tti = cv_max(par, Int(haskey(f, :tilt) && (tilted || any(!iszero, f.tilt)))) == 1
     εn, δn, γn = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
     θn, φn = (haskey(f, k) ? deg2rad.(Float64.(f[k])) : zeros(sz) for k in (:tilt, :azimuth))
     ts = relaxation_times(fq_min, fq_max)
@@ -300,16 +348,19 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     end
     # 1 ρ, 2 vp, 3 vs, 4 wx, 5 wz, 6 s13, 7 C55, 8 C66, 9 τp, 10 τs, 11 horizontal qP, 12 SH (C66) speed, 13 θ, 14 φ
     function moduli(ρ, vp, vs, qp, qs, ε, δ, γ, θ, φ)
-        tp, tsv = NM * zeta / qp, vs == 0 ? 0.0 : NM * zeta / qs
+        tp = NM * zeta / qp
+        tsv = iszero(value(vs)) ? zero(tp) : NM * zeta / qs
         V = vti_moduli(ρ, vp, vs, ε, δ, γ, visco_chi(ts, tp, fq_ref), visco_chi(ts, tsv, fq_ref))
         return (ρ, vp, vs, V..., tp, tsv, vp * sqrt(1 + 2ε), vs * sqrt(1 + 2γ), θ, φ)
     end
-    nodes = (ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn, φn)
+    # (Born: the node fields carry the perturbation δm as tangents, `ss_tangents`; everything below is generic in their type)
+    nodes = ss_tangents((ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn, φn), δm, f -> model_columns(f, part.win[1], part.win[2], 3)[2], density_unit, sz)
     MD = moduli.(map(A -> sides(A)[1], nodes)...)
     MU = moduli.(map(A -> sides(A)[2], nodes)...)
     DN = ntuple(q -> getindex.(MD, q), 14)
     UP = ntuple(q -> getindex.(MU, q), 14)
     nodemed() = ss_nodemed(q -> DN[q], q -> UP[q])
+    E = eltype(DN[1])                                        # (the node moduli: Float64, or Tan (Born))
     # a location kind t = (ξ, ψ, η), true: between two nodes; `rng`: the nodes around index i along an axis
     rng(c, i) = c ? (i:i+1) : (i:i)
     dims(t) = (nx - t[1], ny - t[2], nz - t[3])
@@ -318,7 +369,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     `w(i, j, k)` (below, above)"
     function mat(q, t; w=nothing)
         D, U = DN[q], UP[q]
-        A = zeros(dims(t))
+        A = zeros(E, dims(t))
         for I in CartesianIndices(A)
             i, j, k = Tuple(I)
             pts = [(a, b) for a in rng(t[1], i), b in rng(t[2], j)]
@@ -381,47 +432,12 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     Bxy, _, Cy = metric(ty)
     Bxz, Byz, _ = metric(tz)
     # impedance at the sides (vertical faces) and the bottom: a = speed × face area / W
-    ax, ay, az = zeros(dims(tvx)), zeros(dims(tvy)), zeros(dims(tvz))
+    ax, ay, az = zeros(E, dims(tvx)), zeros(E, dims(tvy)), zeros(E, dims(tvz))
     if absorber !== :none
-        dl(g, p) = ((p > 1 ? g[p] - g[p-1] : 0.0) + (p < length(g) ? g[p+1] - g[p] : 0.0)) / 2       # dual length at node p
-        dzc(i, j, k) = Zm[i, j, k+1] - Zm[i, j, k]
-        dzv(i, j, k) = ((k > 1 ? Zm[i, j, k] - Zm[i, j, k-1] : 0.0) + (k < nz ? Zm[i, j, k+1] - Zm[i, j, k] : 0.0)) / 2
-        xs, ys = ss_ends(part, 1, nx), ss_ends(part, 2, ny)              # (the sides of the mesh among the local ends)
-        vh_x, vsh_y, vs_z = mat(11, tvx), mat(12, tvy), mat(3, tvz)          # x-sides: normal qP, SH (C66), S
-        for k in 1:nz-1, j in 1:ny-1, i in xs
-            ax[i, j, k] += vh_x[i, j, k] * yψc[j] * (dzc(i, j, k) + dzc(i, j + 1, k)) / 2 / WVx[i, j, k]
-        end
-        for k in 1:nz-1, j in 1:ny, ig in xs
-            i = min(ig, nx - 1)
-            ay[i, j, k] += vsh_y[i, j, k] * dl(gy, j) * dzc(ig, j, k) / WVy[i, j, k]
-        end
-        for k in 1:nz, j in 1:ny-1, ig in xs
-            i = min(ig, nx - 1)
-            az[i, j, k] += vs_z[i, j, k] * yψc[j] * (dzv(ig, j, k) + dzv(ig, j + 1, k)) / 2 / WVz[i, j, k]
-        end
-        vsh_x, vh_y = mat(12, tvx), mat(11, tvy)                             # y-sides
-        for k in 1:nz-1, jg in ys, i in 1:nx
-            j = min(jg, ny - 1)
-            ax[i, j, k] += vsh_x[i, j, k] * dl(gx, i) * dzc(i, jg, k) / WVx[i, j, k]
-        end
-        for k in 1:nz-1, j in ys, i in 1:nx-1
-            ay[i, j, k] += vh_y[i, j, k] * xξc[i] * (dzc(i, j, k) + dzc(i + 1, j, k)) / 2 / WVy[i, j, k]
-        end
-        for k in 1:nz, jg in ys, i in 1:nx-1
-            j = min(jg, ny - 1)
-            az[i, j, k] += vs_z[i, j, k] * xξc[i] * (dzv(i, jg, k) + dzv(i + 1, jg, k)) / 2 / WVz[i, j, k]
-        end
-        vs_x, vs_y, vp_z = mat(3, tvx), mat(3, tvy), mat(2, tvz)            # bottom: S, S, vertical P
-        slope(i, j) = sqrt(1 + ((Zm[i+1, j, 1] - Zm[i, j, 1]) / xξc[i])^2 + ((Zm[i, j+1, 1] - Zm[i, j, 1]) / yψc[j])^2)
-        for j in 1:ny-1, i in 1:nx-1
-            az[i, j, 1] += vp_z[i, j, 1] * xξc[i] * yψc[j] * slope(i, j) / WVz[i, j, 1]
-        end
-        for j in 1:ny-1, i in 1:nx
-            ax[i, j, 1] += vs_x[i, j, 1] * dl(gx, i) * yψc[j] * slope(clamp(i, 1, nx - 1), j) / WVx[i, j, 1]
-        end
-        for j in 1:ny, i in 1:nx-1
-            ay[i, j, 1] += vs_y[i, j, 1] * xξc[i] * dl(gy, j) * slope(i, clamp(j, 1, ny - 1)) / WVy[i, j, 1]
-        end
+        Imp = (; ax, ay, az)
+        Spd = (; vh_x=mat(11, tvx), vsh_y=mat(12, tvy), vs_z=mat(3, tvz), vsh_x=mat(12, tvx), vh_y=mat(11, tvy), vs_x=mat(3, tvx),
+             vs_y=mat(3, tvy), vp_z=mat(2, tvz))
+        ss_impedance3d((a, v, I, f) -> (getfield(Imp, a)[I...] += f(getfield(Spd, v)[I...]); nothing), part, gx, gy, Zm, WVx, WVy, WVz)
     end
     iMx, iMy, iMz = 1 ./ (mat(1, tvx) .* WVx), 1 ./ (mat(1, tvy) .* WVy), 1 ./ (mat(1, tvz) .* WVz)
     wxc, wzc, s13c, mu55c, mu66c, tpc, tsc = mat(4, tc), mat(5, tc), mat(6, tc), mat(7, tc), mat(8, tc), mat(9, tc), mat(10, tc)
@@ -444,18 +460,18 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
         # the rotated diagonal shear moduli (yz, xz, xy) of the cells, split into the parts relaxing with Qp and Qs
         # (`coupled[c]`: the shear strain c couples to the other components in the cell)
         unit(c) = ntuple(q -> q == 3 + c ? 1.0 : 0.0, 6)
-        Kp, Ks = ntuple(_ -> zeros(dc), 3), ntuple(_ -> zeros(dc), 3)
+        Kp, Ks = ntuple(_ -> zeros(E, dc), 3), ntuple(_ -> zeros(E, dc), 3)
         coupled = ntuple(_ -> falses(dc), 3)
         for I in CartesianIndices(θc), c in 1:3
             P, S = ss_tti3(θc[I], φc[I], wxc[I], wzc[I], s13c[I], mu55c[I], mu66c[I], unit(c))
             Kp[c][I], Ks[c][I] = P[3+c], S[3+c]
-            coupled[c][I] = any(q -> q != 3 + c && !(iszero(P[q]) && iszero(S[q])), 1:6)
+            coupled[c][I] = any(q -> q != 3 + c && !(iszero(value(P[q])) && iszero(value(S[q]))), 1:6)     # (Born: at the background)
         end
         J4 = Jc ./ 4
         "the J-weighted mean over the adjacent cells of the edges of kind t (component c); edges whose cells all have no
         coupling of c (e.g. no tilt) take `m0` (the modulus of the VTI form: see curvilinear_staggered.jl)"
         function cbar(t, c, w, m0)
-            A = zeros(dims(t))
+            A = zeros(E, dims(t))
             W = dual(t)
             for I in CartesianIndices(A)
                 i, j, k = Tuple(I)
@@ -499,6 +515,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
               rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), ksponge=nothing)
     return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!,
+                          host=(; absorber, DN, UP, mat, dual, Jc, WVx, WVy, WVz, Wx, Wy, Wz, sz, rows, below),
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, divrot, nodemed, dev, loc, z), ss_layout(part))
 end
 
