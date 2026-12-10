@@ -845,6 +845,15 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                 @test maximum(abs, r.v[:, c, 1] .- e) < 0.005 * maximum(abs, e)                # (0.1 %)
             end
             @test maximum(abs, r.v[:, :, 2]) < 1e-3 * maximum(abs, r.v[:, :, 1])             # (the scattered field: none)
+            # the surface a hair (1e-9 km) above the reference column, within the tolerance of the flat-surface check: the same
+            # (the incoming field was zero at those surface nodes: 4.6e-3 of the peak outside)
+            if wave === :p
+                Zr = copy(m.z.val)
+                Zr[:, :, end] .+= 1e-9 .* exp.(-m.x.val[:, :, end] .^ 2 ./ 16)
+                rr = simulate(CartData(m.x.val, m.y.val, Zr, m.fields); grid=:curvilinear, tmax=9.0, sources=w, T=Float64, verbose=false,
+                              absorber=:pml, stations=[Station("in", 2.0, 0.0, 0.0; surface=true), Station("out", 14.0, 0.0, 0.0; surface=true)])
+                @test norm(rr.v - r.v) < 1e-6 * norm(r.v)
+            end
         end
         # gradient: a body in the box; perturbations inside, outside and on the box boundary (there tiny: it must stay layered)
         mesh = curvilinear_mesh(range(-14, 14, length=141), [x -> 0.0, x -> -3.0]; dz=0.2, bottom=-16)
@@ -1161,6 +1170,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             kind === :sv ? (rsv = r) : ang == 20 ? (r20 = r) : (r45 = r)
         end
         dt = r20.t[2] - r20.t[1]
+        # the surface a hair (1e-9 km) above the reference column, within the tolerance of the flat-surface check: the same
+        # (the incoming field was zero at those surface nodes: 1.8e-2 of the peak outside)
+        Zr = copy(Z)
+        Zr[:, :, end] .+= 1e-9 .* exp.(-X[:, :, end] .^ 2 ./ 16)
+        @test norm(simulate(CartData(X, mesh.y.val, Zr, m.fields); kw..., sources=wave(:p, 20.0), dt, T=Float64).v - r20.v) < 1e-6 * norm(r20.v)
         # checkpoints: the injection keeps no state but the time, an interrupted run restarts bit for bit
         f = joinpath(mktempdir(), "ck")
         @test_throws "interrupted" simulate(m; kw..., sources=wave(:p, 20.0), T=Float64, checkpoint=f, checkpoint_every=50,
@@ -1468,6 +1482,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             kind === :p && (rp = r)
         end
         dt = rp.t[2] - rp.t[1]
+        # the surface a hair (1e-9 km) above the reference column, within the tolerance of the flat-surface check: the same
+        # (the incoming field was zero at those surface nodes: 1.4e-2 of the peak outside)
+        Zr = copy(Z)
+        Zr[:, :, end] .+= 1e-9 .* exp.(-(X[:, :, end] .^ 2 .+ Y[:, :, end] .^ 2) ./ 8)
+        @test norm(simulate(CartData(X, Y, Zr, m.fields); kw..., sources=wave(:p, 20.0), dt, T=Float64).v - rp.v) < 1e-6 * norm(rp.v)
         # Float32, the first 5 s (measured: 3e-7)
         r32 = simulate(m; kw..., tmax=nothing, nt=115, sources=wave(:p, 20.0), dt, T=Float32)
         @test norm(r32.v - rp.v[1:115, :, :]) / norm(rp.v[1:115, :, :]) < 1e-5

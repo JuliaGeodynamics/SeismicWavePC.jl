@@ -83,8 +83,12 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift)
 end
 
-"The 0-based fractional column of the depth `d` in the regular part `zr` of the depth grid of the tables (`tf_tables`)."
-tf_frac(zr, d) = (n = length(zr); j = clamp(searchsortedlast(zr, d), 1, n - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
+"""
+The 0-based fractional column of the depth `d` in the regular part `zr` of the depth grid of the tables (`tf_tables`). A
+depth above the first column (a surface node a hair above the reference column, within the tolerance of the flat-surface
+check) takes the first column.
+"""
+tf_frac(zr, d) = (n = length(zr); d = max(d, zr[1]); j = clamp(searchsortedlast(zr, d), 1, n - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
 
 """
 The simulation starts at rest: the incoming velocities (`names` of the tables `tabs`) at the start `tbeg` at the points

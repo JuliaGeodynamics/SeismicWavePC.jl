@@ -296,8 +296,9 @@ Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, t, dτ
     end
     return nothing
 end
-"`tf_frac` on the device: the 0-based fractional column of the depth `d` in the depths `zr` (increasing)."
+"`tf_frac` on the device: the 0-based fractional column of the depth `d` in the depths `zr` (increasing; above the first: the first)."
 Base.@propagate_inbounds function tfs_frac(zr, d)
+    d = max(d, zr[1])
     lo, hi = 1, length(zr) - 1                       # the interval j with zr[j] ≤ d < zr[j+1] (clamped)
     while lo < hi
         m = (lo + hi + 1) >> 1
