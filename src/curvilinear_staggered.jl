@@ -134,13 +134,9 @@ end
     return nothing
 end
 
-# TTI: the strain rates (cells, vertices), then the cells (normal stresses, cross terms), then the vertices (σxz)
-"TTI: the strain rates exx, ezz (cells) and exz (vertices) into `Exx`, `Ezz`, `Exz`."
+# TTI: the shear strain rates (vertices), then the cells (normal strain rates, normal stresses, cross terms), then the vertices (σxz)
+"TTI: the shear strain rate exz of the vertices into `Exz` (the cells compute their normal strain rates themselves)."
 @inline Base.@propagate_inbounds function ssbp_strain!(F, G, i, k)
-    nx, nz = size(F.Sxz)
-    if i < nx && k < nz
-        F.Exx[i, k], F.Ezz[i, k] = ss_normal_strain(F, G, i, k)
-    end
     F.Exz[i, k] = ss_shear_strain(F, G, i, k)
     return nothing
 end
@@ -150,7 +146,8 @@ end
     I = CartesianIndex(i, k)
     γ = (Exz[i, k] + Exz[i+1, k] + Exz[i, k+1] + Exz[i+1, k+1]) / 4
     sn, cs = sincos(G.tilt[I])
-    P, S = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], F.Exx[I], F.Ezz[I], γ)
+    exx, ezz = ss_normal_strain(F, G, i, k)
+    P, S = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], exx, ezz, γ)
     tp, ts = orzero(G.tp, I), orzero(G.ts, I)
     g = ss_sponge(sp, 1, i, k)
     F.Sxx[I] = (F.Sxx[I] + ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt) * g
@@ -769,9 +766,9 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
                for i in 1:nx, k in 1:nz]
         C55t = [vti_form(i, k) ? tsv[i, k] * muv[i, k] :
                 sum(J4[a, b] * (tpc[a, b] * Kp[a, b] + tsc[a, b] * Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k] for i in 1:nx, k in 1:nz]
-        Gt = merge(vti, (; mu=loc(mu55c), tilt=loc(θc), Kp=loc(Kp), Ks=loc(Ks), J4=loc(J4)))
+        Gt = merge(vti, (; Ac=metric.Ac, Bc=metric.Bc, Cc=metric.Cc, mu=loc(mu55c), tilt=loc(θc), Kp=loc(Kp), Ks=loc(Ks), J4=loc(J4)))
         Gv = (; C55=loc(C55), C55t=attenuation ? loc(C55t) : nothing, iWv=loc(1 ./ Wv))
-        tfields = merge((; Exx=z(nx - 1, nz - 1), Ezz=z(nx - 1, nz - 1), Exz=z(nx, nz), Yxz=z(nx - 1, nz - 1)),
+        tfields = merge((; Exz=z(nx, nz), Yxz=z(nx - 1, nz - 1)),
                         attenuation ? (; Hxz=z(nx - 1, nz - 1)) : (;))
     else
         Gt = Gv = nothing
