@@ -163,32 +163,41 @@ tfs_sources!(backend, TS, As, tabs, flips, S, τ, χs) = foreach_item!(backend, 
 const TFS_H = 4
 
 """
-    TFWindow(parent, lo, st, dims)
+    TFWindow(parent, lo, ext, dims)
 
-A window onto an array of size `dims` (a grid of the solver), stored in the vector `parent` with the strides `st`: the
-index `I` is `parent[1 + Σ (I - lo - 1) st]`. Only the indices of the window (`lo .+ 1` up to the extent of the strides) may
-be used. The kernels of the solver run on such windows unchanged (`size` is that of the grid).
+A window onto an array of size `dims` (a grid of the solver), stored in the vector `parent` with the extent `ext`: the
+index `I` is `parent[1 + Σ (I - lo - 1) st]` with the strides `st = (1, ext[1], ext[1] ext[2])`. Only the indices of the window
+(`lo .+ 1` to `lo .+ ext`) may be used; they are checked unless `@inbounds`. The kernels of the solver run on such windows
+unchanged (`size` is that of the grid).
 """
 struct TFWindow{T,N,A<:AbstractVector{T}} <: AbstractArray{T,N}
     parent::A
     lo::NTuple{N,Int32}
-    st::NTuple{N,Int32}
+    ext::NTuple{N,Int32}
     dims::NTuple{N,Int32}
 end
 Base.size(W::TFWindow) = map(Int, W.dims)
 Base.IndexStyle(::Type{<:TFWindow}) = IndexCartesian()
-@inline tfw_index(W, I) = 1 + sum(map((i, lo, st) -> (i - Int(lo) - 1) * Int(st), I, W.lo, W.st))
-Base.@propagate_inbounds Base.getindex(W::TFWindow{T,N}, I::Vararg{Int,N}) where {T,N} = W.parent[tfw_index(W, I)]
-Base.@propagate_inbounds Base.getindex(W::TFWindow{T,N}, I::CartesianIndex{N}) where {T,N} = W.parent[tfw_index(W, Tuple(I))]
-Base.@propagate_inbounds Base.setindex!(W::TFWindow{T,N}, v, I::Vararg{Int,N}) where {T,N} = (W.parent[tfw_index(W, I)] = v; W)
-Base.@propagate_inbounds Base.setindex!(W::TFWindow{T,N}, v, I::CartesianIndex{N}) where {T,N} =
-    (W.parent[tfw_index(W, Tuple(I))] = v; W)
-Adapt.adapt_structure(to, W::TFWindow) = TFWindow(Adapt.adapt(to, W.parent), W.lo, W.st, W.dims)
+@inline tfw_strides(e::NTuple{3,Int32}) = (1, Int(e[1]), Int(e[1]) * Int(e[2]))
+@inline tfw_index(W, I) = 1 + sum(map((i, lo, st) -> (i - Int(lo) - 1) * st, I, W.lo, tfw_strides(W.ext)))
+@inline tfw_inside(W, I) = all(map((i, lo, e) -> Int(lo) < i <= Int(lo) + Int(e), I, W.lo, W.ext))
+Base.@propagate_inbounds function Base.getindex(W::TFWindow{T,N}, I::Vararg{Int,N}) where {T,N}
+    @boundscheck tfw_inside(W, I) || throw(BoundsError(W, I))
+    return W.parent[tfw_index(W, I)]
+end
+Base.@propagate_inbounds function Base.setindex!(W::TFWindow{T,N}, v, I::Vararg{Int,N}) where {T,N}
+    @boundscheck tfw_inside(W, I) || throw(BoundsError(W, I))
+    W.parent[tfw_index(W, I)] = v
+    return W
+end
+Base.@propagate_inbounds Base.getindex(W::TFWindow{T,N}, I::CartesianIndex{N}) where {T,N} = W[Tuple(I)...]
+Base.@propagate_inbounds Base.setindex!(W::TFWindow{T,N}, v, I::CartesianIndex{N}) where {T,N} = (W[Tuple(I)...] = v; W)
+Adapt.adapt_structure(to, W::TFWindow) = TFWindow(Adapt.adapt(to, W.parent), W.lo, W.ext, W.dims)
 
 """
 A window of `A` (indices of the grid) on the nodes `B` (first and last node) with the strides of the extent `e`, in `parent`.
 """
-tfs_window(parent, A, B, e) = TFWindow(parent, Int32.(B[1] .- 1), Int32.((1, e[1], e[1] * e[2])), Int32.(size(A)))
+tfs_window(parent, A, B, e) = TFWindow(parent, Int32.(B[1] .- 1), Int32.(e), Int32.(size(A)))
 
 """
 The setup of a TeleseismicWave on the 3D staggered SBP grid (`ops`: `ssbp3_operators`): the background and its tables (as
@@ -301,12 +310,12 @@ Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, τ, χ
     if (inbox(0) == χs) & inbox(-TFS_H) & !inbox(TFS_H)
         zd = zero(τ[2])
         for c in k:k+tz, b in j:j+ty, a in i:i+tx
-            zd += Dp[a, b, c]
+            zd += @inbounds Dp[a, b, c]
         end
         d, f = tfs_frac(zr, zd / (1 << (tx + ty + tz))), (τ[1] - oxi[i] - oyi[j], τ[2] - oxf[i] - oyf[j])
-        map((A, tab, s) -> (A[i, j, k] = s * tf_interp(tab, d, f); nothing), As, tabs, flips)
+        map((A, tab, s) -> (@inbounds A[i, j, k] = s * tf_interp(tab, d, f); nothing), As, tabs, flips)
     else
-        map(A -> (A[i, j, k] = zero(eltype(A)); nothing), As)
+        map(A -> (@inbounds A[i, j, k] = zero(eltype(A)); nothing), As)
     end
     return nothing
 end
@@ -325,14 +334,14 @@ the regions `Rs` and its χ is `χt` (false: subtract); reset the scratch fields
 Base.@propagate_inbounds function tfs3_add!(groups, src, Rs, χt, i, j, k)
     inR = any(r -> (r[1][1] <= i <= r[2][1]) & (r[1][2] <= j <= r[2][2]) & (r[1][3] <= k <= r[2][3]), Rs)
     map(g -> tfs3_add1!(g..., inR, χt, i, j, k), groups)
-    map(A -> (i <= size(A, 1) && j <= size(A, 2) && k <= size(A, 3) && (A[i, j, k] = zero(eltype(A))); nothing), src)
+    map(A -> (i <= size(A, 1) && j <= size(A, 2) && k <= size(A, 3) && (@inbounds A[i, j, k] = zero(eltype(A))); nothing), src)
     return nothing
 end
 Base.@propagate_inbounds function tfs3_add1!(Bs, As, box, inR, χt, i, j, k)
     (i <= size(first(Bs), 1) && j <= size(first(Bs), 2) && k <= size(first(Bs), 3)) || return nothing
     χ = (box[1] <= i <= box[2]) & (box[3] <= j <= box[4]) & (k >= box[5])
     on = inR & (χ == χt)
-    map((B, A) -> (on && (B[i, j, k] += χt ? A[i, j, k] : -A[i, j, k]); A[i, j, k] = zero(eltype(A)); nothing), Bs, As)
+    map((B, A) -> @inbounds((on && (B[i, j, k] += χt ? A[i, j, k] : -A[i, j, k]); A[i, j, k] = zero(eltype(A)); nothing)), Bs, As)
     return nothing
 end
 

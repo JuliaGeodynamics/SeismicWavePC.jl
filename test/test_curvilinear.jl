@@ -1404,6 +1404,16 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                                                                                    sources=PlaneWave(:p; depth=10.0, length=20.0))
     end
     cvpart(2) && @testset "staggered SBP 2/1 in 3D: teleseismic waves (TF/SF injection)" begin
+        # the windows of the scratch fields: the indices of the grid on the nodes 2:4 × 3:6 × 4:8; others are an error (also
+        # those that land inside the storage)
+        tw3 = SW.tfs_window(collect(1.0:60.0), zeros(10, 10, 10), ((2, 3, 4), (4, 6, 8)), (3, 4, 5))
+        @test size(tw3) == (10, 10, 10) && tw3[2, 3, 4] == 1 && tw3[3, 3, 4] == 2 && tw3[2, 4, 4] == 4 && tw3[2, 3, 5] == 13
+        @test tw3[CartesianIndex(4, 6, 8)] == 60
+        tw3[4, 6, 8] = -1.0
+        @test tw3.parent[60] == -1
+        @test_throws BoundsError tw3[5, 3, 4]
+        @test_throws BoundsError tw3[1, 6, 8]
+        @test_throws BoundsError (tw3[2, 3, 9] = 0.0)
         # the source terms against their definition (as in 2D): on zero fields, χ_t D[(1 - χ) f] - (1 - χ_t) D[χ f], D the
         # update on the full grid; with the windows of the scratch fields (`:strips`) and one window of the whole grid
         # (`:full`). Isotropic with a hill and an interface row (P), TTI layers with an azimuth (SV), SH with the box bottom on
