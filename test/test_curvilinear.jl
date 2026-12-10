@@ -1759,12 +1759,12 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         dir = mktempdir()
         last = Ref{Any}()
         r = simulate(m; kw..., snapshot_every=20, snapshot_dir=dir, snapshots=Snapshots(fs=true, xy=0.3, quantities=(:v, :u)),
-                     callback=(w, t) -> (last[] = (copy(w.fields.V[3]), t)))
+                     callback=(w, t) -> (last[] = (map(copy, w.fields.V), t)))
         s, su = read_snapshots(joinpath(dir, "swpc.3d.fs.v.nc")), read_snapshots(joinpath(dir, "swpc.3d.fs.u.nc"))
         V, t = last[]
         k = length(s.t)
         @test s.t[end] ≈ t rtol = 1e-6
-        @test s["Vz", k] ≈ V[:, :, end] rtol = 1e-6                                 # (Float32 in the file)
+        @test all(c -> isapprox(s[("Vx", "Vy", "Vz")[c], k], V[c][:, :, end]; rtol=1e-6), 1:3)   # (Float32 in the file)
         x, y = s.axes[1][2], s.axes[2][2]
         dt = r.t[2] - r.t[1]
         k = findlast(t -> round(Int, t / dt) + 2 <= length(r.t), su.t)
@@ -1826,21 +1826,22 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         dfd, rfd = [∂x(Vx, i, j) + ∂z(Vz, i, j) for (i, j) in I], [∂z(Vx, i, j) - ∂x(Vz, i, j) for (i, j) in I]
         @test norm([D[i, j] for (i, j) in I] - dfd) < 0.04norm(dfd)
         @test norm([R[i, j] for (i, j) in I] - rfd) < 0.04norm(rfd)
-        # 3D: the rotation about y on a section, about z on a horizontal plane (measured: 6.7 %, 5.3 %; 200 m)
+        # 3D: the rotation about y and about x on sections, about z on a horizontal plane (measured: 6.7 %, 4.7 %, 5.3 %; 200 m)
         mesh = curvilinear_mesh(range(-6, 6, length=61), range(-5, 5, length=51), [topos]; dz=0.2, bottom=-6, sbp=:staggered)
         o = ones(size(mesh.x.val))
         dir = mktempdir()
         simulate(addfield(mesh, (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o)); kw..., stations=Station[], tmax=2.0, snapshot_every=50,
-                 snapshot_dir=dir, snapshots=Snapshots(xy=-2.0, xz=0.5, quantities=(:v, :ps)))
-        for (pl, a, b, rot) in (("xz", "Vx", "Vz", "rot_y"), ("xy", "Vx", "Vy", "rot_z"))
+                 snapshot_dir=dir, snapshots=Snapshots(xy=-2.0, xz=0.5, yz=0.4, quantities=(:v, :ps)))
+        for (pl, a, b, rot) in (("xz", "Vx", "Vz", "rot_y"), ("xy", "Vx", "Vy", "rot_z"), ("yz", "Vy", "Vz", "rot_x"))
             v, p = read_snapshots(joinpath(dir, "swpc.3d.$pl.v.nc")), read_snapshots(joinpath(dir, "swpc.3d.$pl.ps.nc"))
             k = length(v.t)
             A, B, R = v[a, k], v[b, k], p[rot, k]
             g1, g2 = v.axes[1][2], v.axes[2][2]
-            s2 = pl == "xz" ? -1 : 1                                                   # (the axis z is depth)
+            s2 = pl == "xy" ? 1 : -1                                                   # (the axis z is depth)
             d1(F, i, j) = (F[i+1, j] - F[i-1, j]) / (1e3 * (g1[i+1] - g1[i-1]))
             d2(F, i, j) = s2 * (F[i, j+1] - F[i, j-1]) / (1e3 * (g2[j+1] - g2[j-1]))
-            J = [(i, j) for i in 3:length(g1)-2, j in 3:length(g2)-2 if pl == "xy" || -g2[j] < topos(g1[i], 0.5) - 0.6]
+            top(i) = pl == "xz" ? topos(g1[i], 0.5) : topos(0.4, g1[i])
+            J = [(i, j) for i in 3:length(g1)-2, j in 3:length(g2)-2 if pl == "xy" || -g2[j] < top(i) - 0.6]
             fd = pl == "xz" ? [d2(A, i, j) - d1(B, i, j) for (i, j) in J] : [d1(B, i, j) - d2(A, i, j) for (i, j) in J]
             @test norm([R[i, j] for (i, j) in J] - fd) < 0.08norm(fd)
         end
