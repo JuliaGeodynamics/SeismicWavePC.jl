@@ -86,15 +86,17 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance` or `:cerjan` (a sponge of
   `na` nodes; no PML). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
   record the total field, outside the scattered one; within a cell of the box boundary a mix of both (a warning).
-  In 3D (P, SV and SH, any backazimuth) the boundary lies in five regions of nodes (the sides in x and y, the bottom). Strips
-  of scratch fields as in 2D would cost as much memory as the wavefield itself; instead the regions take their turns on
-  small windows of scratch fields (the nodes within 4 of a region: the source terms of a region are exact if its updates
-  run on the nodes within 3 of it), so the scratch memory is that of the largest region: 0.18 GB (isotropic) or 0.27 GB
-  (TTI) for a box that fills most of 400 × 400 × 200 nodes in Float32, against 1.8 or 2.9 GB for one set of scratch fields
-  of the whole grid. The extra work grows with the surface of the box, the solver's with the volume: at 101 × 101 × 67
-  nodes with a box that fills most of the model a step costs 3.4–3.8 times one without the wave on the CPU and 6–13 times
-  on a GPU (Metal, Float32: 6.3–6.5 ms instead of 0.5–1.1 ms; the many small launches of the regions). The injection keeps no
-  state but the time: checkpoints and restarts work with it. In 2D SH: not (yet) supported (an error).
+  In 3D (P, SV and SH, any backazimuth) the boundary lies in five regions of nodes (the sides in x and y, the bottom).
+  Strips of scratch fields as in 2D would cost as much memory as the wavefield itself; instead each region gets windows of
+  scratch fields (the nodes within 3 of it), all in one storage, so that each stage of an update is one launch for all
+  regions and both passes. The source terms of a region are exact if the last stage of an update runs on the region, the
+  stages it reads on one node more and the first ones on two (checked with random numbers in the scratch). The scratch
+  memory: 31 MB (isotropic) at 101 × 101 × 67 nodes; 0.8 GB (isotropic) or 1.1 GB (TTI) for a box that fills most of
+  400 × 400 × 200 nodes in Float32, against 1.9 or 3.1 GB for one set of scratch fields of the whole grid. The extra work
+  grows with the surface of the box, the solver's with the volume: at 101 × 101 × 67 nodes with a box that fills most of
+  the model a step costs 1.7–1.9 times one without the wave on the CPU and 2.3–2.4 times on a GPU (Metal, Float32:
+  2.5–3.1 ms instead of 1.0–1.3 ms). The injection keeps no state but the time: checkpoints and restarts work with it.
+  In 2D SH: not (yet) supported (an error).
 - **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
   P-SV and 3D), stations, the wavefield, snapshots (`snapshot_every`) and checkpoints (`checkpoint`, `checkpoint_every`,
   `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on Metal in 2D and 3D).

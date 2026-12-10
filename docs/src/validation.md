@@ -255,8 +255,9 @@ reference:
 | a TTI body (with an azimuth) in the box, its response alone, against the collocated solver | 8–10 % | |
 
 (The body is weak: its response is 1 % of the total.) The source terms equal their definition to rounding for the windows
-of the scratch fields and for one window of the whole grid (a unit test; windows of 2 instead of 4 nodes around the regions
-give errors of up to 3·10⁻⁶ there). The incoming field half a step early or late at one of the updates doubles or triples
+of the scratch fields and for one window of the whole grid (a unit test, also with random numbers in the stage arrays of the
+scratch; windows of 2 instead of 3 nodes around the regions, or a stage of an update on one node fewer around them, give
+errors of 10⁻³ to 10⁶ of the peak there). The incoming field half a step early or late at one of the updates doubles or triples
 the errors inside and outside the box. Float32 agrees with Float64 to 3·10⁻⁷, Metal with the CPU (Float32) to 3·10⁻⁷ (identical for isotropic layers).
 
 ## Rayleigh waves in firn

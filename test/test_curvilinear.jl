@@ -1438,7 +1438,8 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # (`:full`). Isotropic with a hill and an interface row (P), TTI layers with an azimuth (SV), SH with the box bottom on
         # the interface row; oblique backazimuths; rows not flat under a flat surface (iso P, TTI SV) with random numbers in the
         # stage arrays of the scratch first (what the updates of a region do not recompute then shows: TFS_H = 2 instead of 3
-        # gives errors of 3e5 of the peak in the TTI stress update). The scratch fields are zero after; a second call gives the same.
+        # gives errors of 3e5 of the peak in the TTI stress update, a stage on one node fewer than `tfs_level` 1e-3 to 1e6).
+        # The scratch fields are zero after; a second call gives the same.
         hl(x, y) = (r = hypot(x, y); r < 2 ? 0.6 * cos(π * r / 4)^2 : 0.0)
         sm = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [hl, (x, y) -> -3.0]; dz=0.5, bottom=-11, sbp=:staggered)
         sl = sm.z.val .< -3.0 - 1e-9
