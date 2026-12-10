@@ -90,11 +90,14 @@ end
         O = SW.ssbp_operators(mt; T)
         TS = SW.teleseismic_ssbp(TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0, t0=1.0), O, mt; absorber=:impedance,
                                  na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
-        Fi, tab, flip = TS.Fi, TS.tab, TS.flip
-        for (f, args) in ((SW.tfs_fill!, ((Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), TS.S.c, SW.tf_steps(0.5 / TS.dτ, T), Int8(0))),
-                          (SW.tfs_fill!, ((Fi.Vx,), (tab.Vx,), (flip.Vx,), TS.S.x, SW.tf_steps(0.5 / TS.dτ, T), Int8(1))),
-                          (SW.tfs_add!, ((O.F.Sxx, O.F.Szz), (Fi.Sxx, Fi.Szz), TS.S.c, Int8(1))), (SW.tfs_add!, ((O.F.Vz,), (Fi.Vz,), TS.S.z, Int8(0))))
-            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3))
+        τ = SW.tf_steps(0.5 / TS.dτ, T)
+        Fs = TS.sets.Fs
+        for (f, args) in ((SW.tfs_fill!, (TS.momentum.fill, τ, 3)), (SW.tfs_fill!, (TS.stress.fill, τ, 3)),
+                          (SW.tfs_add!, (TS.momentum.add, TS.momentum.reset, 3)), (SW.tfs_add!, (TS.stress.add, TS.stress.reset, 3)),
+                          (SW.tfs_on, (SW.ssbp_q!, Fs, (O.G.Gq,), Int32(1), 3, 4)),
+                          (SW.tfs_on, (SW.ssbp_momentum!, Fs, (O.G.Gm, T(0.05), false, nothing), Int32(0), 3, 4)),
+                          (SW.tfs_on, (SW.ssbp_stress!, Fs, (O.G.Gs, nothing, T(0.05), nothing), Int32(1), 3, 4)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
         end
@@ -109,13 +112,15 @@ end
         O = SW.ssbp3_operators(mt3; T)
         TS = SW.teleseismic_ssbp3(TeleseismicWave(:sv; angle=20.0, box=(-6.0, 6.0, -6.0, 6.0, -8.0), backazimuth=240.0, trise=2.0, t0=3.0), O, mt3;
                                   absorber=:impedance, na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
-        p = TS.parts[1]
-        Fi = p.Fi
-        calls = [(SW.tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, SW.tf_steps(0.5 / TS.dτ, T), false)), (SW.tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, SW.tf_steps(0.5 / TS.dτ, T), true)),
-                 (SW.tfs3_add!, (p.momentum.add, p.momentum.src, p.R, true)), (SW.tfs3_add!, (p.stress.add, p.stress.src, p.R, false)),
-                 (SW.ssbp3_q!, (Fi, O.G.Gq)), (SW.ssbp3_momentum!, (Fi, O.G.Gm, T(0.05), false)), (SW.ssbp3_grad!, (Fi,))]
-        append!(calls, O.G.tti ? [(SW.ssbp3_strain!, (Fi, O.G.metricG)), (SW.ssbp3_tti_cells!, (Fi, O.G.Gt, nothing, T(0.05))),
-                                  (SW.ssbp3_tti_edges!, (Fi, O.G.Ge, nothing, T(0.05)))] : [(SW.ssbp3_stress!, (Fi, O.G.Gs, nothing, T(0.05)))])
+        τ = SW.tf_steps(0.5 / TS.dτ, T)
+        Fi, w = TS.Fi, TS.sets.v[2][3]
+        calls = [(SW.tfs3_fill!, (TS.momentum.fill, TS.Dp, TS.zr, τ, TS.fillreg[1][3])), (SW.tfs3_fill!, (TS.stress.fill, TS.Dp, TS.zr, τ, TS.fillreg[end][3])),
+                 (SW.tfs3_add!, (TS.momentum.add, TS.momentum.src, TS.addreg[1][3])), (SW.tfs3_add!, (TS.stress.add, TS.stress.src, TS.addreg[end][3])),
+                 (SW.tfs_on, (SW.ssbp3_q!, Fi, (O.G.Gq,), w)), (SW.tfs_on, (SW.ssbp3_momentum!, Fi, (O.G.Gm, T(0.05), false), w)),
+                 (SW.tfs_on, (SW.ssbp3_grad!, Fi, (), w))]
+        append!(calls, O.G.tti ? [(SW.tfs_on, (SW.ssbp3_strain!, Fi, (O.G.metricG,), w)), (SW.tfs_on, (SW.ssbp3_tti_cells!, Fi, (O.G.Gt, nothing, T(0.05)), w)),
+                                  (SW.tfs_on, (SW.ssbp3_tti_edges!, Fi, (O.G.Ge, nothing, T(0.05)), w))] :
+                                 [(SW.tfs_on, (SW.ssbp3_stress!, Fi, (O.G.Gs, nothing, T(0.05)), w))])
         for (f, args) in calls
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 9, 10, 8))
             foreach(r -> println(sprint(show, r)), reports)

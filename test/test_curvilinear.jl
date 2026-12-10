@@ -1155,7 +1155,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                     e = χ(nm) .* D[1][q] .- .!χ(nm) .* D[2][q]
                     @test maximum(abs, getfield(O.F, nm) - e) <= 1e-12 * maximum(abs, e)
                 end
-                @test all(nm -> iszero(getfield(O.F, nm)), src) && all(nm -> iszero(getfield(TS.Fi, nm)), (src..., dst...))
+                @test all(nm -> iszero(getfield(O.F, nm)), src) && all(Fx -> all(nm -> iszero(getfield(Fx, nm)), (src..., dst...)), TS.sets.Fs)
             end
         end
         # a layer over a half-space (interface row): inside the box the exact background, outside nothing (at 200 m)
@@ -1457,7 +1457,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                                                                                             gamma=0.1 .* on, tilt=30.0 .* on, azimuth=20.0 .* on))))
         twn(kind, ang, baz) = TeleseismicWave(kind; angle=ang, box=(-4.5, 5.0, -4.2, 4.6, -6.0), backazimuth=baz, t0=1.0, trise=1.0)
         rng = SW.Random.Xoshiro(3)
-        tfs_stage_arrays(TS) = unique(objectid, [getfield(p.Fi, k).parent for p in TS.parts for k in keys(p.Fi) if !(k in (vs..., ss...))])
+        tfs_stage_arrays(TS) = [TS.store[k] for k in keys(TS.store) if !(k in (vs..., ss...))]
         for (mo, w, scratches, poison) in ((addfield(sm, sb), tw(:p, 30.0, 240.0, -6.0), (:strips, :full), false),
                                            (addfield(sm, sth), tw(:sv, 20.0, 130.0, -6.0), (:strips,), false),
                                            (addfield(sm, sb), tw(:sh, 25.0, 20.0, -3.0), (:strips,), false),
@@ -1493,7 +1493,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                         e = χ[nm] .* D[1][q] .- .!χ[nm] .* D[2][q]
                         @test maximum(abs, getfield(O.F, nm) - e) <= 1e-12 * maximum(abs, e)
                     end
-                    @test all(nm -> iszero(getfield(O.F, nm)), src) && all(nm -> iszero(getfield(TS.parts[1].Fi, nm).parent), (vs..., ss...))
+                    @test all(nm -> iszero(getfield(O.F, nm)), src) && all(nm -> iszero(TS.store[nm]), (vs..., ss...))
                     r1 = map(nm -> copy(getfield(O.F, nm)), dst)
                     foreach(A -> fill!(A, 0), (O.vel..., O.str...))
                     tfs(SW.KernelAbstractions.CPU(), TS, t, dt)

@@ -91,62 +91,91 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
         o = tf_steps.(P.off ./ dτ, FT)
         (; i=dev(P.i), k=dev(P.k), d=dev(FT.(P.d)), oi=dev(first.(o)), of=dev(last.(o)), χ=dev(P.χ))
     end
-    # the scratch fields (no memory variables: the strips are elastic)
+    # the scratch fields (no memory variables: the strips are elastic), two sets: the passes with the incoming field outside
+    # the box (χs = 0) and inside, in the same launches
     ks = filter(k -> !(k in (:R11, :R22, :R12, :Hxz)), keys(F))
-    Fi = NamedTuple{ks}(map(k -> zero(getfield(F, k)), ks))
-    return (; F, Fi, G=ops.G, nd=(nx, nz), R, S, n=map(P -> length(P.i), S), tab=map(dev, tabs), flip, dτ,
+    Fi, Fj = (NamedTuple{ks}(map(k -> zero(getfield(F, k)), ks)) for _ in 1:2)
+    reg(cells) = Tuple((lo, cells ? max.(min.(ndr, (nx, nz) .- 1 .- lo), 0) : ndr, Int32(s)) for s in 0:1 for (lo, ndr) in R)
+    sets = TFSets((Fi, Fj), reg(false), reg(true))
+    tab = map(dev, tabs)
+    n = map(P -> length(P.i), S)
+    grp(names, P) = (map(k -> Fi[k], names), map(k -> Fj[k], names), map(k -> tab[k], names), map(k -> flip[k], names), P)
+    add(names, P) = (map(k -> F[k], names), map(k -> Fi[k], names), map(k -> Fj[k], names), P)
+    rst(names, P) = (map(k -> Fi[k], names), map(k -> Fj[k], names), P)
+    cs, vs = (:Sxx, :Szz), (:Sxz,)
+    momentum = (fill=(grp(cs, S.c), grp(vs, S.v)), nfill=max(n.c, n.v), add=(add((:Vx,), S.x), add((:Vz,), S.z)),
+                reset=(rst(cs, S.c), rst(vs, S.v)), nadd=max(n...))
+    stress = (fill=(grp((:Vx,), S.x), grp((:Vz,), S.z)), nfill=max(n.x, n.z), add=(add(cs, S.c), add(vs, S.v)),
+              reset=(rst((:Vx,), S.x), rst((:Vz,), S.z)), nadd=max(n...))
+    return (; F, Fi, sets, momentum, stress, G=ops.G, nd=(nx, nz), R, S, n, tab, flip, dτ,
             info=(; layers=bg.L, zs, kB, i1, i2, p=pv, tshift, τ0, zt=collect(zr)))
 end
 
 """
-TF/SF: the incoming field (tables `tabs`, signs `flips`) at the time `τ` (table steps, `tf_steps`) into `As` at the points
-`S` with χ = `χs`, zero elsewhere.
+TF/SF: the incoming field at the time `τ` (table steps, `tf_steps`) at the point `n` of each of the `groups` (arrays of the
+pass with the incoming field outside the box, of the pass with it inside, tables, signs, points `S`): into the arrays of
+the pass of its χ, zero into the others.
 """
-Base.@propagate_inbounds function tfs_fill!(As, tabs, flips, S, τ, χs, n)
-    i, k = S.i[n], S.k[n]
-    on = S.χ[n] == χs
-    d, f = S.d[n], tf_sub(τ, (S.oi[n], S.of[n]))
-    map((A, tab, s) -> (A[i, k] = on ? s * tf_interp(tab, d, f) : zero(eltype(A)); nothing), As, tabs, flips)
+Base.@propagate_inbounds function tfs_fill!(groups, τ, n)
+    map(g -> tfs_fill1!(g..., τ, n), groups)
     return nothing
 end
-"TF/SF: add the scratch updates `As` to the fields `Bs` at the points `S` with χ = `χt` (χt = 0: subtract), and reset `As`."
-Base.@propagate_inbounds function tfs_add!(Bs, As, S, χt, n)
+Base.@propagate_inbounds function tfs_fill1!(A0s, A1s, tabs, flips, S, τ, n)
+    n <= length(S.i) || return nothing
     i, k = S.i[n], S.k[n]
-    T = eltype(first(As))
-    s = S.χ[n] != χt ? zero(T) : χt == 1 ? one(T) : -one(T)
-    map((B, A) -> (B[i, k] += s * A[i, k]; A[i, k] = zero(s); nothing), Bs, As)      # (not zero(T): Julia 1.10 dispatches a captured type)
+    out = S.χ[n] == 0
+    d, f = S.d[n], tf_sub(τ, (S.oi[n], S.of[n]))
+    map(A0s, A1s, tabs, flips) do A0, A1, tab, s
+        v = s * tf_interp(tab, d, f)
+        @inbounds A0[i, k] = out ? v : zero(v)
+        @inbounds A1[i, k] = out ? zero(v) : v
+        return nothing
+    end
+    return nothing
+end
+"""
+TF/SF: add the scratch updates to the fields at the point `n` of each of the groups `adds` (fields, scratch of both passes,
+points): inside the box those of the pass with the incoming field outside, outside those of the other pass (subtracted);
+reset the scratch there and that of the sources, `resets` (scratch of both passes, points).
+"""
+Base.@propagate_inbounds function tfs_add!(adds, resets, n)
+    map(g -> tfs_add1!(g..., n), adds)
+    map(g -> tfs_reset1!(g..., n), resets)
+    return nothing
+end
+Base.@propagate_inbounds function tfs_add1!(Bs, A0s, A1s, S, n)
+    n <= length(S.i) || return nothing
+    i, k = S.i[n], S.k[n]
+    ins = S.χ[n] == 1
+    map(Bs, A0s, A1s) do B, A0, A1
+        @inbounds B[i, k] += ins ? A0[i, k] : -A1[i, k]
+        @inbounds A0[i, k] = zero(eltype(A0))
+        @inbounds A1[i, k] = zero(eltype(A1))
+        return nothing
+    end
+    return nothing
+end
+Base.@propagate_inbounds function tfs_reset1!(A0s, A1s, S, n)
+    n <= length(S.i) || return nothing
+    i, k = S.i[n], S.k[n]
+    map((A0, A1) -> (@inbounds A0[i, k] = zero(eltype(A0)); @inbounds A1[i, k] = zero(eltype(A1)); nothing), A0s, A1s)
     return nothing
 end
 
-"The TF/SF source terms of the momentum update: the incoming stresses at the time `t` [s]."
+"The TF/SF source terms of the momentum update: the incoming stresses at the time `t` [s]. Both passes in each launch."
 function tfs_momentum!(backend, TS, t, dtT)
-    (; F, Fi, S, n, tab, flip) = TS
-    t = tf_steps(t / TS.dτ, typeof(dtT))
-    for χs in (Int8(0), Int8(1))
-        tfs_sources!(backend, TS, (Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), S.c, t, χs)
-        tfs_sources!(backend, TS, (Fi.Sxz,), (tab.Sxz,), (flip.Sxz,), S.v, t, χs)
-        ssbp_momentum_on!(backend, Fi, TS.G, dtT, false, TS.nd, TS.R)
-        foreach_item!(backend, tfs_add!, ((F.Vx,), (Fi.Vx,), S.x, Int8(1) - χs), n.x)
-        foreach_item!(backend, tfs_add!, ((F.Vz,), (Fi.Vz,), S.z, Int8(1) - χs), n.z)
-    end
-    tfs_sources!(backend, TS, (Fi.Sxx, Fi.Szz), (tab.Sxx, tab.Szz), (flip.Sxx, flip.Szz), S.c, t, Int8(-1))   # (reset)
-    tfs_sources!(backend, TS, (Fi.Sxz,), (tab.Sxz,), (flip.Sxz,), S.v, t, Int8(-1))
+    τ = tf_steps(t / TS.dτ, typeof(dtT))
+    foreach_item!(backend, tfs_fill!, (TS.momentum.fill, τ), TS.momentum.nfill)
+    ssbp_momentum_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
+    foreach_item!(backend, tfs_add!, (TS.momentum.add, TS.momentum.reset), TS.momentum.nadd)
 end
 "The TF/SF source terms of the stress update: the incoming velocities at the time `t` [s]."
 function tfs_stress!(backend, TS, t, dtT)
-    (; F, Fi, S, n, tab, flip) = TS
-    t = tf_steps(t / TS.dτ, typeof(dtT))
-    for χs in (Int8(0), Int8(1))
-        tfs_sources!(backend, TS, (Fi.Vx,), (tab.Vx,), (flip.Vx,), S.x, t, χs)
-        tfs_sources!(backend, TS, (Fi.Vz,), (tab.Vz,), (flip.Vz,), S.z, t, χs)
-        ssbp_stress_on!(backend, Fi, TS.G, nothing, dtT, TS.nd, TS.R)
-        foreach_item!(backend, tfs_add!, ((F.Sxx, F.Szz), (Fi.Sxx, Fi.Szz), S.c, Int8(1) - χs), n.c)
-        foreach_item!(backend, tfs_add!, ((F.Sxz,), (Fi.Sxz,), S.v, Int8(1) - χs), n.v)
-    end
-    tfs_sources!(backend, TS, (Fi.Vx,), (tab.Vx,), (flip.Vx,), S.x, t, Int8(-1))
-    tfs_sources!(backend, TS, (Fi.Vz,), (tab.Vz,), (flip.Vz,), S.z, t, Int8(-1))
+    τ = tf_steps(t / TS.dτ, typeof(dtT))
+    foreach_item!(backend, tfs_fill!, (TS.stress.fill, τ), TS.stress.nfill)
+    ssbp_stress_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
+    foreach_item!(backend, tfs_add!, (TS.stress.add, TS.stress.reset), TS.stress.nadd)
 end
-tfs_sources!(backend, TS, As, tabs, flips, S, τ, χs) = foreach_item!(backend, tfs_fill!, (As, tabs, flips, S, τ, χs), length(S.i))
 
 # ------------------------------------------------------------------ 3D
 # The same source terms on the 3D grid. Kinds of unknowns t = (tx, ty, tz) (1: between two nodes): vx (0, 1, 1), vy (1, 0, 1),
@@ -170,23 +199,24 @@ the other side."
 const TFS_S = 3
 
 """
-    TFWindow(parent, lo, ext, dims)
+    TFWindow(parent, lo, ext, off, dims)
 
-A window onto an array of size `dims` (a grid of the solver), stored in the vector `parent` with the extent `ext`: the
-index `I` is `parent[1 + Σ (I - lo - 1) st]` with the strides `st = (1, ext[1], ext[1] ext[2])`. Only the indices of the window
-(`lo .+ 1` to `lo .+ ext`) may be used; they are checked unless `@inbounds`. The kernels of the solver run on such windows
-unchanged (`size` is that of the grid).
+A window onto an array of size `dims` (a grid of the solver), stored in the vector `parent` from the offset `off` with the
+extent `ext`: the index `I` is `parent[off + 1 + Σ (I - lo - 1) st]` with the strides `st = (1, ext[1], ext[1] ext[2])`.
+Only the indices of the window (`lo .+ 1` to `lo .+ ext`) may be used; they are checked unless `@inbounds`. The kernels of
+the solver run on such windows unchanged (`size` is that of the grid). Windows of several regions share a storage (`tfw_at`).
 """
 struct TFWindow{T,N,A<:AbstractVector{T}} <: AbstractArray{T,N}
     parent::A
     lo::NTuple{N,Int32}
     ext::NTuple{N,Int32}
+    off::Int32
     dims::NTuple{N,Int32}
 end
 Base.size(W::TFWindow) = map(Int, W.dims)
 Base.IndexStyle(::Type{<:TFWindow}) = IndexCartesian()
 @inline tfw_strides(e::NTuple{3,Int32}) = (1, Int(e[1]), Int(e[1]) * Int(e[2]))
-@inline tfw_index(W, I) = 1 + sum(map((i, lo, st) -> (i - Int(lo) - 1) * st, I, W.lo, tfw_strides(W.ext)))
+@inline tfw_index(W, I) = Int(W.off) + 1 + sum(map((i, lo, st) -> (i - Int(lo) - 1) * st, I, W.lo, tfw_strides(W.ext)))
 @inline tfw_inside(W, I) = all(map((i, lo, e) -> Int(lo) < i <= Int(lo) + Int(e), I, W.lo, W.ext))
 Base.@propagate_inbounds function Base.getindex(W::TFWindow{T,N}, I::Vararg{Int,N}) where {T,N}
     @boundscheck tfw_inside(W, I) || throw(BoundsError(W, I))
@@ -199,12 +229,17 @@ Base.@propagate_inbounds function Base.setindex!(W::TFWindow{T,N}, v, I::Vararg{
 end
 Base.@propagate_inbounds Base.getindex(W::TFWindow{T,N}, I::CartesianIndex{N}) where {T,N} = W[Tuple(I)...]
 Base.@propagate_inbounds Base.setindex!(W::TFWindow{T,N}, v, I::CartesianIndex{N}) where {T,N} = (W[Tuple(I)...] = v; W)
-Adapt.adapt_structure(to, W::TFWindow) = TFWindow(Adapt.adapt(to, W.parent), W.lo, W.ext, W.dims)
+Adapt.adapt_structure(to, W::TFWindow) = TFWindow(Adapt.adapt(to, W.parent), W.lo, W.ext, W.off, W.dims)
+"The window `W` moved to `w = (lo, ext, off)` of the same storage."
+@inline tfw_at(W::TFWindow, w) = TFWindow(W.parent, w[1], w[2], w[3], W.dims)
 
 """
-A window of `A` (indices of the grid) on the nodes `B` (first and last node) with the strides of the extent `e`, in `parent`.
+A window of `A` (indices of the grid) on the nodes `B` (first and last node) with the strides of the extent `e`, in `parent`
+from the offset `off`.
 """
-tfs_window(parent, A, B, e) = TFWindow(parent, Int32.(B[1] .- 1), Int32.(e), Int32.(size(A)))
+tfs_window(parent, A, B, e, off=0) = TFWindow(parent, Int32.(B[1] .- 1), Int32.(e), Int32(off), Int32.(size(A)))
+"The window spec `(lo, ext, off)` of the nodes `B` (first and last node) at the offset `off` (`tfw_at`)."
+tfw_spec(B, off) = (Int32.(B[1] .- 1), Int32.(B[2] .- B[1] .+ 1), Int32(off))
 
 """
 The setup of a TeleseismicWave on the 3D staggered SBP grid (`ops`: `ssbp3_operators`): the background and its tables (as
@@ -277,36 +312,45 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     parts = scratch === :full ? [((ntuple(_ -> 1, 3), nd), (ntuple(_ -> 1, 3), nd), R)] :
             [(clip(r[1] .- H, r[2] .+ H), clip(r[1] .- (H - 1), r[2] .+ (H - 1)), (r,)) for r in R]
     ext(B) = B[2] .- B[1] .+ 1
-    # the scratch fields (no memory variables: the regions are elastic), one storage for all windows
+    # the scratch fields (no memory variables: the regions are elastic): the windows of all parts and of both passes (the
+    # incoming field outside the box, χs = 0, and inside) in one storage per field, so that a launch takes them all
     ks = filter(k -> !(k in (:R11, :R22, :R33, :R23, :R13, :R12, :Hyz, :Hxz, :Hxy)), keys(F))
-    store = NamedTuple{ks}(map(_ -> z(maximum(p -> prod(ext(p[1])), parts)), ks))
+    o = cumsum([0; [prod(ext(B)) for (B, _, _) in parts]])
+    L = o[end]
+    store = NamedTuple{ks}(map(_ -> z(2L), ks))
+    win(p, s) = tfw_spec(parts[p][1], s * L + o[p])
+    B1 = parts[1][1]
+    Fi = NamedTuple{ks}(map(k -> tfs_window(store[k], F[k], B1, ext(B1)), ks))      # (the part 1, χs = 0; `tfw_at` moves them)
+    # the depths [m] of the nodes of the windows and the next ones (the unknowns between them), one storage
+    Bds = [clip(B[1], B[2] .+ 1) for (B, _, _) in parts]
+    od = cumsum([0; map(b -> prod(ext(b)), Bds)])
+    Dp = tfs_window(dev(FT.(reduce(vcat, [vec(zs .- Zm[map(:, Bd...)...]) for Bd in Bds]))), Zm, Bds[1], ext(Bds[1]))
+    # the regions of the launches (first node - 1, size, payload): the fill on the windows (both passes), the updates on the
+    # nodes K (both passes; cells: one fewer at the sides of the mesh), the add on the windows (both passes at once)
+    np, ps = length(parts), Tuple(Iterators.product(1:length(parts), 0:1))
+    cellsof(lo, n) = max.(min.(n, nd .- 1 .- lo), 0)
+    fillreg = map(((p, s),) -> (parts[p][1][1] .- 1, ext(parts[p][1]), (win(p, s), tfw_spec(Bds[p], od[p]), s == 1)), ps)
+    sets = TFSets(Fi, map(((p, s),) -> (parts[p][2][1] .- 1, ext(parts[p][2]), win(p, s)), ps),
+                  map(((p, s),) -> (parts[p][2][1] .- 1, cellsof(parts[p][2][1] .- 1, ext(parts[p][2])), win(p, s)), ps))
+    addreg = ntuple(p -> (parts[p][1][1] .- 1, ext(parts[p][1]), (win(p, 0), win(p, 1), map(r -> map(a -> Int32.(a), r), parts[p][3]))), np)
     tab = map(dev, tabs)
-    function part((B, K, Rp))
-        e = ext(B)
-        Fi = NamedTuple{ks}(map(k -> tfs_window(store[k], F[k], B, e), ks))
-        # the depths [m] of the nodes of the window and the next ones (the unknowns between them)
-        Bd = clip(B[1], B[2] .+ 1)
-        Dp = tfs_window(dev(FT.(vec(zs .- Zm[map(:, Bd...)...]))), Zm, Bd, ext(Bd))
-        src(names, Pk) = (map(n -> Fi[n], names), map(n -> tab[n], names), map(n -> flip[n], names), Pk)
-        add(names, Pk) = (map(n -> F[n], names), map(n -> Fi[n], names), Pk.box)
-        cs, es, vs = (:Sxx, :Syy, :Szz), ((:Syz,), (:Sxz,), (:Sxy,)), ((:Vx,), (:Vy,), (:Vz,))
-        return (; Fi, Dp, B=(B[1] .- 1, e), K=(K[1] .- 1, ext(K)), R=map(r -> map(a -> Int32.(a), r), Rp),
-                momentum=(fill=(src(cs, P.c), map(src, es, (P.x, P.y, P.z))...), add=map(add, vs, (P.vx, P.vy, P.vz)),
-                          src=map(n -> Fi[n], (cs..., :Syz, :Sxz, :Sxy))),
-                stress=(fill=map(src, vs, (P.vx, P.vy, P.vz)), add=(add(cs, P.c), map(add, es, (P.x, P.y, P.z))...),
-                        src=map(n -> Fi[n], (:Vx, :Vy, :Vz))))
-    end
-    parts = map(part, parts)
-    return (; F, parts, G=ops.G, nd, zr=dev(FT.(zr)), dτ, P, tab, flip,
-            info=(; layers=bg.L, zs, kB, i1, i2, j1, j2, p=pv, tshift, τ0, zt=collect(zr), R,
-                  scratch=sum(sizeof, store) + sum(p -> sizeof(p.Dp.parent), parts)))
+    src(names, Pk) = (map(n -> Fi[n], names), map(n -> tab[n], names), map(n -> flip[n], names), Pk)
+    add(names, Pk) = (map(n -> F[n], names), map(n -> Fi[n], names), Pk.box)
+    cs, es, vs = (:Sxx, :Syy, :Szz), ((:Syz,), (:Sxz,), (:Sxy,)), ((:Vx,), (:Vy,), (:Vz,))
+    momentum = (fill=(src(cs, P.c), map(src, es, (P.x, P.y, P.z))...), add=map(add, vs, (P.vx, P.vy, P.vz)),
+                src=map(n -> Fi[n], (cs..., :Syz, :Sxz, :Sxy)))
+    stress = (fill=map(src, vs, (P.vx, P.vy, P.vz)), add=(add(cs, P.c), map(add, es, (P.x, P.y, P.z))...), src=map(n -> Fi[n], (:Vx, :Vy, :Vz)))
+    return (; F, Fi, store, Dp, sets, fillreg, addreg, momentum, stress, G=ops.G, nd, zr=dev(FT.(zr)), dτ, P, tab, flip,
+            info=(; layers=bg.L, zs, kB, i1, i2, j1, j2, p=pv, tshift, τ0, zt=collect(zr), R, nodes_windows=2L,
+                  nodes_updates=2sum(((_, K, _),) -> prod(ext(K)), parts), scratch=sum(sizeof, store) + sizeof(Dp.parent)))
 end
 
 "TF/SF (3D): the incoming field at the time `τ` (table steps, `tf_steps`) into the arrays of the `groups` (arrays, tables,
-signs, kind `P`) at the node `(i, j, k)` if its χ is `χs`, zero there otherwise. `Dp`: the depths of the nodes, `zr` those of
-the table columns."
-Base.@propagate_inbounds function tfs3_fill!(groups, Dp, zr, τ, χs, i, j, k)
-    map(g -> tfs3_fill1!(g..., Dp, zr, τ, χs, i, j, k), groups)
+signs, kind `P`) at the node `(i, j, k)` if its χ is `χs`, zero there otherwise; the arrays and the depths of the nodes `Dp`
+moved to the windows `w`, `wd` of a part (`tfw_at`). `zr`: the depths of the table columns."
+Base.@propagate_inbounds function tfs3_fill!(groups, Dp, zr, τ, (w, wd, χs), i, j, k)
+    D = tfw_at(Dp, wd)
+    map(g -> tfs3_fill1!(map(A -> tfw_at(A, w), g[1]), Base.tail(g)..., D, zr, τ, χs, i, j, k), groups)
     return nothing
 end
 Base.@propagate_inbounds function tfs3_fill1!(As, tabs, flips, P, Dp, zr, τ, χs, i, j, k)
@@ -338,36 +382,63 @@ Base.@propagate_inbounds function tfs_frac(zr, d)
     return (lo - 1) + (d - zr[lo]) / (zr[lo+1] - zr[lo])
 end
 "TF/SF (3D): add the scratch updates of the `groups` (fields, scratch fields, box) at the node `(i, j, k)` if it lies in one of
-the regions `Rs` and its χ is `χt` (false: subtract); reset the scratch fields and the sources `src` there."
-Base.@propagate_inbounds function tfs3_add!(groups, src, Rs, χt, i, j, k)
+the regions `Rs`: those of the pass with the incoming field outside the box (the windows `w0`) inside it, those of the other
+pass (`w1`) outside, subtracted; reset the scratch fields and the sources `src` of both passes there."
+Base.@propagate_inbounds function tfs3_add!(groups, src, (w0, w1, Rs), i, j, k)
     inR = any(r -> (r[1][1] <= i <= r[2][1]) & (r[1][2] <= j <= r[2][2]) & (r[1][3] <= k <= r[2][3]), Rs)
-    map(g -> tfs3_add1!(g..., inR, χt, i, j, k), groups)
-    map(A -> (i <= size(A, 1) && j <= size(A, 2) && k <= size(A, 3) && (@inbounds A[i, j, k] = zero(eltype(A))); nothing), src)
+    map(g -> tfs3_add1!(g..., inR, w0, w1, i, j, k), groups)
+    map(src) do A
+        (i <= size(A, 1) && j <= size(A, 2) && k <= size(A, 3)) || return nothing
+        @inbounds tfw_at(A, w0)[i, j, k] = zero(eltype(A))
+        @inbounds tfw_at(A, w1)[i, j, k] = zero(eltype(A))
+        return nothing
+    end
     return nothing
 end
-Base.@propagate_inbounds function tfs3_add1!(Bs, As, box, inR, χt, i, j, k)
+Base.@propagate_inbounds function tfs3_add1!(Bs, As, box, inR, w0, w1, i, j, k)
     (i <= size(first(Bs), 1) && j <= size(first(Bs), 2) && k <= size(first(Bs), 3)) || return nothing
     χ = (box[1] <= i <= box[2]) & (box[3] <= j <= box[4]) & (k >= box[5])
-    on = inR & (χ == χt)
-    map((B, A) -> @inbounds((on && (B[i, j, k] += χt ? A[i, j, k] : -A[i, j, k]); A[i, j, k] = zero(eltype(A)); nothing)), Bs, As)
+    map(Bs, As) do B, A
+        A0, A1 = tfw_at(A, w0), tfw_at(A, w1)
+        @inbounds inR && (B[i, j, k] += χ ? A0[i, j, k] : -A1[i, j, k])
+        @inbounds A0[i, j, k] = zero(eltype(A))
+        @inbounds A1[i, j, k] = zero(eltype(A))
+        return nothing
+    end
     return nothing
 end
 
-"The TF/SF source terms of the momentum update (3D): the incoming stresses at the time `t` [s]."
+"The TF/SF source terms of the momentum update (3D): the incoming stresses at the time `t` [s]. Each step of it is one
+launch for all parts and both passes."
 function tfs3_momentum!(backend, TS, t, dtT)
     τ = tf_steps(t / TS.dτ, typeof(dtT))
-    for p in TS.parts, χs in (false, true)
-        foreach_cell!(backend, tfs3_fill!, (p.momentum.fill, p.Dp, TS.zr, τ, χs), p.B...)
-        ssbp3_momentum_on!(backend, p.Fi, TS.G, dtT, false, TS.nd, (p.K,))
-        foreach_cell!(backend, tfs3_add!, (p.momentum.add, p.momentum.src, p.R, !χs), p.B...)
-    end
+    tfs_launch!(backend, tfs3_fill!, (TS.momentum.fill, TS.Dp, TS.zr, τ), TS.fillreg)
+    ssbp3_momentum_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
+    tfs_launch!(backend, tfs3_add!, (TS.momentum.add, TS.momentum.src), TS.addreg)
 end
 "The TF/SF source terms of the stress update (3D): the incoming velocities at the time `t` [s]."
 function tfs3_stress!(backend, TS, t, dtT)
     τ = tf_steps(t / TS.dτ, typeof(dtT))
-    for p in TS.parts, χs in (false, true)
-        foreach_cell!(backend, tfs3_fill!, (p.stress.fill, p.Dp, TS.zr, τ, χs), p.B...)
-        ssbp3_stress_on!(backend, p.Fi, TS.G, nothing, dtT, TS.nd, (p.K,))
-        foreach_cell!(backend, tfs3_add!, (p.stress.add, p.stress.src, p.R, !χs), p.B...)
-    end
+    tfs_launch!(backend, tfs3_fill!, (TS.stress.fill, TS.Dp, TS.zr, τ), TS.fillreg)
+    ssbp3_stress_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
+    tfs_launch!(backend, tfs3_add!, (TS.stress.add, TS.stress.src), TS.addreg)
 end
+
+# The launches of the source terms: the regions of all parts (3D) and of both passes in one launch each
+"Launch `f(front..., payload, i, [j,] k)` on the regions `((lo, ndr, payload), …)` (first node - 1, size), all in one go."
+tfs_launch!(backend, f, front, regions) = strips_launch!(backend, f, front, regions)
+tfs_launch!(backend::CPU, f, front, regions) = foreach_region!(backend, f, front, regions)
+"""
+The regions of the updates of the source terms, `v` on vertices and `c` on cells (`(lo, ndr, w)`), with the fields of
+each: `Fs` moved to the window `w` (3D, `tfw_at`) or the set `w` of two (2D).
+"""
+struct TFSets{S,V,C}
+    Fs::S
+    v::V
+    c::C
+end
+# (the updates of the solver, `ssbp_momentum_on!` etc., on these: `args[1]`, the fields, comes from the payload)
+ssbp_launch!(backend, f, args, nd, R::TFSets, cells) = tfs_launch!(backend, tfs_on, (f, R.Fs, Base.tail(args)), cells ? R.c : R.v)
+Base.@propagate_inbounds tfs_on(f::F, Fs, args, w, I::Vararg{Int,N}) where {F,N} = f(tfs_fields(Fs, w), args..., I...)
+@inline tfs_fields(Fi::NamedTuple, w::Tuple) = map(W -> tfw_at(W, w), Fi)
+@inline tfs_fields(Fs::Tuple{S,S}, s::Integer) where {S} = s == 0 ? Fs[1] : Fs[2]
