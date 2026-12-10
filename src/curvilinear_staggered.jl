@@ -94,34 +94,31 @@ ss_hmean(a, b, wa, wb) = a == b ? a : (a <= 0 || b <= 0) ? zero(a) : (wa + wb) /
 
 # ------------------------------------------------------------------ kernels (one point (i, k) of the vertex range nx × nz)
 
-"∂η vx at the vertices (`gx`), ∂η vz in the cells (`gz`)."
-@inline Base.@propagate_inbounds function ssbp_grad!(F, i, k)
-    (; Vx, Vz, gx, gz) = F
-    nx, nz = size(gx)
-    gx[i, k] = ss_dvc(q -> @inbounds(Vx[i, q]), k, nz)
-    i < nx && k < nz && (gz[i, k] = Vz[i, k+1] - Vz[i, k])
-    return nothing
-end
+"∂η vx at the vertex (i, k) (`n` vertices in z) and ∂η vz in the cell (i, k), where the strain rates need them."
+@inline Base.@propagate_inbounds ss_gx(Vx, i, k, n) = ss_dvc(q -> @inbounds(Vx[i, q]), k, n)
+@inline Base.@propagate_inbounds ss_gz(Vz, i, k) = Vz[i, k+1] - Vz[i, k]
 
 "The strain rates exx, ezz of the cell (i, k)."
 @inline Base.@propagate_inbounds function ss_normal_strain(F, G, i, k)
-    (; Vx, gx, gz) = F
+    (; Vx, Vz) = F
+    nz = size(Vz, 2)
     I = CartesianIndex(i, k)
-    exx = G.Ac[I] * (Vx[i+1, k] - Vx[i, k]) + G.Bc[I] * (gx[i, k] + gx[i+1, k] + gx[i, k+1] + gx[i+1, k+1]) / 4
-    return exx, G.Cc[I] * gz[I]
+    exx = G.Ac[I] * (Vx[i+1, k] - Vx[i, k]) +
+          G.Bc[I] * (ss_gx(Vx, i, k, nz) + ss_gx(Vx, i + 1, k, nz) + ss_gx(Vx, i, k + 1, nz) + ss_gx(Vx, i + 1, k + 1, nz)) / 4
+    return exx, G.Cc[I] * ss_gz(Vz, i, k)
 end
 "The engineering shear strain rate ∂z vx + ∂x vz at the vertex (i, k)."
 @inline Base.@propagate_inbounds function ss_shear_strain(F, G, i, k)
-    (; Vz, gx, gz) = F
-    nx, nz = size(gx)
+    (; Vx, Vz) = F
+    nx, nz = size(F.Sxz)
     I = CartesianIndex(i, k)
-    return G.Cv[I] * gx[I] + G.Av[I] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx) +
-           G.Bv[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(gz[a, b]), k, nz), i, nx)
+    return G.Cv[I] * ss_gx(Vx, i, k, nz) + G.Av[I] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx) +
+           G.Bv[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(ss_gz(Vz, a, b)), k, nz), i, nx)
 end
 
 "The stress update σ += dt C 𝔅 v (no tilt): σxx, σzz in the cells, σxz at the vertices (generalized Zener body if `vc !== nothing`)."
 @inline Base.@propagate_inbounds function ssbp_stress!(F, G, vc, dt, i, k)
-    nx, nz = size(F.gx)
+    nx, nz = size(F.Sxz)
     if i < nx && k < nz
         I = CartesianIndex(i, k)
         exx, ezz = ss_normal_strain(F, G, i, k)
@@ -139,7 +136,7 @@ end
 # TTI: the strain rates (cells, vertices), then the cells (normal stresses, cross terms), then the vertices (σxz)
 "TTI: the strain rates exx, ezz (cells) and exz (vertices) into `Exx`, `Ezz`, `Exz`."
 @inline Base.@propagate_inbounds function ssbp_strain!(F, G, i, k)
-    nx, nz = size(F.gx)
+    nx, nz = size(F.Sxz)
     if i < nx && k < nz
         F.Exx[i, k], F.Ezz[i, k] = ss_normal_strain(F, G, i, k)
     end
@@ -756,7 +753,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     Gm = (; AWc=loc(Ac .* Jc), AWv=loc(Av .* Wv), iMx=loc(iMx), iMz=loc(iMz), ax=loc(ax), az=loc(az))
     mem = attenuation ? (; R11=z(NM, nx - 1, nz - 1), R22=z(NM, nx - 1, nz - 1), R12=z(NM, nx, nz)) : (;)
     F = merge((; Vx=z(nx, nz - 1), Vz=z(nx - 1, nz), Sxx=z(nx - 1, nz - 1), Szz=z(nx - 1, nz - 1), Sxz=z(nx, nz),
-                 gx=z(nx, nz), gz=z(nx - 1, nz - 1), Qx=z(nx, nz), Qz=z(nx - 1, nz - 1)), mem, tfields)
+                 Qx=z(nx, nz), Qz=z(nx - 1, nz - 1)), mem, tfields)
     vel, str = (F.Vx, F.Vz), (F.Sxx, F.Szz, F.Sxz)
     nd = (nx, nz)
     G = (; tti, Gq, Gm, Gs, metric, Gt, Gv)
@@ -786,7 +783,6 @@ function ssbp_momentum_on!(backend, F, G, dtT, damp, nd, R)
 end
 "σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
 function ssbp_stress_on!(backend, F, G, vc, dtT, nd, R)
-    ssbp_launch!(backend, ssbp_grad!, (F,), nd, R, false)
     if G.Gt !== nothing                             # (TTI; resolved at compile time)
         ssbp_launch!(backend, ssbp_strain!, (F, G.metric), nd, R, false)
         ssbp_launch!(backend, ssbp_tti_cells!, (F, G.Gt, vc, dtT), nd, R, true)

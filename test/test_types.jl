@@ -71,7 +71,7 @@ end
     for T in (Float32, Float64)
         O = SeismicWavePC.ssbp_operators(m; T)
         vc = SeismicWavePC.memory_coefficients(SeismicWavePC.relaxation_times(0.05, 5.0), 0.01, T)
-        for (f, args) in ((SeismicWavePC.ssbp_grad!, (O.F,)), (SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, vc, T(0.01))),
+        for (f, args) in ((SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, vc, T(0.01))),
                           (SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, nothing, T(1))), (SeismicWavePC.ssbp_q!, (O.F, O.G.Gq)),
                           (SeismicWavePC.ssbp_momentum!, (O.F, O.G.Gm, T(0.01), true)))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
