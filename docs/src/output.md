@@ -33,5 +33,10 @@ For an explosion in a homogeneous medium the curl is zero to round-off and the d
   On several MPI processes, process 0 collects every plane and writes the files. With `pieces = true` every process writes
   the points of its own subdomain to files of its own (`swpc.3d.fs.v.0000.nc`, …), without communication, so that no process
   holds a whole plane: for runs on many processes or with large planes.
+  On curvilinear grids the points lie on the node columns: `fs` is the topography, `xy` planes and sections are sampled at
+  regular heights (zero, and the medium NaN, above the topography). With `sbp = :staggered` (one process) every component
+  is interpolated linearly from its staggered points around a plane point, and `:ps` comes from the strain operator of the
+  solver (the divergence in the cells, the rotation where the shear strains live); the velocity is that after the step,
+  as in the `callback` frames.
 - `s = read_snapshots("snapshots/swpc.3d.fs.v.nc")` reads the snapshots of a plane, whether in one file or in pieces:
   `s.axes`, `s.t`, `s["Vx", k]` (snapshot `k`), `s["max-H"]` (a field without time).

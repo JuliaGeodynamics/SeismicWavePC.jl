@@ -1,6 +1,6 @@
 # Type stability: JET must not find runtime dispatch in SeismicWavePC, except at the boundaries with
 # GeophysicalModelGenerator (whose CartData stores coordinates and fields untyped) and in Printf output.
-using Test, JET
+using Test, JET, NCDatasets
 
 @testset "type stability (JET)" begin
     model = test_model(:psv)
@@ -173,6 +173,21 @@ end
             @test isempty(reports)
         end
     end
+    # snapshot planes: a point of a plane (with the divergence and rotation, P-SV and 3D), and their update
+    for T in (Float32, Float64), O in (SW.ssbp_operators(tti; T), SW.ssbp_sh_operators(m; T), SW.ssbp3_operators(t3; T))
+        nv, ps = length(O.vel), O.divrot !== nothing
+        D = ps ? map(t -> zeros(T, ntuple(d -> size(O.Zm, d) - t[d], O.N)...), O.divrot.k) : nothing
+        ng = nv + (ps ? length(D) : 0)
+        P = (; L=ones(Int32, ng, 2^O.N, 2), w=rand(T, ng, 2^O.N, 2))
+        calls = Any[(SW.ssbp_plane!, (zeros(T, 2, 2nv + (ps ? length(D) : 0)), zeros(T, 2, nv), zeros(T, 2, 3), O.vel, D, P, T(0.01), store, 2))
+                 for store in (false, true)]
+        ps && push!(calls, O.N == 3 ? (SW.ssbp3_divrot!, (D, O.F, O.divrot.G, 3, 4, 2)) : (SW.ssbp_divrot!, (D, O.F, O.divrot.G, 3, 4)))
+        for (f, args) in calls
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
     for T in (Float32, Float64), O in (SW.ssbp_operators(m; T), SW.ssbp_sh_operators(m; T), SW.ssbp3_operators(m3; T))
         nv, ns, nb = length(O.vel), length(O.str), 2^O.N
         ng = nv + ns + length(O.greck)
@@ -227,12 +242,13 @@ end
 # sources, stations, sponge, teleseismic wave (P-SV, SH, 3D), frames to a callback (models of < 4096 nodes: one task per loop, no threads
 # to start), and JET finds no runtime dispatch in them
 ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
+divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.nd)
 @testset "staggered SBP: the time steps" begin
     SW = SeismicWavePC
     # (the defaults of simulate_curvilinear)
     base = (; dims=2, wave=:psv, dt=nothing, nt=105, tmax=nothing, stations=Station[], stf=:kupper, tbeg=0.0, absorber=:impedance,
             na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0, record_every=1, density_unit=:kg_m3, snapshot_every=10,
-            snapshot_dir="snapshots", callback=(d, t) -> nothing, checkpoint=nothing, checkpoint_every=0, restart=false,
+            snapshot_dir="snapshots", callback=(d, t) -> nothing, snapshots=nothing, checkpoint=nothing, checkpoint_every=0, restart=false,
             backend=SW.KernelAbstractions.CPU(), T=Float32, verbose=false, wavefield=false, jump=0.05)
     hill = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.8exp(-x^2 / 8), x -> -4.0]; dz=0.5, bottom=-14, sbp=:staggered)
     flat = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0, x -> -3.0]; dz=0.5, bottom=-14, sbp=:staggered)
@@ -265,7 +281,14 @@ ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
              "SH TTI Q" => (med(hill; q=true, tti=true), (; sources=sh, stations=st, wave=:sh)),
              "SH wave TTI Q body" => (med(flat; q=true, tti=true, body=true), (; sources=shwave, stations=st, wave=:sh)),
              "3D" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3)),
-             "3D wave" => (med(mesh3w), (; dims=3, sources=wave3, stations=st3))]
+             "3D wave" => (med(mesh3w), (; dims=3, sources=wave3, stations=st3)),
+             # (snapshot planes: written at n = 0 only, the files allocate; the divergence and rotation on their own below)
+             "planes" => (med(hill; tti=true), (; sources=pts, stations=st, snapshot_every=1000, snapshot_dir=mktempdir(),
+                                                snapshots=Snapshots(xz=true, quantities=(:v, :u, :ps)))),
+             "SH planes" => (med(hill), (; sources=sh, stations=st, wave=:sh, snapshot_every=1000, snapshot_dir=mktempdir(),
+                                         snapshots=Snapshots(xz=true, quantities=(:v, :u)))),
+             "3D planes" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3, snapshot_every=1000, snapshot_dir=mktempdir(),
+                                                  snapshots=Snapshots(fs=true, xy=-2.0, quantities=(:v, :u, :ps))))]
     for (name, (m, k)) in cases
         P = SW.ssbp_setup(m; base..., k...)
         SW.ssbp_steps!(P, 1:5)
@@ -273,6 +296,10 @@ ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
             bytes = ssbp_steps_allocated(P, 6:105)
             bytes == 0 || println("$name: $bytes bytes in 100 steps")
             @test bytes == 0
+            if P.planes !== nothing && P.planes.D !== nothing
+                divrot_allocated(P, P.planes)
+                @test divrot_allocated(P, P.planes) == 0
+            end
         end
         reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SW.ssbp_steps!(P, 1:5))
         # (allowed: @printf, and the source time functions (untyped in the sources) when a source window is filled)

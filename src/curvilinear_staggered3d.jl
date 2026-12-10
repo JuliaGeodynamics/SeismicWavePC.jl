@@ -51,29 +51,33 @@ end
     eyy = G.Ayc[j] * (Vy[i, j+1, k] - Vy[i, j, k]) + G.Byc[I] * (Gy[i, j, k] + Gy[i, j+1, k] + Gy[i, j, k+1] + Gy[i, j+1, k+1]) / 4
     return exx, eyy, G.Cc[I] * Gz[I]
 end
-"The engineering shear strain rate eyz on the x-edge (i, j, k)."
-@inline Base.@propagate_inbounds function ss3_eyz(F, G, i, j, k)
+# The engineering shear strain rates on the edges, from their terms (also the rotation: the difference of the two derivatives)
+@inline Base.@propagate_inbounds ss3_eyz(F, G, i, j, k) = ((a, b, c) = ss3_eyz_terms(F, G, i, j, k); a + b + c)
+@inline Base.@propagate_inbounds ss3_exz(F, G, i, j, k) = ((a, b, c) = ss3_exz_terms(F, G, i, j, k); a + b + c)
+@inline Base.@propagate_inbounds ss3_exy(F, G, i, j, k) = ((a, b, c, d) = ss3_exy_terms(F, G, i, j, k); a + b + c + d)
+"The terms of eyz on the x-edge (i, j, k): ∂z vy, and ∂y vz in two (Ay ∂ψ vz, By ∂η vz)."
+@inline Base.@propagate_inbounds function ss3_eyz_terms(F, G, i, j, k)
     (; Vz, Gy, Gz) = F
     ny, nz = size(Gy, 2), size(Gy, 3)
     I = CartesianIndex(i, j, k)
-    return G.Cx[I] * Gy[I] + G.Ayv[j] * ss_dvc(q -> @inbounds(Vz[i, q, k]), j, ny) +
+    return G.Cx[I] * Gy[I], G.Ayv[j] * ss_dvc(q -> @inbounds(Vz[i, q, k]), j, ny),
            G.Byx[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(Gz[i, a, b]), k, nz), j, ny)
 end
-"The engineering shear strain rate exz on the y-edge (i, j, k)."
-@inline Base.@propagate_inbounds function ss3_exz(F, G, i, j, k)
+"The terms of exz on the y-edge (i, j, k): ∂z vx, and ∂x vz in two (Ax ∂ξ vz, Bx ∂η vz)."
+@inline Base.@propagate_inbounds function ss3_exz_terms(F, G, i, j, k)
     (; Vz, Gx, Gz) = F
     nx, nz = size(Gx, 1), size(Gx, 3)
     I = CartesianIndex(i, j, k)
-    return G.Cy[I] * Gx[I] + G.Axv[i] * ss_dvc(q -> @inbounds(Vz[q, j, k]), i, nx) +
+    return G.Cy[I] * Gx[I], G.Axv[i] * ss_dvc(q -> @inbounds(Vz[q, j, k]), i, nx),
            G.Bxy[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(Gz[a, j, b]), k, nz), i, nx)
 end
-"The engineering shear strain rate exy on the z-edge (i, j, k)."
-@inline Base.@propagate_inbounds function ss3_exy(F, G, i, j, k)
+"The terms of exy on the z-edge (i, j, k): ∂y vx in two (Ay ∂ψ vx, By ∂η vx), then ∂x vy in two."
+@inline Base.@propagate_inbounds function ss3_exy_terms(F, G, i, j, k)
     (; Vx, Vy, Gx, Gy) = F
     nx, ny = size(Gx, 1), size(Gy, 2)
     I = CartesianIndex(i, j, k)
-    return G.Ayv[j] * ss_dvc(q -> @inbounds(Vx[i, q, k]), j, ny) + G.Byz[I] * ss_pcv(a -> @inbounds(Gx[i, a, k] + Gx[i, a, k+1]) / 2, j, ny) +
-           G.Axv[i] * ss_dvc(q -> @inbounds(Vy[q, j, k]), i, nx) + G.Bxz[I] * ss_pcv(a -> @inbounds(Gy[a, j, k] + Gy[a, j, k+1]) / 2, i, nx)
+    return G.Ayv[j] * ss_dvc(q -> @inbounds(Vx[i, q, k]), j, ny), G.Byz[I] * ss_pcv(a -> @inbounds(Gx[i, a, k] + Gx[i, a, k+1]) / 2, j, ny),
+           G.Axv[i] * ss_dvc(q -> @inbounds(Vy[q, j, k]), i, nx), G.Bxz[I] * ss_pcv(a -> @inbounds(Gy[a, j, k] + Gy[a, j, k+1]) / 2, i, nx)
 end
 
 "The normal stresses of a cell from the parts P, S of its stress rate."
@@ -299,6 +303,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     MU = moduli.(map(A -> sides(A)[2], nodes)...)
     DN = ntuple(q -> getindex.(MD, q), 14)
     UP = ntuple(q -> getindex.(MU, q), 14)
+    nodemed() = ss_nodemed(q -> DN[q], q -> UP[q])
     # a location kind t = (ξ, ψ, η), true: between two nodes; `rng`: the nodes around index i along an axis
     rng(c, i) = c ? (i:i+1) : (i:i)
     dims(t) = (nx - t[1], ny - t[2], nz - t[3])
@@ -474,13 +479,15 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     ckfields = (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy, keys(mem)...)     # (the fields of a checkpoint)
     nd = sz
     G = (; tti, Gq, Gm, Gs, metricG, Gt, Ge)
+    # (snapshot planes, `:ps`: the divergence in the cells, the rotation (x, y, z) on the x-, y- and z-edges)
+    divrot = (; k=(tc, tx, ty, tz), on! = ssbp3_divrot_on!, G=metricG)
     momentum!(dtT, damp, sp=nothing) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, nothing)      # (sp: no sponge in the kernels, `ksponge`)
     stress!(vc, dtT, sp=nothing) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, nothing)
     layout = (; N=3, gax=(gx, gy), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
               rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), ksponge=nothing)
     return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!,
-                          stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, dev, loc, z))
+                          stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, divrot, nodemed, dev, loc, z))
 end
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of

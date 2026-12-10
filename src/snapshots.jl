@@ -23,7 +23,8 @@ components are at the cell centres with x east, y north and z up, and `t` is the
 
 On curvilinear grids the points are the nodes of the mesh columns: `fs` is the topography, `xy` planes and the sections are
 interpolated at regular heights (zero, and medium NaN, above the topography); the divergence and rotation (`:ps`) from the
-SBP operators at the nodes.
+SBP operators at the nodes. With `sbp = :staggered` (one process) the components are interpolated linearly from their
+staggered points, the divergence and rotation from the strain operator of the solver.
 """
 struct Snapshots
     xy::Union{Nothing,Float64}
@@ -160,21 +161,27 @@ this rank to its own files.
 function write_planes(planes, mode, isnap, t, scale, parallel, me)
     fields = snapshot_fields(mode)
     for p in planes
-        if p.pieces
-            isempty(p.files) && continue
-            G = Float64.(Array(p.B))
-        else
-            G = zeros(p.npoints, size(p.B, 2))
-            G[p.own, :] .= Array(p.B)[1:length(p.own), :]
-            parallel && MPI.Allreduce!(G, +, MPI.COMM_WORLD)
-            me == 0 || continue
-        end
+        p.pieces && isempty(p.files) && continue
+        G = plane_rows(p, parallel)
+        p.pieces || me == 0 || continue
         for (q, file) in p.files
             vars, _, cols = fields[q]
             f = q === :ps ? scale * 1e-3 : scale
             snapshot_append(file, isnap, t, Dict(v => reshape(G[:, c] .* f, p.shape) for (v, c) in zip(vars, cols)))
         end
     end
+end
+
+"""
+The rows of the plane `p` (its buffer `B`): in pieces those of this rank, else the whole plane collected from all ranks.
+(One type in both cases: the time loop of the staggered SBP solver calls the writer without runtime dispatch.)
+"""
+function plane_rows(p, parallel)
+    p.pieces && return Float64.(Array(p.B))
+    G = zeros(p.npoints, size(p.B, 2))
+    G[p.own, :] .= Array(p.B)[1:length(p.own), :]
+    parallel && MPI.Allreduce!(G, +, MPI.COMM_WORLD)
+    return G
 end
 
 "Peak values of the horizontal planes, written to their velocity files at the end (all ranks take part)."

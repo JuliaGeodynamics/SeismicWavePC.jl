@@ -106,7 +106,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
-    (; nx, nz, gx, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, d1, Jc, Wv) =
+    (; nx, nz, gx, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, d1, Jc, Wv, nodemed) =
         ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump)
     # the metric: (c, v) points (σxy), (v, c) points (σyz)
     xξ = diff(gx)
@@ -190,7 +190,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
             ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
-            momentum!, stress!, iMy, Jc, Wv, dev, loc, z)
+            momentum!, stress!, iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z)
 end
 
 # (on the whole grid, `R = nothing`, or on the ranges `R` of `ssbp_launch!`: the source terms of a teleseismic wave)

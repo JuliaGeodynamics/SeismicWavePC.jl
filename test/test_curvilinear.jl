@@ -1737,4 +1737,102 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         ekw = (; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=0.05, verbose=false, check_resolution=false)
         @test_throws "one TeleseismicWave" simulate(m; ekw..., sources=[w45, w45])
     end
+    cvpart(2) && @testset "staggered SBP 2/1: snapshot planes (netCDF)" begin
+        # 3D: the free surface against the wavefield at the top nodes, a horizontal plane through the hill (zero and NaN above
+        # it), the displacement against that of stations on the same nodes (the plane after step n: u(tₙ₊₁)), the peaks
+        topos(x, y) = 1.0 * exp(-(x^2 + y^2) / 10)
+        mesh = curvilinear_mesh(range(-6, 6, length=31), range(-5, 5, length=26), [topos]; dz=0.4, bottom=-8, sbp=:staggered)
+        o = ones(size(mesh.x.val))
+        m = addfield(mesh, (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o))
+        nst = [Station("n$q", x, y, 0.0; surface=true) for (q, (x, y)) in enumerate(((-2.0, 0.6), (0.4, -1.4), (3.2, 2.2)))]
+        kw = (; grid=:curvilinear, sbp=:staggered, tmax=1.5, sources=[DoubleCoupleSource(-1.0, 0.5, -5.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0)],
+              T=Float64, verbose=false, stations=nst)
+        dir = mktempdir()
+        last = Ref{Any}()
+        r = simulate(m; kw..., snapshot_every=20, snapshot_dir=dir, snapshots=Snapshots(fs=true, xy=0.3, quantities=(:v, :u)),
+                     callback=(w, t) -> (last[] = (copy(w.fields.V[3]), t)))
+        s, su = read_snapshots(joinpath(dir, "swpc.3d.fs.v.nc")), read_snapshots(joinpath(dir, "swpc.3d.fs.u.nc"))
+        V, t = last[]
+        k = length(s.t)
+        @test s.t[end] ≈ t rtol = 1e-6
+        @test s["Vz", k] ≈ V[:, :, end] rtol = 1e-6                                 # (Float32 in the file)
+        x, y = s.axes[1][2], s.axes[2][2]
+        dt = r.t[2] - r.t[1]
+        k = findlast(t -> round(Int, t / dt) + 2 <= length(r.t), su.t)
+        n = round(Int, su.t[k] / dt)
+        for (q, st) in enumerate(nst), (c, nm) in enumerate(("Ux", "Uy", "Uz"))
+            i, j = argmin(abs.(x .- st.x)), argmin(abs.(y .- st.y))
+            @test su[nm, k][i, j] ≈ r.u[n+2, c, q] rtol = 1e-5 atol = 1e-6 * maximum(abs, r.u[:, :, q])
+        end
+        @test all(>(0), s["max-A"]) && maximum(s["max-V"]) >= maximum(abs, s["Vz", k])
+        xy = read_snapshots(joinpath(dir, "swpc.3d.xy.v.nc"))
+        air = isnan.(xy["rho"])
+        @test 0 < count(air) < length(air) && all(iszero, xy["Vz", length(xy.t)][air]) && all(r -> isapprox(r, 2600; rtol=1e-6), xy["rho"][.!air])
+        # restart: the planes go on from the checkpoint (displacement, peaks)
+        f = joinpath(mktempdir(), "ck")
+        d1, d2 = mktempdir(), mktempdir()
+        pk = (; snapshot_every=20, snapshots=Snapshots(fs=true, quantities=(:v, :u)))
+        simulate(m; kw..., pk..., snapshot_dir=d1)
+        @test_throws "interrupted" simulate(m; kw..., pk..., snapshot_dir=d2, checkpoint=f, checkpoint_every=30,
+                                            callback=(w, t) -> t > 0.8 && error("interrupted"))
+        simulate(m; kw..., pk..., snapshot_dir=d2, checkpoint=f, checkpoint_every=30, restart=true)
+        a, b = (read_snapshots(joinpath(d, "swpc.3d.fs.u.nc")) for d in (d1, d2))
+        @test a["Uz", length(a.t)] == b["Uz", length(b.t)] && a.t[end] == b.t[end]
+        @test read_snapshots(joinpath(d1, "swpc.3d.fs.v.nc"))["max-A"] == read_snapshots(joinpath(d2, "swpc.3d.fs.v.nc"))["max-A"]
+        # 2D P-SV and SH: the section of the model
+        topo2(x) = 1.0 * exp(-x^2 / 10)
+        mesh = curvilinear_mesh(range(-6, 6, length=31), [topo2]; dz=0.4, bottom=-8, sbp=:staggered)
+        o = ones(size(mesh.x.val))
+        m2 = addfield(mesh, (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o))
+        for (wave, src, nm) in ((:psv, ForceSource(0.0, 0.0, -3.0; fz=1e14), "Vz"), (:sh, ForceSource(0.0, 0.0, -3.0; fy=1e14), "Vy"))
+            dir = mktempdir()
+            simulate(m2; kw..., stations=Station[], wave, sources=src, snapshot_every=5, snapshot_dir=dir, snapshots=Snapshots(xz=true))
+            s = read_snapshots(joinpath(dir, "swpc.$wave.xz.v.nc"))
+            air = isnan.(s["rho"])
+            @test first.(s.axes) == ("x", "z") && maximum(abs, s[nm, length(s.t)]) > 0 && any(air) && all(iszero, s[nm, length(s.t)][air])
+        end
+        @test_throws "SH snapshots have no :ps" simulate(m2; kw..., wave=:sh, sources=ForceSource(0.0, 0.0, -3.0; fy=1e14), snapshot_every=20,
+                                                         snapshot_dir=mktempdir(), snapshots=Snapshots(xz=true, quantities=(:ps,)))
+        @test_throws "only xz" simulate(m2; kw..., snapshot_every=20, snapshot_dir=mktempdir(), snapshots=Snapshots(fs=true))
+        # the divergence and rotation (:ps), 2D with a hill and an interface: against centred differences of the velocities on
+        # the plane (away from the interface; measured: 2.9 %, 2.0 %, the error of the differences)
+        topop(x) = 1.0 * exp(-x^2 / 8)
+        mohop(x) = -6.0 + 0.5 * sin(2π * x / 12)
+        mesh = curvilinear_mesh(range(-15, 15, length=301), [topop, mohop]; dz=0.1, bottom=-15, sbp=:staggered)
+        X, Z = mesh.x.val, mesh.z.val
+        low = Z .< mohop.(X) .- 1e-9
+        mp = addfield(mesh, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 4.0), vs=ifelse.(low, 3.75, 2.3)))
+        dir = mktempdir()
+        simulate(mp; grid=:curvilinear, sbp=:staggered, tmax=3.6, sources=DoubleCoupleSource(2.0, 0.0, -4.0; Mw=3.0, strike=0, dip=45, rake=90, trise=1.0),
+                 T=Float64, verbose=false, snapshot_every=200, snapshot_dir=dir, snapshots=Snapshots(xz=true, quantities=(:v, :ps)))
+        v, p = read_snapshots(joinpath(dir, "swpc.psv.xz.v.nc")), read_snapshots(joinpath(dir, "swpc.psv.xz.ps.nc"))
+        @test p.variables ⊇ ["divergence", "rotation"]
+        x, d = v.axes[1][2], v.axes[2][2]
+        k = length(v.t)
+        Vx, Vz, D, R = v["Vx", k], v["Vz", k], p["divergence", k], p["rotation", k]
+        I = [(i, j) for i in 20:length(x)-20, j in 2:length(d)-1 if !iszero(Vx[i, j-1]) && -d[j] < topop(x[i]) - 0.5 && abs(-d[j] - mohop(x[i])) > 0.5]
+        ∂x(A, i, j) = (A[i+1, j] - A[i-1, j]) / (1e3 * (x[i+1] - x[i-1]))
+        ∂z(A, i, j) = -(A[i, j+1] - A[i, j-1]) / (1e3 * (d[j+1] - d[j-1]))             # (z up; the axis is depth)
+        dfd, rfd = [∂x(Vx, i, j) + ∂z(Vz, i, j) for (i, j) in I], [∂z(Vx, i, j) - ∂x(Vz, i, j) for (i, j) in I]
+        @test norm([D[i, j] for (i, j) in I] - dfd) < 0.04norm(dfd)
+        @test norm([R[i, j] for (i, j) in I] - rfd) < 0.04norm(rfd)
+        # 3D: the rotation about y on a section, about z on a horizontal plane (measured: 6.7 %, 5.3 %; 200 m)
+        mesh = curvilinear_mesh(range(-6, 6, length=61), range(-5, 5, length=51), [topos]; dz=0.2, bottom=-6, sbp=:staggered)
+        o = ones(size(mesh.x.val))
+        dir = mktempdir()
+        simulate(addfield(mesh, (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o)); kw..., stations=Station[], tmax=2.0, snapshot_every=50,
+                 snapshot_dir=dir, snapshots=Snapshots(xy=-2.0, xz=0.5, quantities=(:v, :ps)))
+        for (pl, a, b, rot) in (("xz", "Vx", "Vz", "rot_y"), ("xy", "Vx", "Vy", "rot_z"))
+            v, p = read_snapshots(joinpath(dir, "swpc.3d.$pl.v.nc")), read_snapshots(joinpath(dir, "swpc.3d.$pl.ps.nc"))
+            k = length(v.t)
+            A, B, R = v[a, k], v[b, k], p[rot, k]
+            g1, g2 = v.axes[1][2], v.axes[2][2]
+            s2 = pl == "xz" ? -1 : 1                                                   # (the axis z is depth)
+            d1(F, i, j) = (F[i+1, j] - F[i-1, j]) / (1e3 * (g1[i+1] - g1[i-1]))
+            d2(F, i, j) = s2 * (F[i, j+1] - F[i, j-1]) / (1e3 * (g2[j+1] - g2[j-1]))
+            J = [(i, j) for i in 3:length(g1)-2, j in 3:length(g2)-2 if pl == "xy" || -g2[j] < topos(g1[i], 0.5) - 0.6]
+            fd = pl == "xz" ? [d2(A, i, j) - d1(B, i, j) for (i, j) in J] : [d1(B, i, j) - d2(A, i, j) for (i, j) in J]
+            @test norm([R[i, j] for (i, j) in J] - fd) < 0.08norm(fd)
+        end
+    end
 end

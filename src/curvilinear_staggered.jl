@@ -109,10 +109,15 @@ ss_hmean(a, b, wa, wb) = a == b ? a : (a <= 0 || b <= 0) ? zero(a) : (wa + wb) /
 end
 "The engineering shear strain rate ∂z vx + ∂x vz at the vertex (i, k)."
 @inline Base.@propagate_inbounds function ss_shear_strain(F, G, i, k)
+    a, b, c = ss_shear_terms(F, G, i, k)
+    return a + b + c
+end
+"Its terms at the vertex (i, k): ∂z vx, and ∂x vz in two (A ∂ξ vz, B ∂η vz; also the rotation ∂z vx - ∂x vz)."
+@inline Base.@propagate_inbounds function ss_shear_terms(F, G, i, k)
     (; Vx, Vz) = F
     nx, nz = size(F.Sxz)
     I = CartesianIndex(i, k)
-    return G.Cv[I] * ss_gx(Vx, i, k, nz) + G.Av[i] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx) +
+    return G.Cv[I] * ss_gx(Vx, i, k, nz), G.Av[i] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx),
            G.Bv[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(ss_gz(Vz, a, b)), k, nz), i, nx)
 end
 
@@ -245,6 +250,20 @@ Base.@propagate_inbounds function ssbp_inject!(fields, S, it, f)
     return nothing
 end
 
+"""
+The 2^N points of kind `t` (a grid of size `m`) around `p` (fractional node indices) as linear indices, and their
+(multi)linear weights (linear extrapolation outside): sources, stations and snapshot planes.
+"""
+function ss_weights(m::NTuple{N,Int}, t, p) where {N}
+    ax = ntuple(N) do d
+        off = 0.5t[d]
+        j = clamp(floor(Int, p[d] - off), 1, m[d] - 1)
+        f = p[d] - off - j
+        (j, (1 - f, f))
+    end
+    LI = LinearIndices(m)
+    return [(LI[ntuple(d -> ax[d][1] + c[d], N)...], prod(ax[d][2][1+c[d]] for d in 1:N)) for c in Iterators.product(ntuple(_ -> 0:1, N)...)][:]
+end
 # Stations: (multi)linear interpolation (linear extrapolation half a cell to the surface) from the table `g` (the
 # velocities, then the stresses, then the recording moduli): linear indices `St.L[g, :, n]` and weights `St.w[g, :, n]`.
 Base.@propagate_inbounds function ss_samp(A, St, g, n)
@@ -392,6 +411,13 @@ function ssbp_save(ckp, state, it, nt, every, backend, meta)
     save_state(ckp, it, nt, state; meta)
 end
 
+"The elastic medium (ρ, λ, μ) at the nodes, the mean of both sides (`dn(q)`, `up(q)`: ρ, vp, vs for q = 1, 2, 3): snapshot planes."
+function ss_nodemed(dn, up)
+    mu(S) = S(1) .* S(3) .^ 2
+    lam(S) = S(1) .* S(2) .^ 2 .- 2 .* mu(S)
+    return (; rho=(dn(1) .+ up(1)) ./ 2, lambda=(lam(dn) .+ lam(up)) ./ 2, mu=(mu(dn) .+ mu(up)) ./ 2)
+end
+
 # ------------------------------------------------------------------ the solver
 
 """
@@ -403,7 +429,7 @@ curvilinear_staggered.jl). The mesh: vertical columns, x (and y) and z increasin
 one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:cerjan`, `:none`; attenuation; VTI and
 TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and a
 `TeleseismicWave` (2D P-SV `:p` or `:sv`, 2D SH `:sh`, 3D any; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
-(`snapshot_every`, `callback`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
+(`snapshot_every`, `callback`), snapshot planes (`snapshots`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
 
 The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describe their layout: the grids of the fields
 (kind t: per axis whether a point lies between two nodes), the force and moment components on each field and the 1/mass,
@@ -417,7 +443,7 @@ end
 "The setup of `simulate_ssbp` (same keywords): the operators, the sources and stations, the outputs; `P` for `ssbp_steps!`."
 function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, dt, nt, tmax, sources, stations, stf, tbeg,
                     absorber, na, fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback,
-                    checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump) where {FT}
+                    snapshots, checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump) where {FT}
     srcs = sources isa AbstractVector ? sources : [sources]
     all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
@@ -473,18 +499,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         k0 = clamp(searchsortedlast(col, z), 1, sz[N] - 1)
         return (map(sum, h)..., k0 + (z - col[k0]) / (col[k0+1] - col[k0]))
     end
-    "the 2^N points of kind t around p (fractional node indices) and their (multi)linear weights (linear extrapolation outside)"
-    function weights(t, p)
-        m = kdims(t)
-        ax = ntuple(N) do d
-            off = 0.5t[d]
-            j = clamp(floor(Int, p[d] - off), 1, m[d] - 1)
-            f = p[d] - off - j
-            (j, (1 - f, f))
-        end
-        LI = LinearIndices(m)
-        return [(LI[ntuple(d -> ax[d][1] + c[d], N)...], prod(ax[d][2][1+c[d]] for d in 1:N)) for c in Iterators.product(ntuple(_ -> 0:1, N)...)][:]
-    end
+    weights(t, p) = ss_weights(kdims(t), t, p)
     forces = ForceSource[s for s in srcs if s isa ForceSource]                       # (typed: the source windows)
     moments = MomentTensorSource[s for s in srcs if s isa MomentTensorSource]
     "the source entries: field q, linear index, amplitude (weight × 1/mass or 1/W × the source component), source"
@@ -534,7 +549,9 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     rec = O.z(nrec, 2nv + 2ns, nst)
     acc, prev = O.z(nv, nst), O.z(nv, nst)
     WF = ssbp_wavefield(O, backend)
-    movie = (snapshot_every > 0 && callback === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
+    # netCDF planes (curvilinear_staggered_snapshots.jl); the ParaView frames without them, or to the callback
+    planes = snapshots === nothing ? nothing : setup_planes_ssbp(snapshots, O, snapshot_dir, backend)
+    movie = (snapshot_every > 0 && callback === nothing && planes === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
         @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
                 N == 3 ? "3D" : uppercase(string(wave)), join(sz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "), nt, Δt,
@@ -545,11 +562,12 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
                                       (N == 3 ? " × $(TS.info.j1)–$(TS.info.j2)" : "") * ", rows ≥ $(TS.info.kB)")
     end
     ckmeta = (; dt=Δt, tbeg=Float64(tbeg))
-    ckp, state, it0 = ssbp_checkpoint(F, O.ckfields, (rec, acc, prev), checkpoint, restart, nt, verbose, ckmeta)
+    pstate = planes === nothing ? () : Tuple(Iterators.flatten((p.U, p.PK) for p in planes.list))
+    ckp, state, it0 = ssbp_checkpoint(F, O.ckfields, (rec, acc, prev, pstate...), checkpoint, restart, nt, verbose, ckmeta)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
     return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS, tfs_m!, tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
-            record_every, snapshot_every, snapshot_dir, callback, movie, WF, ckp, state, ckmeta, checkpoint_every, verbose, wall,
+            record_every, snapshot_every, snapshot_dir, callback, movie, WF, planes, ckp, state, ckmeta, checkpoint_every, verbose, wall,
             # (the result)
             nrec, nv, ns, stations, vnames=O.vnames, snames=O.snames, wavefield)
 end
@@ -558,7 +576,7 @@ end
     ssbp_steps!(P, its)
 
 The time steps `its` of the staggered SBP solvers (`P`: `ssbp_setup`): the leapfrog of v and σ, the source terms of a
-teleseismic wave, the sponge, the sources, the stations, frames of the wavefield and checkpoints.
+teleseismic wave, the sponge, the sources, the stations, snapshot planes, frames of the wavefield and checkpoints.
 """
 function ssbp_steps!(P, its)
     (; backend, momentum!, stress!, vel, str, TS, sponge, spm, sps, vc, dt, dtT, tbeg, FS, MS, nst, St, rec, acc, prev, record_every) = P
@@ -575,7 +593,8 @@ function ssbp_steps!(P, its)
         TS === nothing || P.tfs_s!(backend, TS, tbeg + (n + 0.5) * dt, dtT)
         ssbp_sponge!(str, sponge, Val(2))
         MS.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(P.Wm, it), -one(dtT)))
-        P.snapshot_every > 0 && n % P.snapshot_every == 0 && ssbp_frame(P, n)
+        P.planes === nothing || ssbp_planes!(P.planes, P, n)
+        P.snapshot_every > 0 && n % P.snapshot_every == 0 && (P.planes === nothing || P.callback !== nothing) && ssbp_frame(P, n)
         ssbp_save(P.ckp, P.state, it, P.nt, P.checkpoint_every, backend, P.ckmeta)
         P.verbose && (it % max(1, P.nt ÷ 10) == 0 || it == P.nt) && ssbp_progress(P, it)
     end
@@ -606,6 +625,7 @@ function ssbp_finish(P)
     (; nrec, nv, ns) = P
     KernelAbstractions.synchronize(P.backend)
     P.movie === nothing || movie_paraview(P.movie)
+    P.planes === nothing || write_peaks(P.planes.list, P.planes.quantities, P.planes.mode, 1.0, false, 0)
     P.verbose && @printf("  finished in %.2f s\n", time() - P.wall)
     traces = Float64.(Array(P.rec))
     return Seismograms(collect(P.tbeg .+ (0:nrec-1) .* (P.record_every * P.dt)), traces[:, 1:nv, :], traces[:, nv+1:2nv, :],
@@ -697,8 +717,9 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump)
     # the norms: cell areas, the dual areas of the vertices (¼ of the adjacent cells) and of the velocity points (½)
     adj(i, k) = ((a, b) for a in max(i - 1, 1):min(i, nx - 1), b in max(k - 1, 1):min(k, nz - 1))
     Wv = [sum(Jc[a, b] for (a, b) in adj(i, k)) / 4 for i in 1:nx, k in 1:nz]
+    nodemed() = ss_nodemed(dn, up)
     return (; nx, nz, gx, Zw, Zm, f, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv,
-            Jc, adj, Wv)
+            Jc, adj, Wv, nodemed)
 end
 
 """
@@ -712,7 +733,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
-    (; nx, nz, gx, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv, Jc, adj, Wv) =
+    (; nx, nz, gx, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv, Jc, adj, Wv, nodemed) =
         ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump)
     Wx = [sum(Jc[a, c] for a in max(i - 1, 1):min(i, nx - 1)) / 2 for i in 1:nx, c in 1:nz-1]
     Wz = [sum(Jc[c, b] for b in max(k - 1, 1):min(k, nz - 1)) / 2 for c in 1:nx-1, k in 1:nz]
@@ -792,11 +813,13 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     momentum!(dtT, damp, sp=nothing) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, nothing, sp)
     stress!(vc, dtT, sp=nothing) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, nothing, sp)
     tc, tv = (true, true), (false, false)
+    # (snapshot planes, `:ps`: the divergence in the cells, the rotation at the vertices)
+    divrot = (; k=(tc, tv), on! = ssbp_divrot_on!, G=G.metric)
     layout = (; N=2, gax=(gx,), velk=((false, true), (true, false)), strk=(tc, tc, tv), fcol=(1, 3), iM=(iMx, iMz), mcol=(1, 3, 5),
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
               snames=(:xx, :zz, :xz), ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
     return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, iMx, iMz, Jc, Wv,
-                          dev, loc, z))
+                          nd, divrot, nodemed, dev, loc, z))
 end
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of

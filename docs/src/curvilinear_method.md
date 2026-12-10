@@ -100,10 +100,16 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   grows with the surface of the box, the solver's with the volume: at 101 × 101 × 67 nodes with a box that fills most of
   the model a step costs 1.7–1.9 times one without the wave on the CPU and 2.3–2.4 times on a GPU (Metal, Float32:
   2.5–3.1 ms instead of 1.0–1.3 ms). The injection keeps no state but the time: checkpoints and restarts work with it.
+- **Snapshot planes** (`snapshots = Snapshots(...)`, netCDF): the planes, heights and files of the collocated solver. A
+  plane point is sampled like a station at fractional node indices (linear in η between two nodes of its column): every
+  staggered component from its 2^N points around it, on the device at every step (displacement and peak values), without
+  a host copy of the wavefield. The divergence and rotation (`:ps`) are the strain operator split into its derivatives: the
+  divergence in the cells, the rotation where the shear strains live (2D: the nodes; 3D: rot_x, rot_y, rot_z on the x-,
+  y- and z-edges), computed at the snapshot steps only. The velocity is that after the step (as the `callback` frames).
 - **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
-  P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`) and checkpoints (`checkpoint`, `checkpoint_every`,
-  `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on Metal in 2D and 3D).
-  Not (yet) supported: MPI, the PML, gradients and Born modelling, and snapshot planes.
+  P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`), snapshot planes and checkpoints (`checkpoint`,
+  `checkpoint_every`, `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on
+  Metal in 2D and 3D). Not (yet) supported: MPI, the PML, gradients and Born modelling.
 
 The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
 per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms

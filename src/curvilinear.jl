@@ -891,9 +891,8 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     if sbp === :staggered
         nproc == 1 || error("sbp = :staggered: one process (nproc = 1)")
         driver === nothing || error("sbp = :staggered: no misfit gradients or Born modelling (yet)")
-        snapshots === nothing || error("sbp = :staggered: no snapshot planes (use snapshot_every with callback, or the wavefield)")
         return simulate_ssbp(model; dims=2, wave, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
-                             density_unit, snapshot_every, snapshot_dir, callback, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump)
+                             density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump)
     end
     wave in (:psv, :sh) || error("curvilinear grids: wave = :psv or :sh")
     sh = wave === :sh                                         # SH: vy (V1), σxy (S1), σyz (S2)
