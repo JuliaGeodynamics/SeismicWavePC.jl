@@ -414,8 +414,9 @@ end
 """
 The time step of the staggered SBP solvers: 90 % of the leapfrog limit 2/√λ, λ the largest eigenvalue of
 v -> M⁻¹ 𝔅ᵀ W C 𝔅 v (power iteration from a random start; the fields are zero afterwards). `X` (MPI, `nothing` on one
-process): the own unknowns and the halo exchanges; the start from the global indices (`ss_noise`), so that the time step does
-not depend on the decomposition.
+process): the own unknowns and the halo exchanges; the start from the global indices (`ss_noise`), the same for every
+decomposition (the time step then differs in the last digits only: the sums run in another order), but not that of one
+process: give `dt` for results bit for bit as one process.
 """
 function ssbp_time_step(vel, str, stress!, momentum!, backend, ::Type{FT}, X=nothing) where {FT}
     if X === nothing

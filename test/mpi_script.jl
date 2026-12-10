@@ -477,8 +477,17 @@ if runs("staggered") || runs("staggered3d")
         SW.ssbp_steps!(P, P.it0:P.nt)
         return SW.ssbp_finish(P)
     end
-    # the relative difference of the seismograms (on every rank) and of the wavefields (rank 0)
+    # the relative difference of the seismograms (on every rank) and of the wavefields (rank 0); all of them (v, u, the
+    # stresses and strains of the stations, the wavefield)
     rel(a, b) = maximum(abs, a .- b) / maximum(abs, a)
+    alldiffs(s1, s2) = (rel(s1.v, s2.v), rel(s1.u, s2.u), rel(s1.stress, s2.stress), rel(s1.strain, s2.strain), wdiff(s1, s2))
+    "the message of the error of `f()` (\"\": none)"
+    errmsg(f) = try
+        f()
+        ""
+    catch err
+        err isa ErrorException ? err.msg : rethrow()
+    end
     wdiff(s1, s2) = rank == 0 ? maximum(i -> maximum(abs, s1.wavefield.fields.V[i] .- s2.wavefield.fields.V[i]), 1:3) /
                                 maximum(i -> maximum(abs, s1.wavefield.fields.V[i]), 1:3) : 0.0
 end
@@ -495,19 +504,44 @@ if runs("staggered")
     f = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o,
          epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.08 .* o, tilt=ifelse.(low, 20.0, -30.0))
     m = addfield(mesh, f)
+    # (and one 0.5 μm left of the first node, which the model takes: no process left it out)
     sts = [[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -9:3:9]; Station("d", 0.1, 0.0, -6.0);
-           Station("b", -6.1, 0.0, -2.0); Station("c", -6.0, 0.0, 0.0; surface=true)]
+           Station("b", -6.1, 0.0, -2.0); Station("c", -6.0, 0.0, 0.0; surface=true); Station("e", -12.0 - 5e-10, 0.0, -2.0)]
     srcs = Dict(:psv => [DoubleCoupleSource(-6.05, 0.0, -7.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0), ForceSource(4.5, 0.0, -3.0; fz=1e14, fx=5e13, trise=1.0)],
                 :sh => [MomentTensorSource(-6.05, 0.0, -7.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0), ForceSource(4.5, 0.0, -3.0; fy=1e14, trise=1.0)])
-    for wave in (:psv, :sh), (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))))
+    # (also Q without anisotropy, tilt nonzero on one process only: the TTI kernels on all)
+    mq = addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs, Qp=f.Qp, Qs=f.Qs, tilt=ifelse.(X .> 7.0, 25.0, 0.0)))
+    for wave in (:psv, :sh), (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))), ("Q, tilt on one process", mq))
         local kw, s1, s2, e                     # (the names of the runs below, global)
-        kw = (; wave, dt=0.01, nt=300, sources=srcs[wave], stations=sts, T=Float64, wavefield=true, absorber=name == "TTI Q" ? :impedance : :cerjan, na=10)
+        kw = (; wave, dt=0.01, nt=300, sources=srcs[wave], stations=sts, T=Float64, wavefield=true, absorber=name == "isotropic, sponge" ? :cerjan : :impedance, na=10)
         s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, kw...)
         s2 = poisoned(mk, (; kw..., nproc=4))
-        e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
-        rank == 0 && println("MPI staggered $wave $name nproc=4: seismograms, stresses, wavefield $e")
-        all(<(1e-10), e) || error("MPI staggered $wave $name differs on rank $rank")
+        e = alldiffs(s1, s2)
+        rank == 0 && println("MPI staggered $wave $name nproc=4: v, u, stresses, strains, wavefield $e")
+        all(==(0), e) || error("MPI staggered $wave $name differs on rank $rank")
     end
+    # the time step from the model (MPI: the power iteration from another start vector than on one process): close to the serial one
+    dts = [SW.ssbp_setup(m; setup_kw(m, (; tmax=1.0, sources=srcs[:psv], nproc))...).dt for nproc in (1, 4)]
+    rank == 0 && println("MPI staggered: automatic dt on 1 and 4 processes $dts (relative difference $(abs(dts[1] - dts[2]) / dts[1]))")
+    abs(dts[1] - dts[2]) < 1e-2 * dts[1] || error("MPI staggered: the automatic dt differs on rank $rank: $dts")
+    # wavefield frames (`snapshot_every`) to a callback: gathered on rank 0, the same as on one process
+    frames(nproc) = (fr = []; simulate(m; grid=:curvilinear, sbp=:staggered, verbose=false, dt=0.01, nt=120, sources=srcs[:psv], T=Float64,
+                                       nproc, snapshot_every=40, callback=(d, t) -> push!(fr, (t, map(copy, d.fields.V)))); fr)
+    f1, f4 = frames(1), frames(4)
+    if rank == 0
+        (length(f1) == length(f4) == 3 && all(((a, b),) -> a[1] == b[1] && a[2] == b[2], zip(f1, f4))) || error("MPI staggered: the frames differ")
+        println("MPI staggered: $(length(f4)) frames to a callback, the same as on one process")
+    end
+    # too many processes (30 columns: 7 or 8 per process): the error on all of them
+    m30 = curvilinear_mesh(range(-6, 6, length=30), [x -> 0.0, x -> -3.0]; dz=0.4, bottom=-6, sbp=:staggered)
+    msg = errmsg(() -> simulate(addfield(m30, (; rho=2600 .* ones(size(m30)), vp=5.5 .* ones(size(m30)), vs=3.2 .* ones(size(m30))));
+                                grid=:curvilinear, sbp=:staggered, verbose=false, dt=0.01, nt=10, sources=srcs[:psv][2:2], nproc=4))
+    occursin("too many processes", msg) || error("MPI staggered: no error for too many processes on rank $rank ($msg)")
+    # a source outside the model at depth (found by the processes near it only): the error on all of them
+    msg = errmsg(() -> simulate(m; grid=:curvilinear, sbp=:staggered, verbose=false, dt=0.01, nt=10,
+                                sources=ForceSource(4.5, 0.0, -30.0; fz=1e14, trise=1.0), nproc=4))
+    occursin("is outside the model", msg) || error("MPI staggered: no error for a source outside the model on rank $rank ($msg)")
+    rank == 0 && println("MPI staggered: too many processes, a source outside the model: the errors on all processes")
     # a teleseismic wave, P-SV and SH: the TF/SF box (x = ±6 km, down to -8 km) across the process boundaries (its strips around
     # the nodes 25 and 73), TTI layers (the strips) with a body inside the box, a station next to a process boundary; a box
     # (x from -9 to -3 km) that the processes 3 and 4 do not reach (no source terms there)
@@ -524,9 +558,9 @@ if runs("staggered")
         kw = (; wave=wave === :sh ? :sh : :psv, dt=0.01, nt=300, sources=w, stations=stst, T=Float64, wavefield=true, absorber=:impedance)
         s1 = simulate(mt; grid=:curvilinear, sbp=:staggered, verbose=false, kw...)
         s2 = poisoned(mt, (; kw..., nproc=4))
-        e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
-        rank == 0 && println("MPI staggered teleseismic $wave, box $box, nproc=4: seismograms, stresses, wavefield $e")
-        all(<(1e-10), e) || error("MPI staggered teleseismic $wave, box $box differs on rank $rank")
+        e = alldiffs(s1, s2)
+        rank == 0 && println("MPI staggered teleseismic $wave, box $box, nproc=4: v, u, stresses, strains, wavefield $e")
+        all(==(0), e) || error("MPI staggered teleseismic $wave, box $box differs on rank $rank")
     end
     # a model not layered along the box boundary at one node of one process (x = -5.5 km, node 27): the error on all of them
     bad = addfield(ml, merge(mt.fields, (; vp=mt.fields.vp .* (1 .+ 0.1 .* (abs.(Xl .+ 5.5) .< 0.1) .* (abs.(Zl .+ 5.0) .< 0.3)))))
@@ -554,6 +588,18 @@ if runs("staggered")
     e = (rel(s1.v, s3.v), rel(s1.u, s3.u))
     rank == 0 && println("MPI staggered restart (step 240) nproc=4: seismograms, displacements $e")
     all(==(0), e) || error("MPI staggered restart differs on rank $rank")
+    # checkpoint files of different steps (rank 1: step 200 of another run), a missing one (rank 3): the errors on all
+    ck2 = MPI.bcast(rank == 0 ? joinpath(mktempdir(), "ck") : nothing, 0, MPI.COMM_WORLD)
+    simulate(m; kw..., checkpoint=ck2, checkpoint_every=100)
+    rank == 1 && cp("$(ck2)_rank1.jls", "$(ck)_rank1.jls"; force=true)
+    MPI.Barrier(MPI.COMM_WORLD)
+    msg = errmsg(() -> simulate(m; kw..., checkpoint=ck, checkpoint_every=120, restart=true))
+    occursin("hold different steps (200 to 240)", msg) || error("MPI staggered: no error for checkpoints of different steps on rank $rank ($msg)")
+    rank == 3 && rm("$(ck)_rank3.jls")
+    MPI.Barrier(MPI.COMM_WORLD)
+    msg = errmsg(() -> simulate(m; kw..., checkpoint=ck, checkpoint_every=120, restart=true))
+    occursin("needs the checkpoint file $(ck)_rank3.jls", msg) || error("MPI staggered: no error for a missing checkpoint on rank $rank ($msg)")
+    rank == 0 && println("MPI staggered restart: checkpoints of different steps, a missing one: the errors on all processes")
     # snapshot planes (netCDF): collected by rank 0 and in pieces, against the serial files
     snapdirs = MPI.bcast(rank == 0 ? (mktempdir(), mktempdir(), mktempdir()) : nothing, 0, MPI.COMM_WORLD)
     for (dir, nproc, pieces) in zip(snapdirs, (1, 4, 4), (false, false, true)), wave in (:psv, :sh)
@@ -586,15 +632,33 @@ if runs("staggered3d")
     m = addfield(mesh, f)
     srcs = [DoubleCoupleSource(-0.1, 0.1, -6.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0), ForceSource(2.5, -1.5, -3.0; fz=1e14, fy=5e13, trise=1.0)]
     sts = [[Station("s$x$y", Float64(x), Float64(y), 0.0; surface=true) for x in -6:3:6 for y in (-4, 0, 5)];
-           Station("d", 0.1, -0.2, -6.0); Station("b", 0.05, -0.05, -2.0); Station("c", -0.2, 0.2, 0.0; surface=true)]
+           Station("d", 0.1, -0.2, -6.0); Station("b", 0.05, -0.05, -2.0); Station("c", -0.2, 0.2, 0.0; surface=true);
+           Station("e", 1.0, -7.0 - 5e-10, -2.0)]     # (0.5 μm in front of the first node)
     for (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))))
         local kw, s1, s2, e                     # (the names of the runs below, global)
         kw = (; dims=3, dt=0.02, nt=125, sources=srcs, stations=sts, T=Float64, wavefield=true, absorber=name == "TTI Q" ? :impedance : :cerjan, na=6)
         s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, Base.structdiff(kw, (; dims=0))...)
         s2 = poisoned(mk, (; kw..., nproc=(2, 2)))
-        e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
-        rank == 0 && println("MPI staggered 3D $name nproc=(2, 2): seismograms, stresses, wavefield $e")
-        all(<(1e-10), e) || error("MPI staggered 3D $name differs on rank $rank")
+        e = alldiffs(s1, s2)
+        rank == 0 && println("MPI staggered 3D $name nproc=(2, 2): v, u, stresses, strains, wavefield $e")
+        all(==(0), e) || error("MPI staggered 3D $name differs on rank $rank")
+    end
+    # processes in a row along x (each with neighbours on both sides, y not split), attenuation without anisotropy; the
+    # automatic dt of two decompositions
+    # (33 columns in x: 8 or 9 per process)
+    let mesh = curvilinear_mesh(range(-8, 8, length=33), range(-7, 7, length=29), [topo3, moho3]; dz=0.6, bottom=-10, sbp=:staggered),
+        low = mesh.z.val .< moho3.(mesh.x.val, mesh.y.val), o = ones(size(mesh.x.val)),
+        mk = addfield(mesh, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o)),
+        kw = (; dims=3, dt=0.02, nt=125, sources=srcs, stations=sts, T=Float64, wavefield=true)
+        s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, Base.structdiff(kw, (; dims=0))...)
+        s2 = poisoned(mk, (; kw..., nproc=(4, 1)))
+        e = alldiffs(s1, s2)
+        rank == 0 && println("MPI staggered 3D Q nproc=(4, 1): v, u, stresses, strains, wavefield $e")
+        all(==(0), e) || error("MPI staggered 3D Q nproc=(4, 1) differs on rank $rank")
+        dts = [SW.ssbp_setup(mk; setup_kw(mk, (; dims=3, tmax=1.0, sources=srcs, nproc))...).dt for nproc in (1, (2, 2), (4, 1))]
+        rank == 0 && println("MPI staggered 3D: automatic dt on 1, (2, 2), (4, 1) processes $dts")
+        # (two decompositions: the same start vector, sums in another order)
+        (abs(dts[2] - dts[3]) < 1e-12 * dts[1] && abs(dts[1] - dts[2]) < 1e-2 * dts[1]) || error("MPI staggered 3D: the automatic dt differs on rank $rank: $dts")
     end
     # a teleseismic wave: the TF/SF box (columns 11–23 × 25–39, down to -6 km; the processes split at 22 | 23 and 24 | 25)
     # across the process boundaries, TTI layers with a body inside the box (away from the checks of the layering)
@@ -610,9 +674,9 @@ if runs("staggered3d")
     kw = (; dims=3, dt=0.03, nt=120, sources=w, stations=stst, T=Float64, wavefield=true, absorber=:impedance)
     s1 = simulate(mt; grid=:curvilinear, sbp=:staggered, verbose=false, Base.structdiff(kw, (; dims=0))...)
     s2 = poisoned(mt, (; kw..., nproc=(2, 2)))
-    e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
-    rank == 0 && println("MPI staggered 3D teleseismic nproc=(2, 2): seismograms, stresses, wavefield $e")
-    all(<(1e-10), e) || error("MPI staggered 3D teleseismic differs on rank $rank")
+    e = alldiffs(s1, s2)
+    rank == 0 && println("MPI staggered 3D teleseismic nproc=(2, 2): v, u, stresses, strains, wavefield $e")
+    all(==(0), e) || error("MPI staggered 3D teleseismic differs on rank $rank")
     # the same model built per process (DistributedModel), and snapshot planes (all orientations, the free surface, :ps)
     pieces3(m) = (ix, iy) -> merge(map(A -> A[ix, iy, :], m.fields), (; Z=m.z.val[ix, iy, :]))
     kw = (; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=2.0, sources=srcs, stations=sts, T=Float64, verbose=false, nproc=(2, 2))

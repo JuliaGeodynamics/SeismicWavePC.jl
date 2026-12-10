@@ -124,10 +124,14 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   (3D: along x, then along y over the whole width, which fills the corners). A teleseismic wave: the box and the strips
   (3D: the regions) around its boundary in global indices; each process sets the incoming field on the strip points of
   its window, runs the updates of the source terms on its own nodes ± their level and adds them to its own unknowns; the
-  checks of the model along the box run on the own nodes, and an error on one process stops all of them.
-  There are no reductions in the time steps: the results equal those of one process bit for bit (stations, wavefield,
-  snapshot planes, checkpoints of one file per process). The time step from the power iteration starts from numbers of the
-  global indices, so it does not depend on the decomposition, but differs from the serial one in the last digits.
+  checks of the model along the box run on the own nodes. Every check of the setup that one process may fail alone (the
+  mesh and the material of its window, the model along the box, a source or station outside the model, a missing
+  checkpoint file) stops all of them with its message, and a restart needs the files of all processes at the same step.
+  There are no reductions in the time steps: with the same `dt` the results equal those of one process bit for bit
+  (stations, wavefield, snapshot planes, checkpoints of one file per process). The automatic time step (power iteration)
+  starts on several processes from numbers of the global indices, not from the random vector of one process: it differs
+  from the serial one by up to ~0.1 % (between decompositions in the last digits: its sums run in another order), and
+  `nt = round(tmax/dt)` may differ by a step. Give `dt` for results bit for bit. GPUs with MPI (host copies of the halos, or GPU-aware MPI) are not yet tested.
 
 The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
 per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms
