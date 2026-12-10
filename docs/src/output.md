@@ -36,7 +36,8 @@ For an explosion in a homogeneous medium the curl is zero to round-off and the d
   On curvilinear grids the points lie on the node columns: `fs` is the topography, `xy` planes and sections are sampled at
   regular heights (zero, and the medium NaN, above the topography). With `sbp = :staggered` (one process) every component
   is interpolated linearly from its staggered points around a plane point, and `:ps` comes from the strain operator of the
-  solver (the divergence in the cells, the rotation where the shear strains live); the velocity is that after the step,
-  as in the `callback` frames.
+  solver (the divergence in the cells, the rotation where the shear strains live). On curvilinear grids (both operators)
+  the snapshot at `t = tbeg + n dt` is taken after the step, as the `callback` frames: it holds the velocity v(t + dt/2) and
+  the displacement u(t + dt), while the stations record v(t) and u(t).
 - `s = read_snapshots("snapshots/swpc.3d.fs.v.nc")` reads the snapshots of a plane, whether in one file or in pieces:
   `s.axes`, `s.t`, `s["Vx", k]` (snapshot `k`), `s["max-H"]` (a field without time).
