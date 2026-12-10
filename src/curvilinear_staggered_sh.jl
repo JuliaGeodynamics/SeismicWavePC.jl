@@ -91,7 +91,7 @@ end
     nx, nz = size(F.Vy)
     T = eltype(F.Vy)
     r = -(ss_dcvT(a -> @inbounds(G.AWxy[a, k] * F.Sxy[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(F.Qy[i, b]), k, nz, T))
-    b = damp ? G.ay[i, k] * dt / 2 : zero(T)
+    b = damp ? ss_edge(G.ay, i, k, nx) * dt / 2 : zero(T)
     F.Vy[i, k] = ((1 - b) * F.Vy[i, k] + dt * G.iMy[i, k] * r) / (1 + b)
     return nothing
 end
@@ -174,7 +174,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
         tfields = (;)
     end
     Gq = (; BWxy=loc(Bxy .* Wxy), CWyz=loc(Cyz .* Wyz))
-    Gm = (; AWxy=loc(Axy .* Wxy), iMy=loc(iMy), ay=loc(ay))
+    Gm = (; AWxy=loc(Axy .* Wxy), iMy=loc(iMy), ay=ss_edges(ay, loc))
     mem = attenuation ? (; R12=z(NM, nx - 1, nz), R23=z(NM, nx, nz - 1)) : (;)
     F = merge((; Vy=z(nx, nz), Sxy=z(nx - 1, nz), Syz=z(nx, nz - 1), Qy=z(nx, nz - 1)), mem, tfields)
     vel, str = (F.Vy,), (F.Syz, F.Sxy)                        # (stations: σyz, σxy, as the other solvers)
