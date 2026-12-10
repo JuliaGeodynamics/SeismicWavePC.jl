@@ -1,7 +1,7 @@
 # Started by test_mpi.jl with 4 MPI processes. Exits with an error if a parallel run differs from the serial one.
 # The argument selects a part (forward, gradient, born, vti, mpml, other, curvilinear, curvilinear3d, staggered, staggered3d; default all): test_mpi.jl starts each part in fresh processes, so that
 # the code compiled for one part does not stay in memory for the next (4 processes compiling everything need ~15 GB).
-using MPI
+using MPI, NCDatasets                                           # (NCDatasets: the snapshot planes of several parts)
 MPI.Init()
 include("setup.jl")
 
@@ -62,7 +62,6 @@ end
 MPI.Barrier(MPI.COMM_WORLD)
 
 # snapshot planes: each rank fills its part, rank 0 writes; the files must equal those of a serial run
-using NCDatasets
 dirs = (mktempdir(), mktempdir(), mktempdir())
 for (dir, nproc, model) in zip(dirs, (1, (2, 2), (2, 2)), (test_model(:p3d), test_model(:p3d), distributed(test_model(:p3d))))
     simulate(model; dt=DT, nt=101, sources=test_source(), nproc, snapshot_every=50, snapshot_dir=dir, verbose=false,
@@ -426,7 +425,7 @@ MPI.Barrier(MPI.COMM_WORLD)
 # the results equal the serial ones bit for bit (no reductions in the time steps): tested with random numbers wherever a
 # process must not read (the stage arrays, the memory variables and the fields beyond the halos).
 if runs("staggered") || runs("staggered3d")
-    using Random, NCDatasets
+    using Random
     SW = SeismicWavePC
     # the halo exchange of fields of every kind (n or n - 1 points per axis) with a value per global index: after the
     # exchange the SS_HALO indices beyond the own ones (also the corners) hold theirs, on the buffers and on host copies
