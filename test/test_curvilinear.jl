@@ -1845,4 +1845,71 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test norm([R[i, j] for (i, j) in J] - fd) < 0.08norm(fd)
         end
     end
+    cvpart(3) && @testset "staggered SBP 2/1: Born modelling against finite differences (2D P-SV, SH, 3D)" begin
+        # a hill, a curved interface (interface rows with different spacings above and below), Q, VTI, TTI; the background
+        # equals `simulate` bit for bit, the Born seismograms the central differences (the time step given: it depends on
+        # the model)
+        hill(x) = 1.2 * exp(-x^2 / 12)
+        mh(x) = -4.0 + 0.6 * sin(2π * x / 10)
+        mesh = curvilinear_mesh(range(-8, 8, length=41), [hill, mh]; dz=(0.3, 0.45), bottom=-10, sbp=:staggered)
+        X, Z = mesh.x.val, mesh.z.val
+        low = Z .< mh.(X) .- 1e-9
+        base = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=ifelse.(low, 300.0, 60.0),
+                Qs=ifelse.(low, 150.0, 30.0), epsilon=ifelse.(low, 0.05, 0.15), delta=ifelse.(low, 0.02, 0.06), gamma=ifelse.(low, 0.03, 0.1))
+        bump(c, s) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / s)
+        δ = (; rho=50 .* bump((0.5, -2), 4), vp=0.1 .* bump((-2, -4), 3), vs=0.08 .* bump((2, 0.2), 3) .+ 0.05 .* bump((-7.5, -5), 2),
+             Qp=20 .* bump((0, -1), 4), Qs=10 .* bump((1, -3), 4), epsilon=0.05 .* bump((1, -1), 4), delta=0.05 .* bump((-1, -2), 4),
+             gamma=0.04 .* bump((0, -3), 4))
+        sts = [[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -6:3:6]; Station("d", 0.3, 0.0, -6.0)]
+        psv = [DoubleCoupleSource(-2.0, 0.0, -5.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0), ForceSource(2.0, 0.0, -2.5; fz=1e14, fx=3e13, trise=1.0)]
+        sh = [DoubleCoupleSource(-2.03, 0.0, -4.71; Mw=4.0, strike=90, dip=60, rake=20, trise=1.0), ForceSource(2.07, 0.0, -2.33; fy=1e14, trise=0.8)]
+        function bornfd(mesh, base, δ, kw)
+            m = addfield(mesh, base)
+            kw = merge(kw, (; dt=simulate(m; kw..., tmax=0.1, verbose=false).t[2]))
+            b0, δd = born(m, addfield(mesh, δ); kw...)
+            r = simulate(m; kw..., verbose=false)
+            sp(s) = simulate(addfield(mesh, merge(base, NamedTuple{keys(δ)}(map(k -> base[k] .+ s .* δ[k], keys(δ))))); kw..., verbose=false)
+            P, M = sp(1e-3), sp(-1e-3)
+            return b0.v == r.v && b0.stress == r.stress, maximum(abs, δd.v .- (P.v .- M.v) ./ 2e-3) / maximum(abs, δd.v),
+                   maximum(abs, δd.stress .- (P.stress .- M.stress) ./ 2e-3) / maximum(abs, δd.stress), r
+        end
+        kw = (; grid=:curvilinear, sbp=:staggered, tmax=2.5, T=Float64, stations=sts)
+        tb = merge(base, (; tilt=25 .* sin.(X ./ 3) .+ 10))
+        δt = merge(δ, (; tilt=6 .* bump((0.5, -2), 4)))
+        rs = Dict()
+        for (name, b, d, k) in (("P-SV VTI Q", base, δ, (; sources=psv)), ("P-SV TTI Q", tb, δt, (; sources=psv)),
+                                ("P-SV VTI Q, sponge", base, δ, (; sources=psv, absorber=:cerjan, na=6)),
+                                ("SH VTI Q", base, δ, (; wave=:sh, sources=sh)), ("SH TTI Q", tb, δt, (; wave=:sh, sources=sh)))
+            same, ev, es, rs[name] = bornfd(mesh, b, d, merge(kw, k))
+            @test same
+            @test ev < 1e-6
+            @test es < 1e-6
+        end
+        @test rs["P-SV VTI Q"].v != rs["P-SV VTI Q, sponge"].v         # (the sponge acts)
+        # 3D: a hill, a tilted interface, VTI and TTI (tilt and azimuth)
+        mesh3 = curvilinear_mesh(range(-5, 5, length=21), range(-4, 4, length=17), [(x, y) -> 1.0 * exp(-(x^2 + y^2) / 10), (x, y) -> -3.0 + 0.3x / 5];
+                                 dz=(0.4, 0.6), bottom=-7, sbp=:staggered)
+        X3, Y3, Z3 = mesh3.x.val, mesh3.y.val, mesh3.z.val
+        low3 = Z3 .< (-3.0 .+ 0.3 .* X3 ./ 5) .- 1e-9; o3 = ones(size(X3))
+        base3 = (; rho=ifelse.(low3, 2900.0, 2600.0), vp=ifelse.(low3, 6.5, 5.5), vs=ifelse.(low3, 3.75, 3.2), Qp=150 .* o3, Qs=80 .* o3,
+                 epsilon=0.1 .* o3, delta=0.05 .* o3, gamma=0.08 .* o3, tilt=30 .+ 10 .* sin.(X3 ./ 3), azimuth=40 .+ 20 .* cos.(Y3 ./ 3))
+        bump3(c, s) = @. exp(-((X3 - c[1])^2 + (Y3 - c[2])^2 + (Z3 - c[3])^2) / s)
+        δ3 = (; rho=50 .* bump3((0.5, 0, -2), 4), vp=0.1 .* bump3((-1, 1, -3), 3), vs=0.08 .* bump3((2, -1, 0.2), 3), Qs=10 .* bump3((0, 0, -2), 4),
+              gamma=0.05 .* bump3((1, 1, -1), 4), delta=0.05 .* bump3((-1, 0, -2), 4), tilt=6 .* bump3((0.5, 0, -2), 4), azimuth=10 .* bump3((-1, 1, -3), 4))
+        sts3 = [Station("s$x$y", Float64(x) + 0.1, Float64(y) - 0.1, 0.0; surface=true) for x in -3:3:3 for y in (-2, 2)]
+        kw3 = (; grid=:curvilinear, sbp=:staggered, tmax=1.5, T=Float64, stations=sts3,
+               sources=[DoubleCoupleSource(-1.0, 0.5, -4.0; Mw=4.0, strike=30, dip=60, rake=70, trise=0.8), ForceSource(1.0, -0.5, -2.0; fz=1e14, fy=4e13, trise=0.8)])
+        same, ev, es, _ = bornfd(mesh3, base3, δ3, kw3)
+        @test same
+        @test ev < 1e-6
+        @test es < 1e-6
+        # Float32 (the Born numbers of Float32), the errors of what is not supported
+        dt = simulate(addfield(mesh, base); kw..., sources=psv, tmax=0.1, verbose=false).t[2]
+        _, δ32 = born(addfield(mesh, base), addfield(mesh, δ); kw..., sources=psv, dt, T=Float32)
+        _, δ64 = born(addfield(mesh, base), addfield(mesh, δ); kw..., sources=psv, dt)
+        @test maximum(abs, δ32.v .- δ64.v) < 1e-3 * maximum(abs, δ64.v)
+        @test_throws "on one process only" born(addfield(mesh, base), addfield(mesh, δ); kw..., sources=psv, nproc=2)
+        @test_throws "not yet with a TeleseismicWave" born(addfield(mesh, base), addfield(mesh, δ); kw...,
+                                                           sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -6.0), t0=0.5, trise=1.0))
+    end
 end

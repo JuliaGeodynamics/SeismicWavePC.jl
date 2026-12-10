@@ -320,9 +320,8 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     isempty(kwargs) || error("simulate on a curvilinear grid: not (yet) supported: $(join(keys(kwargs), ", "))")
     sbp in (:collocated, :staggered) || error("curvilinear grids: sbp = :collocated or :staggered, got :$sbp")
     if sbp === :staggered
-        driver === nothing || error("sbp = :staggered: no misfit gradients or Born modelling (yet)")
         return simulate_ssbp(model; dims=3, nproc, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
-                               density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump)
+                               density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump, driver)
     end
     absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||
         error("curvilinear grids: absorber = :impedance, :pml, :mpml (multiaxial PML), :cerjan (with a sponge) or :none")

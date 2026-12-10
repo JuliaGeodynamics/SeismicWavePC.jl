@@ -79,7 +79,8 @@ It is the exact derivative of the discrete simulation, the transpose of the grad
 L2 misfit, `misfit_gradient` gives Jᵀ r for the residuals r, and ⟨J δm, r⟩ = ⟨δm, Jᵀ r⟩. Together they give Gauss-Newton
 Hessian-vector products JᵀJ δm, and least-squares migration. It costs about 2.5 forward simulations on GPUs and 4.5 on CPU
 threads, on one or several MPI processes (`nproc`), on the staggered and on curvilinear grids. Not (yet) for teleseismic waves (plane waves are not differentiated, as in
-`misfit_gradient`).
+`misfit_gradient`). With the staggered SBP operators of curvilinear grids (`sbp = :staggered`): 2D P-SV and SH and 3D, on
+one process (not yet with MPI).
 """
 function born(model::CartData, δm::CartData; T::Type{<:AbstractFloat}=Float32, kwargs...)
     bad = intersect(keys(kwargs), (:snapshots, :callback, :checkpoint, :restart, :driver))

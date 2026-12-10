@@ -113,8 +113,12 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
 - **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
   P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`), snapshot planes and checkpoints (`checkpoint`,
   `checkpoint_every`, `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on
-  Metal in 2D and 3D). MPI in 2D and 3D (below). Not (yet) supported: the PML, gradients
-  and Born modelling.
+  Metal in 2D and 3D). MPI in 2D and 3D (below). Born modelling
+  ([`born`](@ref), one process): the operators are generic in the type of the node fields, which carry the perturbation as
+  tangents, so every coefficient (the means on the grids, the harmonic means of C55 at interface rows, the moduli of VTI and
+  TTI, τ, 1/M, the impedance) gets its exact derivative; the discrete switches (interface rows, the VTI form of TTI
+  vertices) follow the background, and the time step is computed from it. Not (yet) supported: the PML, gradients, Born
+  modelling with MPI or a teleseismic wave.
 - **MPI** (`nproc` processes along x, `(npx, npy)` in 3D, as the collocated solver; also with a `DistributedModel`). A
   process owns the nodes of its part of the columns and every unknown whose indices along x (and y) are among them (the
   points between two nodes: the node on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so

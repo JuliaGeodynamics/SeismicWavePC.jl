@@ -653,4 +653,4 @@ end
 
 "Run `f(args...)` once (source injection: sequential, as several sources may share a cell)."
 run_once!(backend, f, args) = serial!(backend)(f, args; ndrange=1)
-run_once!(::CPU, f, args) = @inbounds f(args...)
+run_once!(::CPU, f::F, args) where {F} = @inbounds f(args...)

@@ -308,4 +308,21 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
         foreach(r -> println(sprint(show, r)), hot)
         @test isempty(hot)
     end
+    # Born modelling: the same steps with Born numbers (the node fields carry a perturbation δm)
+    δof(m) = addfield(m, (; vp=0.1 .* exp.(-(m.x.val .^ 2 .+ (m.z.val .+ 4) .^ 2) ./ 4), tilt=5.0 .* ones(size(m.z.val))))
+    nb = (; snapshot_every=0, callback=nothing, T=SW.Tan{Float32})
+    for (name, (m, k)) in ("Born TTI Q" => (med(hill; q=true, tti=true), (; sources=pts, stations=st)),
+                           "Born SH TTI Q" => (med(hill; q=true, tti=true), (; sources=sh, stations=st, wave=:sh)),
+                           "Born 3D Q" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3)))
+        P = SW.ssbp_setup(m; base..., k..., nb..., δm=δof(m), tilted=true)
+        SW.ssbp_steps!(P, 1:5)
+        # (the call itself copies `P` to the heap: its type, with Born numbers, is too deep to be passed concretely)
+        bytes = ssbp_steps_allocated(P, 6:105) - ssbp_steps_allocated(P, 6:5)
+        bytes == 0 || println("$name: $bytes bytes in 100 steps")
+        @test bytes == 0
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SW.ssbp_steps!(P, 1:5))
+        hot = filter(r -> !any(b -> occursin(b, sprint(show, r)), ("format(", "source_stf(", "amp_row(", "fill_row!(")), reports)
+        foreach(r -> println(sprint(show, r)), hot)
+        @test isempty(hot)
+    end
 end

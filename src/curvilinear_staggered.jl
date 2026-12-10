@@ -625,7 +625,8 @@ The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describ
 (kind t: per axis whether a point lies between two nodes), the force and moment components on each field and the 1/mass,
 1/W of their points, and what the stations record. This driver does the rest the same way for all of them.
 """
-function simulate_ssbp(model; kw...)
+function simulate_ssbp(model; driver=nothing, kw...)
+    driver === nothing || return drive_ssbp(driver, model; kw...)            # (Born modelling, misfit gradients)
     P = ssbp_setup(model; kw...)
     ssbp_steps!(P, P.it0:P.nt)
     return ssbp_finish(P)
@@ -705,23 +706,26 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     forces = ForceSource[s for s in srcs if s isa ForceSource]                       # (typed: the source windows)
     moments = MomentTensorSource[s for s in srcs if s isa MomentTensorSource]
     "the source entries: field q, linear index, amplitude (weight × 1/mass or 1/W × the source component), source (MPI: the own ones)"
-    function source_table(list, kinds, amp)
+    # (on the host; `d`: the sources shifted by d [km], the gradients with respect to their location)
+    function source_table(list, kinds, amp; d=(0.0, 0.0, 0.0))
         tab = (q=Int32[], L=Int32[], a=eltype(O.iM[1])[], n=Int32[])          # (Born: a carries the tangent of 1/M)
         for (n, s) in enumerate(list)
-            ownr === nothing || within(horizontal(s), 1) || continue
-            p = locate(s)
+            sd = (; x=s.x + d[1], y=s.y + d[2], z=s.z + d[3])
+            ownr === nothing || within(horizontal(sd), 1) || continue
+            p = locate(sd)
             for q in eachindex(kinds), (L, w, I) in weights(kinds[q], p)
                 a = w * amp(s, q, L)
                 (a == 0 || !ss_mine(O, I)) && continue
                 push!(tab.q, q); push!(tab.L, L); push!(tab.a, a); push!(tab.n, n)
             end
         end
-        return (; q=O.dev(tab.q), L=O.dev(tab.L), a=O.dev(FT.(tab.a)), n=O.dev(tab.n), m=length(tab.q))
+        return tab
     end
+    device_table(tab) = (; q=O.dev(tab.q), L=O.dev(tab.L), a=O.dev(FT.(tab.a)), n=O.dev(tab.n), m=length(tab.q))
     # (MPI: a point outside the model at depth is found by the processes near it only; their error on all)
     ft, mt = ss_collective(par) do
-        (source_table(forces, O.velk, (s, q, L) -> s.F[O.fcol[q]] * O.iM[q][L]),
-         source_table(moments, O.strk, (s, q, L) -> s.M0 * s.M[O.mcol[q]] * O.iW[q][L]))
+        (device_table(source_table(forces, O.velk, (s, q, L) -> s.F[O.fcol[q]] * O.iM[q][L])),
+         device_table(source_table(moments, O.strk, (s, q, L) -> s.M0 * s.M[O.mcol[q]] * O.iW[q][L])))
     end
     amp_f(n) = (s = forces[n]; amp_row(source_stf(s, stf), 1, 1, 1, tbeg, 1, Δt, s.t0, s.trise))
     amp_m(n) = (s = moments[n]; amp_row(source_stf(s, stf), 1, Δt, 1, tbeg, 0.5, Δt, s.t0, s.trise))
@@ -787,6 +791,8 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
             record_every, snapshot_every, snapshot_dir, callback, movie, WF, planes, ckp, state, ckmeta, checkpoint_every, verbose, wall,
             par, X, exv, exs, ownr, F, ckfields=O.ckfields,
+            # (gradients: the operators, the source tables and amplitudes)
+            ops=O, srcs=(; all=sources isa AbstractVector ? sources : [sources], forces, moments, source_table, device_table, amp_f, amp_m, stf),
             # (the result)
             nrec, nv, ns, stations, ownst, vnames=O.vnames, snames=O.snames, wavefield)
 end
@@ -838,7 +844,7 @@ function ssbp_frame(P, n)
     return nothing
 end
 function ssbp_progress(P, it)
-    vmax = cv_max(P.par, Float64(maximum(V -> maximum(abs, ss_owned(V, P.ownr)), P.vel)))    # (MPI: all processes take part)
+    vmax = cv_max(P.par, Float64(value(maximum(V -> maximum(abs, ss_owned(V, P.ownr)), P.vel))))    # (MPI: all processes take part)
     isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it")
     P.verbose && @printf("  step %6d/%d  t = %8.4f s  max|v| = %.3e m/s\n", it, P.nt, P.tbeg + it * P.dt, vmax)
     return nothing
@@ -953,7 +959,7 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     adj(i, k) = ((a, b) for a in max(i - 1, 1):min(i, nx - 1), b in max(k - 1, 1):min(k, nz - 1))
     Wv = [sum(Jc[a, b] for (a, b) in adj(i, k)) / 4 for i in 1:nx, k in 1:nz]
     nodemed() = ss_nodemed(dn, up)
-    return (; nx, nz, gx, gxg, Zw, Zm, f, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv,
+    return (; nx, nz, gx, gxg, Zw, Zm, f, rows, below, nodes, moduli, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv,
             Jc, adj, Wv, nodemed, part)
 end
 
