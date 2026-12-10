@@ -96,7 +96,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     ks = filter(k -> !(k in (:R11, :R22, :R12, :Hxz)), keys(F))
     Fi, Fj = (NamedTuple{ks}(map(k -> zero(getfield(F, k)), ks)) for _ in 1:2)
     reg(cells) = Tuple((lo, cells ? max.(min.(ndr, (nx, nz) .- 1 .- lo), 0) : ndr, Int32(s)) for s in 0:1 for (lo, ndr) in R)
-    sets = TFSets((Fi, Fj), reg(false), reg(true))
+    sets = TFSets((Fi, Fj), ntuple(_ -> reg(false), TFS_H), ntuple(_ -> reg(true), TFS_H))
     tab = map(dev, tabs)
     n = map(P -> length(P.i), S)
     grp(names, P) = (map(k -> Fi[k], names), map(k -> Fj[k], names), map(k -> tab[k], names), map(k -> flip[k], names), P)
@@ -336,8 +336,10 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     np, ps = length(parts), Tuple(Iterators.product(1:length(parts), 0:1))
     cellsof(lo, n) = max.(min.(n, nd .- 1 .- lo), 0)
     fillreg = map(((p, s),) -> (parts[p][1][1] .- 1, ext(parts[p][1]), (win(p, s), win(p, 0), s == 1)), ps)
-    sets = TFSets(Fi, map(((p, s),) -> (parts[p][2][1] .- 1, ext(parts[p][2]), win(p, s)), ps),
-                  map(((p, s),) -> (parts[p][2][1] .- 1, cellsof(parts[p][2][1] .- 1, ext(parts[p][2])), win(p, s)), ps))
+    # (per level ℓ of the stages, `tfs_level`: the nodes within ℓ of the regions, those of K at most)
+    lev(p, l) = scratch === :full ? parts[p][2] : clip(parts[p][3][1][1] .- l, parts[p][3][1][2] .+ l)
+    lreg(l, cells) = map(((p, s),) -> (lev(p, l)[1] .- 1, cells ? cellsof(lev(p, l)[1] .- 1, ext(lev(p, l))) : ext(lev(p, l)), win(p, s)), ps)
+    sets = TFSets(Fi, ntuple(l -> lreg(l - 1, false), H), ntuple(l -> lreg(l - 1, true), H))
     addreg = ntuple(p -> (parts[p][1][1] .- 1, ext(parts[p][1]), (win(p, 0), win(p, 1), map(r -> map(a -> Int32.(a), r), parts[p][3]))), np)
     tab = map(dev, tabs)
     src(names, kd) = (map(n -> Fi[n], names), map(n -> tab[n], names), map(n -> flip[n], names), P[kd], Dk[kd])
@@ -418,8 +420,8 @@ end
 tfs_launch!(backend, f, front, regions) = strips_launch!(backend, f, front, regions)
 tfs_launch!(backend::CPU, f, front, regions) = foreach_region!(backend, f, front, regions)
 """
-The regions of the updates of the source terms, `v` on vertices and `c` on cells (`(lo, ndr, w)`), with the fields of
-each: `Fs` moved to the window `w` (3D, `tfw_at`) or the set `w` of two (2D).
+The regions of the updates of the source terms, `v` on vertices and `c` on cells (`(lo, ndr, w)`, per level of the stages:
+`tfs_level`), with the fields of each: `Fs` moved to the window `w` (3D, `tfw_at`) or the set `w` of two (2D).
 """
 struct TFSets{S,V,C}
     Fs::S
@@ -427,7 +429,17 @@ struct TFSets{S,V,C}
     c::C
 end
 # (the updates of the solver, `ssbp_momentum_on!` etc., on these: `args[1]`, the fields, comes from the payload)
-ssbp_launch!(backend, f, args, nd, R::TFSets, cells) = tfs_launch!(backend, tfs_on, (f, R.Fs, Base.tail(args)), cells ? R.c : R.v)
+ssbp_launch!(backend, f, args, nd, R::TFSets, cells) =
+    tfs_launch!(backend, tfs_on, (f, R.Fs, Base.tail(args)), (cells ? R.c : R.v)[tfs_level(f)+1])
+"""
+The nodes around the regions of the source terms (3D) on which a stage of an update must be exact: 0 for the last stage (the
+results are added in the regions), 1 for those it reads next to the node, `TFS_H - 1` (all nodes of the updates) for the
+others (the gradients: TTI needs 2). Checked with random numbers in the stage arrays of the scratch (the test of the source
+terms on the whole grid): one level less for q, the gradients (TTI) or the TTI cells is no longer exact.
+"""
+tfs_level(f) = TFS_H - 1
+tfs_level(::Union{typeof(ssbp3_momentum!),typeof(ssbp3_stress!),typeof(ssbp3_tti_edges!)}) = 0
+tfs_level(::Union{typeof(ssbp3_q!),typeof(ssbp3_strain!),typeof(ssbp3_tti_cells!)}) = 1
 Base.@propagate_inbounds tfs_on(f::F, Fs, args, w, I::Vararg{Int,N}) where {F,N} = f(tfs_fields(Fs, w), args..., I...)
 @inline tfs_fields(Fi::NamedTuple, w::Tuple) = map(W -> tfw_at(W, w), Fi)
 @inline tfs_fields(Fs::Tuple{S,S}, s::Integer) where {S} = s == 0 ? Fs[1] : Fs[2]
