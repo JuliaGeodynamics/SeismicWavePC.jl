@@ -23,7 +23,7 @@ components are at the cell centres with x east, y north and z up, and `t` is the
 
 On curvilinear grids the points are the nodes of the mesh columns: `fs` is the topography, `xy` planes and the sections are
 interpolated at regular heights (zero, and medium NaN, above the topography); the divergence and rotation (`:ps`) from the
-SBP operators at the nodes. With `sbp = :staggered` (one process) the components are interpolated linearly from their
+SBP operators at the nodes. With `sbp = :staggered` the components are interpolated linearly from their
 staggered points, the divergence and rotation from the strain operator of the solver. On curvilinear grids the snapshot at
 `t = tbeg + n dt` is taken after the step n + 1, as the `callback` frames: the velocity v(t + dt/2), the displacement
 u(t + dt) (stations: v(t), u(t)).

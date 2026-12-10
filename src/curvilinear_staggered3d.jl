@@ -239,13 +239,14 @@ end
 # ------------------------------------------------------------------ the operators
 
 """
-    ops = ssbp3_operators(model; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05)
+    ops = ssbp3_operators(model; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05, par=nothing)
 
 The staggered SBP 2/1 discretisation of a 3D curvilinear model (`simulate_ssbp`): the fields `F`, `momentum!(dt, damp)`,
-`stress!(vc, dt)`, the mesh and the norms.
+`stress!(vc, dt)`, the mesh and the norms. With MPI (`par`: `cv_mpi`, subdomains in x and y) on the window of this process
+(`ss_part`; the updates on its own nodes).
 """
 function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
-                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05) where {FT}
+                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing) where {FT}
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
@@ -256,14 +257,17 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
             error("curvilinear grid: the columns of the mesh must be vertical")
         all(j -> view(X, :, j, 1) == view(X, :, 1, 1), 1:ny) && all(i -> view(Y, i, :, 1) == view(Y, 1, :, 1), 1:nx) ||
             error("curvilinear grid: x must not depend on y and y not on x")
-        gx, gy = 1e3 .* X[:, 1, 1], 1e3 .* Y[1, :, 1]
+        gxg, gyg = 1e3 .* X[:, 1, 1], 1e3 .* Y[1, :, 1]
     else
         nx, ny, nz = length(model.x), length(model.y), model.nzc
-        gx, gy = 1e3 .* collect(Float64, model.x), 1e3 .* collect(Float64, model.y)
+        gxg, gyg = 1e3 .* collect(Float64, model.x), 1e3 .* collect(Float64, model.y)
     end
     min(nx, ny, nz) >= 3 || error("sbp = :staggered: at least 3 × 3 × 3 nodes")
-    all(>(0), diff(gx)) && all(>(0), diff(gy)) || error("curvilinear grid: x and y must increase with the column indices")
-    Zw, f = model_columns(model, 1:nx, 1:ny, 3)
+    all(>(0), diff(gxg)) && all(>(0), diff(gyg)) || error("curvilinear grid: x and y must increase with the column indices")
+    part = ss_part(par, (nx, ny, nz))
+    gx, gy = gxg[part.win[1]], gyg[part.win[2]]
+    nx, ny = length(gx), length(gy)                          # (the local nodes)
+    Zw, f = model_columns(model, part.win[1], part.win[2], 3)
     Zm = 1e3 .* Zw
     all(>(0), diff(Zm; dims=3)) || error("curvilinear grid: z must increase with the row index (and rows must not touch)")
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
@@ -276,14 +280,16 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     qsn = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, sz)
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(sz)
-    tti = haskey(f, :tilt) && any(!iszero, f.tilt)              # (zero tilt, any azimuth: the VTI kernels, the same scheme)
+    # (zero tilt, any azimuth: the VTI kernels, the same scheme; with MPI the same kernels on all processes)
+    tti = cv_max(par, Int(haskey(f, :tilt) && any(!iszero, f.tilt))) == 1
     εn, δn, γn = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
     θn, φn = (haskey(f, k) ? deg2rad.(Float64.(f[k])) : zeros(sz) for k in (:tilt, :azimuth))
     ts = relaxation_times(fq_min, fq_max)
     zeta = constq_zeta(fq_min, fq_max, ts)
     # the material on either side of every node (interface rows from the columns)
     flat(A) = reshape(A, nx * ny, nz)
-    rows, below = find_blocks(flat(Zm), flat(vpn), flat(vsn); jump)
+    own = part.ownr === nothing ? (1:nx*ny) : vec(LinearIndices((nx, ny))[part.ownr[1], part.ownr[2]])     # (the own columns)
+    rows, below = find_blocks(flat(Zm), flat(vpn), flat(vsn); jump, own, red=block_reducer(par))
     function sides(A)
         Dn, Up = copy(A), copy(A)
         for (r, bl) in zip(rows, below), c in 1:nx*ny
@@ -380,25 +386,29 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
         dl(g, p) = ((p > 1 ? g[p] - g[p-1] : 0.0) + (p < length(g) ? g[p+1] - g[p] : 0.0)) / 2       # dual length at node p
         dzc(i, j, k) = Zm[i, j, k+1] - Zm[i, j, k]
         dzv(i, j, k) = ((k > 1 ? Zm[i, j, k] - Zm[i, j, k-1] : 0.0) + (k < nz ? Zm[i, j, k+1] - Zm[i, j, k] : 0.0)) / 2
+        xs, ys = ss_ends(part, 1, nx), ss_ends(part, 2, ny)              # (the sides of the mesh among the local ends)
         vh_x, vsh_y, vs_z = mat(11, tvx), mat(12, tvy), mat(3, tvz)          # x-sides: normal qP, SH (C66), S
-        for k in 1:nz-1, j in 1:ny-1, i in (1, nx)
+        for k in 1:nz-1, j in 1:ny-1, i in xs
             ax[i, j, k] += vh_x[i, j, k] * yψc[j] * (dzc(i, j, k) + dzc(i, j + 1, k)) / 2 / WVx[i, j, k]
         end
-        for k in 1:nz-1, j in 1:ny, (i, ig) in ((1, 1), (nx - 1, nx))
+        for k in 1:nz-1, j in 1:ny, ig in xs
+            i = min(ig, nx - 1)
             ay[i, j, k] += vsh_y[i, j, k] * dl(gy, j) * dzc(ig, j, k) / WVy[i, j, k]
         end
-        for k in 1:nz, j in 1:ny-1, (i, ig) in ((1, 1), (nx - 1, nx))
+        for k in 1:nz, j in 1:ny-1, ig in xs
+            i = min(ig, nx - 1)
             az[i, j, k] += vs_z[i, j, k] * yψc[j] * (dzv(ig, j, k) + dzv(ig, j + 1, k)) / 2 / WVz[i, j, k]
         end
         vsh_x, vh_y = mat(12, tvx), mat(11, tvy)                             # y-sides
-        for k in 1:nz-1, j in (1, ny - 1), i in 1:nx
-            jg = j == 1 ? 1 : ny
+        for k in 1:nz-1, jg in ys, i in 1:nx
+            j = min(jg, ny - 1)
             ax[i, j, k] += vsh_x[i, j, k] * dl(gx, i) * dzc(i, jg, k) / WVx[i, j, k]
         end
-        for k in 1:nz-1, j in (1, ny), i in 1:nx-1
+        for k in 1:nz-1, j in ys, i in 1:nx-1
             ay[i, j, k] += vh_y[i, j, k] * xξc[i] * (dzc(i, j, k) + dzc(i + 1, j, k)) / 2 / WVy[i, j, k]
         end
-        for k in 1:nz, (j, jg) in ((1, 1), (ny - 1, ny)), i in 1:nx-1
+        for k in 1:nz, jg in ys, i in 1:nx-1
+            j = min(jg, ny - 1)
             az[i, j, k] += vs_z[i, j, k] * xξc[i] * (dzv(i, jg, k) + dzv(i + 1, jg, k)) / 2 / WVz[i, j, k]
         end
         vs_x, vs_y, vp_z = mat(3, tvx), mat(3, tvy), mat(2, tvz)            # bottom: S, S, vertical P
@@ -481,13 +491,15 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     G = (; tti, Gq, Gm, Gs, metricG, Gt, Ge)
     # (snapshot planes, `:ps`: the divergence in the cells, the rotation (x, y, z) on the x-, y- and z-edges)
     divrot = (; k=(tc, tx, ty, tz), on! = ssbp3_divrot_on!, G=metricG)
-    momentum!(dtT, damp, sp=nothing) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, nothing)      # (sp: no sponge in the kernels, `ksponge`)
-    stress!(vc, dtT, sp=nothing) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, nothing)
-    layout = (; N=3, gax=(gx, gy), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
+    # (sp: no sponge in the kernels, `ksponge`; MPI: the stages on the own nodes ± their level)
+    ownR = part.own
+    momentum!(dtT, damp, sp=nothing) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, ownR)
+    stress!(vc, dtT, sp=nothing) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, ownR)
+    layout = (; N=3, gax=(gxg, gyg), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
               rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), ksponge=nothing)
     return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!,
-                          stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, divrot, nodemed, dev, loc, z))
+                          stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, divrot, nodemed, dev, loc, z), ss_layout(part))
 end
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of

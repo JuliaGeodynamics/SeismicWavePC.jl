@@ -97,17 +97,18 @@ end
 end
 
 """
-    ops = ssbp_sh_operators(model; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05)
+    ops = ssbp_sh_operators(model; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05, par=nothing)
 
-The staggered SBP 2/1 discretisation of 2D SH on a curvilinear model (`simulate_ssbp`): fields, kernels and layout.
+The staggered SBP 2/1 discretisation of 2D SH on a curvilinear model (`simulate_ssbp`): fields, kernels and layout (MPI,
+`par`: on the window of this process, as `ssbp_operators`).
 """
 function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
-                           density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05) where {FT}
+                           density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing) where {FT}
     absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
-    (; nx, nz, gx, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, d1, Jc, Wv, nodemed) =
-        ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump)
+    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, d1, Jc, Wv, nodemed, part) =
+        ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par)
     # the metric: (c, v) points (σxy), (v, c) points (σyz)
     xξ = diff(gx)
     zη(i, k) = d1(q -> Zm[i, q], k, nz)
@@ -137,7 +138,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     if absorber !== :none
         vs = node(3)
         vh = vs .* sqrt.(node(8) ./ max.(node(7), eps()))
-        for k in 1:nz, i in (1, nx)
+        for k in 1:nz, i in ss_ends(part, 1, nx)              # (the sides of the mesh among the local ends)
             ds = ((k > 1 ? Zm[i, k] - Zm[i, k-1] : 0.0) + (k < nz ? Zm[i, k+1] - Zm[i, k] : 0.0)) / 2
             ay[i, k] += vh[i, k] * ds / Wv[i, k]
         end
@@ -188,13 +189,15 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     nd = (nx, nz)
     # (the coefficients as one value: the closures capture no variable assigned in two branches, which Julia would box)
     G = (; Gq, Gm, Gs, metric, Gt, Gp)
-    momentum!(dtT, damp, sp=nothing) = sssh_momentum_on!(backend, F, G, dtT, damp, nd)      # (sp: no sponge in the kernels, `ksponge`)
-    stress!(vc, dtT, sp=nothing) = sssh_stress_on!(backend, F, G, vc, dtT, nd)
+    # (sp: no sponge in the kernels, `ksponge`; MPI: the stages on the own nodes ± their level)
+    own = part.own
+    momentum!(dtT, damp, sp=nothing) = sssh_momentum_on!(backend, F, G, dtT, damp, nd, own)
+    stress!(vc, dtT, sp=nothing) = sssh_stress_on!(backend, F, G, vc, dtT, nd, own)
     tyz, txy = (false, true), (true, false)
-    return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
+    return merge((; N=2, gax=(gxg,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
             ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
-            momentum!, stress!, iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, xymean)
+            momentum!, stress!, iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, xymean), ss_layout(part))
 end
 
 # (on the whole grid, `R = nothing`, or on the ranges `R` of `ssbp_launch!`: the source terms of a teleseismic wave)

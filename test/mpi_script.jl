@@ -1,5 +1,5 @@
 # Started by test_mpi.jl with 4 MPI processes. Exits with an error if a parallel run differs from the serial one.
-# The argument selects a part (forward, gradient, born, vti, mpml, other, curvilinear, curvilinear3d; default all): test_mpi.jl starts each part in fresh processes, so that
+# The argument selects a part (forward, gradient, born, vti, mpml, other, curvilinear, curvilinear3d, staggered, staggered3d; default all): test_mpi.jl starts each part in fresh processes, so that
 # the code compiled for one part does not stay in memory for the next (4 processes compiling everything need ~15 GB).
 using MPI
 MPI.Init()
@@ -419,5 +419,128 @@ if runs("curvilinear3d")
     e = maximum(abs, s1.v .- s2.v) / maximum(abs, s1.v)
     rank == 0 && println("MPI curvilinear 3D ocean nproc=(2, 2): seismograms $e")
     e < 1e-10 || error("MPI curvilinear 3D ocean differs on rank $rank")
+end
+MPI.Barrier(MPI.COMM_WORLD)
+
+# The staggered SBP 2/1 solver (sbp = :staggered): subdomains in x (2D, part "staggered") and x, y (3D, "staggered3d"), windows
+# of 4 nodes beyond the own ones, halos of 3 (`ss_part`). Every process runs the stages on its own nodes ± their level, so
+# the results equal the serial ones bit for bit (no reductions in the time steps): tested with random numbers wherever a
+# process must not read (the stage arrays, the memory variables and the fields beyond the halos).
+if runs("staggered") || runs("staggered3d")
+    using Random
+    SW = SeismicWavePC
+    # the halo exchange of fields of every kind (n or n - 1 points per axis) with a value per global index: after the
+    # exchange the SS_HALO indices beyond the own ones (also the corners) hold theirs, on the buffers and on host copies
+    function check_ss_exchange(nproc, n)
+        N = length(n) + 1
+        par = SW.cv_mpi(nproc, N - 1)
+        p = SW.ss_part(par, (n..., 6))
+        val(q, I) = q + sum(I[d] * 1000.0^d for d in 1:N)
+        for hostcopy in (false, true)
+            kinds = vec(collect(Iterators.product(ntuple(_ -> (false, true), N)...)))
+            A = Tuple(zeros(ntuple(d -> length(p.win[d]) - t[d], N)) for t in kinds)
+            E = map((B, q) -> [val(q, Tuple(I) .+ p.off) for I in CartesianIndices(B)], A, Tuple(1:length(A)))
+            for (B, Q) in zip(A, E)
+                own = ntuple(d -> first(p.ownr[d]):min(last(p.ownr[d]), size(B, d)), N)
+                B[own...] .= Q[own...]
+            end
+            SW.cv_exchange!(SW.ss_exchanger(par, CPU(), A, p.ownr; hostcopy))
+            for (B, Q) in zip(A, E)
+                h = ntuple(d -> d < N ? (max(1, first(p.ownr[d]) - SW.SS_HALO):min(size(B, d), last(p.ownr[d]) + SW.SS_HALO)) : axes(B, d), N)
+                B[h...] == Q[h...] || error("MPI staggered halo exchange $(N)D (hostcopy = $hostcopy) differs on rank $rank")
+            end
+        end
+        rank == 0 && println("MPI staggered halo exchange $(N)D nproc=$nproc: all halo indices exact, on the buffers and on host copies")
+    end
+    # random numbers where a process must not read: the stage arrays everywhere, the memory variables beyond the own unknowns,
+    # the velocities and stresses beyond the halos (`P`: `ssbp_setup`, before the time steps)
+    function poison!(P, rng)
+        P.ownr === nothing && return
+        for k in keys(P.F)
+            A = getfield(P.F, k)
+            r = k in P.ckfields ? (occursin(r"^R", string(k)) ? 0 : SW.SS_HALO) : -1   # (indices kept beyond the own ones)
+            r < 0 && (A .= randn(rng, size(A)); continue)
+            d0 = ndims(A) - length(P.ownr)                                              # (memory variables: the mechanisms first)
+            keep = ntuple(d -> d <= d0 || d - d0 == length(P.ownr) ? axes(A, d) :
+                               max(1, first(P.ownr[d-d0]) - r):min(size(A, d), last(P.ownr[d-d0]) + r), ndims(A))
+            B = copy(A[keep...])
+            A .= randn(rng, size(A))
+            A[keep...] .= B
+        end
+    end
+    setup_kw(m, kw) = merge((; dims=2, wave=:psv, nproc=1, dt=nothing, nt=nothing, tmax=nothing, stations=Station[], stf=:kupper, tbeg=0.0,
+                             absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0, record_every=1, density_unit=:kg_m3,
+                             snapshot_every=0, snapshot_dir="snapshots", callback=nothing, snapshots=nothing, checkpoint=nothing,
+                             checkpoint_every=0, restart=false, backend=CPU(), T=Float64, verbose=false, wavefield=true, jump=0.05), kw)
+    "the run with random numbers where the solver must not read (`poison!`)"
+    function poisoned(m, kw)
+        P = SW.ssbp_setup(m; setup_kw(m, kw)...)
+        poison!(P, Random.Xoshiro(rank))
+        SW.ssbp_steps!(P, P.it0:P.nt)
+        return SW.ssbp_finish(P)
+    end
+    # the relative difference of the seismograms (on every rank) and of the wavefields (rank 0)
+    rel(a, b) = maximum(abs, a .- b) / maximum(abs, a)
+    wdiff(s1, s2) = rank == 0 ? maximum(i -> maximum(abs, s1.wavefield.fields.V[i] .- s2.wavefield.fields.V[i]), 1:3) /
+                                maximum(i -> maximum(abs, s1.wavefield.fields.V[i]), 1:3) : 0.0
+end
+if runs("staggered")
+    check_ss_exchange(4, (97,))
+    # a hill, a curved interface, Q, TTI, a double couple within one node of a process boundary (nodes 24 | 25 at x = -6.25,
+    # -6.0 km), a force, stations at the surface, at depth and next to the boundary
+    topo(x) = 1.5 * exp(-x^2 / 18)
+    moho(x) = -5.0 + 0.8 * sin(2π * x / 16)
+    mesh = curvilinear_mesh(range(-12, 12, length=97), [topo, moho]; dz=0.4, bottom=-15, sbp=:staggered)
+    X, Z = mesh.x.val, mesh.z.val
+    low = Z .< moho.(X)
+    o = ones(size(X))
+    f = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o,
+         epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.08 .* o, tilt=ifelse.(low, 20.0, -30.0))
+    m = addfield(mesh, f)
+    sts = [[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -9:3:9]; Station("d", 0.1, 0.0, -6.0);
+           Station("b", -6.1, 0.0, -2.0); Station("c", -6.0, 0.0, 0.0; surface=true)]
+    srcs = Dict(:psv => [DoubleCoupleSource(-6.05, 0.0, -7.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0), ForceSource(4.5, 0.0, -3.0; fz=1e14, fx=5e13, trise=1.0)],
+                :sh => [MomentTensorSource(-6.05, 0.0, -7.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0), ForceSource(4.5, 0.0, -3.0; fy=1e14, trise=1.0)])
+    for wave in (:psv, :sh), (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))))
+        kw = (; wave, dt=0.01, nt=300, sources=srcs[wave], stations=sts, T=Float64, wavefield=true, absorber=name == "TTI Q" ? :impedance : :cerjan, na=10)
+        s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, kw...)
+        s2 = poisoned(mk, (; kw..., nproc=4))
+        e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
+        rank == 0 && println("MPI staggered $wave $name nproc=4: seismograms, stresses, wavefield $e")
+        all(<(1e-10), e) || error("MPI staggered $wave $name differs on rank $rank")
+    end
+    # the same model built per process (DistributedModel: the columns of each process), and a restart from the checkpoints of
+    # the processes (one file each)
+    pieces(m) = (ix, iy) -> merge(map(A -> A[ix, iy, :], m.fields), (; Z=m.z.val[ix, iy, :]))
+    dmodel(m) = DistributedModel(pieces(m), m.x.val[:, 1, 1], m.y.val[1, :, 1], size(m)[3])
+    kw = (; grid=:curvilinear, sbp=:staggered, dt=0.01, tmax=3.0, sources=srcs[:psv], stations=sts, T=Float64, verbose=false, nproc=4)
+    s1, s2 = simulate(m; kw...), simulate(dmodel(m); kw...)
+    e = rel(s1.v, s2.v)
+    rank == 0 && println("MPI staggered DistributedModel nproc=4: seismograms $e")
+    e == 0 || error("MPI staggered DistributedModel differs on rank $rank")
+    ck = MPI.bcast(rank == 0 ? joinpath(mktempdir(), "ck") : nothing, 0, MPI.COMM_WORLD)
+    simulate(m; kw..., checkpoint=ck, checkpoint_every=120)
+    isfile("$(ck)_rank$rank.jls") || error("MPI staggered: no checkpoint file of rank $rank")
+    s3 = simulate(m; kw..., checkpoint=ck, checkpoint_every=120, restart=true)
+    e = (rel(s1.v, s3.v), rel(s1.u, s3.u))
+    rank == 0 && println("MPI staggered restart (step 240) nproc=4: seismograms, displacements $e")
+    all(==(0), e) || error("MPI staggered restart differs on rank $rank")
+    # snapshot planes (netCDF): collected by rank 0 and in pieces, against the serial files
+    using NCDatasets
+    snapdirs = MPI.bcast(rank == 0 ? (mktempdir(), mktempdir(), mktempdir()) : nothing, 0, MPI.COMM_WORLD)
+    for (dir, nproc, pieces) in zip(snapdirs, (1, 4, 4), (false, false, true)), wave in (:psv, :sh)
+        (nproc == 1 && rank > 0) || simulate(m; kw..., wave, sources=srcs[wave], tmax=1.5, nproc, snapshot_every=25, snapshot_dir=dir,
+                                             snapshots=Snapshots(; xz=true, decimate=(2, 1, 1), quantities=wave === :sh ? (:v, :u) : (:v, :u, :ps), pieces))
+        MPI.Barrier(MPI.COMM_WORLD)
+    end
+    if rank == 0
+        same(a, b) = size(a) == size(b) && all(((x, y),) -> x == y || (isnan(x) && isnan(y)), zip(a, b))
+        for f in readdir(snapdirs[1]), dir in snapdirs[2:3]
+            a, b = read_snapshots(joinpath(snapdirs[1], f)), read_snapshots(joinpath(dir, f))
+            (a.axes == b.axes && a.t == b.t && all(v -> same(a[v], b[v]), a.variables)) || error("MPI staggered snapshot $f ($dir) differs")
+        end
+        println("MPI staggered snapshots: $(length(readdir(snapdirs[1]))) files, collected and in $(length(readdir(snapdirs[3]))) pieces, identical to the serial run")
+    end
+    MPI.Barrier(MPI.COMM_WORLD)
 end
 MPI.Barrier(MPI.COMM_WORLD)

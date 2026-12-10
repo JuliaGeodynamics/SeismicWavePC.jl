@@ -7,30 +7,32 @@
 # cells, the rotation where the shear strains live (2D the vertices, 3D the edges), computed at the snapshot steps only.
 
 """
-The planes of `s` for the staggered SBP operators `O` (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`; one process):
-points, device buffers and files, as `setup_planes_cv`; the files in `dir` (`restart`: those of the interrupted run stay).
+The planes of `s` for the staggered SBP operators `O` (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`): points,
+device buffers and files, as `setup_planes_cv`; the files in `dir` (`restart`: those of the interrupted run stay). MPI: the
+points of the own columns of this process (`O.ownr`), the files written by rank 0 or in pieces (`write_planes`).
 """
 function setup_planes_ssbp(s::Snapshots, O, dir; restart=false)
-    (; N, gax, Zm, vel, velk, dev, loc) = O
+    (; N, gax, Zm, vel, velk, dev, loc, par, off, gsz) = O
+    me = par === nothing ? 0 : par.me
     sh = length(vel) == 1
     N == 2 && (s.xy !== nothing || s.yz !== nothing || s.fs || s.ob) && error("2D snapshots: only xz")
     s.ob && error("curvilinear grids: no ocean bottom (solids only)")
     sh && :ps in s.quantities && error("SH snapshots have no :ps")
     mode = N == 3 ? :p3d : sh ? :sh : :psv
-    sz = size(Zm)
+    sz = size(Zm)                                    # (local; the points in global node indices)
     nz = sz[N]
     gx, gy = gax[1], N == 3 ? gax[2] : nothing
-    zl = plane_heights(s, maximum(Zm), minimum(Zm), nz)
+    zl = plane_heights(s, cv_max(par, maximum(Zm)), -cv_max(par, -minimum(Zm)), nz)
     # a point: fractional node indices (i, [j,] η), linear in η between two nodes of the column; nothing above or below it
     function column(i, j, z)
-        c = N == 2 ? view(Zm, i, :) : view(Zm, i, j, :)
+        c = N == 2 ? view(Zm, i - off[1], :) : view(Zm, i - off[1], j - off[2], :)
         c[1] - 1e-6 <= z <= c[end] + 1e-6 || return nothing
         k0 = clamp(searchsortedlast(c, z), 1, nz - 1)
         η = clamp(k0 + (z - c[k0]) / (c[k0+1] - c[k0]), 1.0, Float64(nz))
         return N == 2 ? (i, η) : (i, j, η)
     end
     top(i, j) = N == 2 ? (i, Float64(nz)) : (i, j, Float64(nz))
-    planes = plane_list(s, N, sz[1], N == 3 ? sz[2] : 1, gx, gy, zl, column, top)
+    planes = plane_list(s, N, gsz[1], N == 3 ? gsz[2] : 1, gx, gy, zl, column, top)
     ps = :ps in s.quantities
     kinds = (velk..., (ps ? O.divrot.k : ())...)
     kdims(t) = ntuple(d -> sz[d] - t[d], N)
@@ -38,37 +40,44 @@ function setup_planes_ssbp(s::Snapshots, O, dir; restart=false)
     M = O.nodemed()
     fields = snapshot_fields(mode)
     list = map(planes) do (name, point, (A1, A2), axes, col)
-        pp = plane_pairs(s, A1, A2, (a1, a2) -> true)
+        mine(a1, a2) = (c = col(a1, a2); ss_mine(O, (c[1], (N == 3 ? (c[2],) : ())..., 1)))
+        pp = plane_pairs(s, A1, A2, mine)
         (; pairs, own, shape) = pp
-        pts = [point(a1, a2) for (a1, a2) in pairs]
-        # the tables of the points: per kind the linear indices and weights of its 2^N points around (above the topography:
-        # weight 0 at the index 1, read but not used)
-        L, w = ones(Int32, length(kinds), 2^N, length(pairs)), zeros(length(kinds), 2^N, length(pairs))
+        pts = [point(pairs[n]...) for n in own]
+        # the tables of the own points: per kind the linear indices and weights of its 2^N points around (above the
+        # topography: weight 0 at the index 1, read but not used)
+        L, w = ones(Int32, length(kinds), 2^N, length(own)), zeros(length(kinds), 2^N, length(own))
         for (n, p) in enumerate(pts), (g, t) in enumerate(kinds)
             p === nothing && continue
-            for (a, (l, c)) in enumerate(ss_weights(kdims(t), t, p))
+            for (a, (l, c, _)) in enumerate(ss_weights_at(O, sz, t, p))
                 L[g, a, n], w[g, a, n] = l, c
             end
         end
-        # the medium at the points: linear in η between the nodes (NaN above the topography)
+        # the medium at the points: linear in η between the nodes (NaN above the topography; MPI: collected unless in pieces)
         function med(A)
-            map(pts) do p
-                p === nothing && return NaN
-                k0 = clamp(floor(Int, p[N]), 1, nz - 1)
-                f = p[N] - k0
-                return (1 - f) * A[Base.front(p)..., k0] + f * A[Base.front(p)..., k0+1]
+            v = zeros(length(pairs))
+            for (n, p) in zip(own, pts)
+                if p === nothing
+                    v[n] = NaN
+                else
+                    k0 = clamp(floor(Int, p[N]), 1, nz - 1)
+                    f, I = p[N] - k0, Base.front(p) .- Base.front(off)
+                    v[n] = (1 - f) * A[I..., k0] + f * A[I..., k0+1]
+                end
             end
+            s.pieces || par === nothing || MPI.Allreduce!(v, +, par.comm)
+            return v
         end
         medium = map(med, M)
-        files = plane_files(s, name, axes, A1, A2, pp, medium, fields, string(mode === :p3d ? "3d" : mode), dir, 0; keep=restart)
+        files = plane_files(s, name, axes, A1, A2, pp, medium, fields, string(mode === :p3d ? "3d" : mode), dir, me; keep=restart)
         m = max(length(own), 1)
-        (; name, own, npoints=length(pairs), shape, pts=(; L=dev(L), w=loc(w)), files, pieces=false,
+        (; name, own, npoints=length(pairs), shape, pts=(; L=dev(L), w=loc(w)), files, pieces=s.pieces,
            B=O.z(m, 2nc + ps * (2nc - 2)), U=O.z(m, nc), PK=O.z(m, 3))
     end
     # the divergence and rotation (`:ps`): their fields (the kinds of `O.divrot.k`) and their update
     D = ps ? map(t -> O.z(kdims(t)...), O.divrot.k) : nothing
     return (; list=Tuple(list), mode, quantities=s.quantities, D, divrot! = ps ? O.divrot.on! : nothing, F=O.F,
-            G=ps ? O.divrot.G : nothing, nd=sz)
+            G=ps ? O.divrot.G : nothing, nd=sz, parallel=par !== nothing, me)
 end
 
 """
@@ -136,7 +145,7 @@ function ssbp_planes!(PL, P, n)
     foreach(p -> isempty(p.own) || foreach_item!(backend, ssbp_plane!, (p.B, p.U, p.PK, P.vel, PL.D, p.pts, P.dtT, store), length(p.own)), PL.list)
     if store
         KernelAbstractions.synchronize(backend)
-        write_planes(PL.list, PL.mode, n ÷ snapshot_every + 1, P.tbeg + n * P.dt, 1.0, false, 0)
+        write_planes(PL.list, PL.mode, n ÷ snapshot_every + 1, P.tbeg + n * P.dt, 1.0, PL.parallel, PL.me)
     end
     return nothing
 end

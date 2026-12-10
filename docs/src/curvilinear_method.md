@@ -113,7 +113,17 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
 - **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
   P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`), snapshot planes and checkpoints (`checkpoint`,
   `checkpoint_every`, `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on
-  Metal in 2D and 3D). Not (yet) supported: MPI, the PML, gradients and Born modelling.
+  Metal in 2D and 3D). MPI in 2D (below). Not (yet) supported: MPI in 3D and with a teleseismic wave, the PML, gradients
+  and Born modelling.
+- **MPI** (`nproc` processes along x, as the collocated solver; also with a `DistributedModel`). A process owns the nodes
+  of its part of the columns and every unknown whose index along x is one of them (the points between two nodes: the node
+  on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so
+  the boundary closures, the impedance terms and the kernels are those of one process. Each stage of an update runs on the
+  own nodes ± its level (the stages that the next one reads next to a node, the shear strains and the loads of the ∂η
+  terms, one node further), and after each update 3 indices of every field beyond the own ones come from the neighbours.
+  There are no reductions in the time steps: the results equal those of one process bit for bit (stations, wavefield,
+  snapshot planes, checkpoints of one file per process). The time step from the power iteration starts from numbers of the
+  global indices, so it does not depend on the decomposition, but differs from the serial one in the last digits.
 
 The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
 per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms

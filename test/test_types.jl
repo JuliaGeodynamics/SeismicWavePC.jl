@@ -291,6 +291,7 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
                                                   snapshots=Snapshots(fs=true, xy=-2.0, quantities=(:v, :u, :ps))))]
     for (name, (m, k)) in cases
         P = SW.ssbp_setup(m; base..., k...)
+        @test all(isnothing, (P.par, P.X, P.exv, P.exs, P.ownr))                     # (one process: the MPI parts compile away)
         SW.ssbp_steps!(P, 1:5)
         if prod(size(P.vel[1])) < 4096 || Threads.nthreads() == 1
             bytes = ssbp_steps_allocated(P, 6:105)
