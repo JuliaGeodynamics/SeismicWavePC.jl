@@ -103,7 +103,7 @@ ss_hmean(a, b, wa, wb) = a == b ? a : (a <= 0 || b <= 0) ? zero(a) : (wa + wb) /
     (; Vx, Vz) = F
     nz = size(Vz, 2)
     I = CartesianIndex(i, k)
-    exx = G.Ac[I] * (Vx[i+1, k] - Vx[i, k]) +
+    exx = G.Ac[i] * (Vx[i+1, k] - Vx[i, k]) +
           G.Bc[I] * (ss_gx(Vx, i, k, nz) + ss_gx(Vx, i + 1, k, nz) + ss_gx(Vx, i, k + 1, nz) + ss_gx(Vx, i + 1, k + 1, nz)) / 4
     return exx, G.Cc[I] * ss_gz(Vz, i, k)
 end
@@ -112,7 +112,7 @@ end
     (; Vx, Vz) = F
     nx, nz = size(F.Sxz)
     I = CartesianIndex(i, k)
-    return G.Cv[I] * ss_gx(Vx, i, k, nz) + G.Av[I] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx) +
+    return G.Cv[I] * ss_gx(Vx, i, k, nz) + G.Av[i] * ss_dvc(q -> @inbounds(Vz[q, k]), i, nx) +
            G.Bv[I] * ss_pcv(a -> ss_pcv(b -> @inbounds(ss_gz(Vz, a, b)), k, nz), i, nx)
 end
 
@@ -202,15 +202,29 @@ end
     T = eltype(Vx)
     if k < nz
         r = -(ss_dcvT(a -> @inbounds(G.AWc[a, k] * Sxx[a, k]), i, nx, T) + ss_dvcT(b -> @inbounds(Qx[i, b]), k, nz, T))
-        b = damp ? G.ax[i, k] * dt / 2 : zero(T)
+        b = damp ? ss_edge(G.ax, i, k, nx) * dt / 2 : zero(T)
         Vx[i, k] = ((1 - b) * Vx[i, k] + dt * G.iMx[i, k] * r) / (1 + b)
     end
     if i < nx
         r = -(ss_dvcT(a -> @inbounds(G.AWv[a, k] * Sxz[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(Qz[i, b]), k, nz, T))
-        b = damp ? G.az[i, k] * dt / 2 : zero(T)
+        b = damp ? ss_edge(G.az, i, k, nx - 1) * dt / 2 : zero(T)
         Vz[i, k] = ((1 - b) * Vz[i, k] + dt * G.iMz[i, k] * r) / (1 + b)
     end
     return nothing
+end
+
+"""
+The impedance coefficients `A` (nonzero on the first and last columns and the bottom row only) as `(sides, bottom)`: the
+columns 1 and n (2 × rows), the bottom row (`ss_edge`); `loc`: to the device.
+"""
+function ss_edges(A, loc)
+    all(iszero, view(A, 2:size(A, 1)-1, 2:size(A, 2))) || error("ss_edges: nonzero impedance coefficients inside")
+    return loc(A[[1, end], :]), loc(A[:, 1])
+end
+"The entry (i, k) of `ss_edges` (n columns; zero inside)."
+@inline Base.@propagate_inbounds function ss_edge(E, i, k, n)
+    s, b = E
+    return i == 1 ? s[1, k] : i == n ? s[2, k] : k == 1 ? b[i] : zero(eltype(b))
 end
 
 # Sources and stations (all staggered SBP solvers; the driver `simulate_ssbp` builds the tables). Sources run in one thread
@@ -722,7 +736,8 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     # (stations: λ of vertical P waves and C55 in the cells)
     Grec = (; lam=loc(wzc .^ 2 .- 2mu55c), mu=loc(mu55c))
     # the device arrays: per kernel what it reads (Metal: 4 kB of arguments)
-    metric = (; Ac=loc(Ac), Bc=loc(Bc), Cc=loc(Cc), Av=loc(Av), Bv=loc(Bv), Cv=loc(Cv))
+    # (vertical columns: A = 1/x_ξ depends on the column only)
+    metric = (; Ac=loc(Ac[:, 1]), Bc=loc(Bc), Cc=loc(Cc), Av=loc(Av[:, 1]), Bv=loc(Bv), Cv=loc(Cv))
     vti = (; wx=loc(wxc), wz=loc(wzc), s13=loc(s13c), tp=attenuation ? loc(tpc) : nothing, ts=attenuation ? loc(tsc) : nothing)
     tsv = (dn(10) .+ up(10)) ./ 2
     Gs = merge(metric, vti, (; muv=loc(muv), tsv=attenuation ? loc(tsv) : nothing))
@@ -750,7 +765,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
         tfields = (;)
     end
     Gq = (; BWc=loc(Bc .* Jc), CWc=loc(Cc .* Jc), BWv=loc(Bv .* Wv), CWv=loc(Cv .* Wv))
-    Gm = (; AWc=loc(Ac .* Jc), AWv=loc(Av .* Wv), iMx=loc(iMx), iMz=loc(iMz), ax=loc(ax), az=loc(az))
+    Gm = (; AWc=loc(Ac .* Jc), AWv=loc(Av .* Wv), iMx=loc(iMx), iMz=loc(iMz), ax=ss_edges(ax, loc), az=ss_edges(az, loc))
     mem = attenuation ? (; R11=z(NM, nx - 1, nz - 1), R22=z(NM, nx - 1, nz - 1), R12=z(NM, nx, nz)) : (;)
     F = merge((; Vx=z(nx, nz - 1), Vz=z(nx - 1, nz), Sxx=z(nx - 1, nz - 1), Szz=z(nx - 1, nz - 1), Sxz=z(nx, nz),
                  Qx=z(nx, nz), Qz=z(nx - 1, nz - 1)), mem, tfields)
