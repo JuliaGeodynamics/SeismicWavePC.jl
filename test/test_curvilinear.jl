@@ -861,6 +861,25 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                 @test norm(simulate(m; lk..., dt=rl.t[2] - rl.t[1], T=Float32).v - rl.v) / norm(rl.v) < 4e-6
             end
         end
+        # 3D (`tf_momentum3!`, `tf_stress3!`): P from the backazimuth 240°, all components at a station in the box against the
+        # exact field (measured: 0.024, 0.017, 0.034 %), outside nothing (1.1e-4)
+        let w3 = TeleseismicWave(:p; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -9.0), backazimuth=240.0, t0=1.0, trise=3.0)
+            mesh3 = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-16)
+            low3 = mesh3.z.val .< -3.0 - 1e-9
+            m3 = addfield(mesh3, (; rho=ifelse.(low3, 2800.0, 2400.0), vp=ifelse.(low3, 6.0, 4.0), vs=ifelse.(low3, 3.4, 2.3)))
+            r = simulate(m3; grid=:curvilinear, tmax=10.0, sources=w3, T=Float64, verbose=false, check_resolution=false,
+                         stations=[Station("in", 2.0, 1.5, 0.0; surface=true), Station("out", 7.5, -2.0, 0.0; surface=true)])
+            p, e3 = sind(20.0) / 6000.0, (-sind(240.0), -cosd(240.0))
+            pv = p .* e3
+            tshift = w3.t0 - sum(pv .* (pv[1] >= 0 ? -5000.0 : 5000.0, pv[2] >= 0 ? -5000.0 : 5000.0)) -
+                     SW.vertical_delay(Lb, [real(SW.vslow(v, p)) for v in (4000.0, 6000.0)], 9000.0)
+            tab = SW.teleseismic_tables_cv(w3, Val(:psv), SW.rotation(Val(:psv), e3, (-e3[2], e3[1])), p, Lb, [0.0], (:Vx, :Vy, :Vz), -5.0, 25.0,
+                                           1e-3, :kupper, Float64)
+            ex(A, t) = (f = (t - tshift - pv[1] * 2000.0 - pv[2] * 1500.0 + 5.0) / 1e-3; j = floor(Int, f); a = f - j; (1 - a) * A[j+1, 1] + a * A[j+2, 1])
+            e = hcat([ex(tab.Vx, t) for t in r.t], [ex(tab.Vy, t) for t in r.t], [-ex(tab.Vz, t) for t in r.t])
+            @test all(c -> maximum(abs, r.v[:, c, 1] .- e[:, c]) < 2e-3 * maximum(abs, e), 1:3)
+            @test maximum(abs, r.v[:, :, 2]) < 1e-3 * maximum(abs, r.v[:, :, 1])
+        end
         # gradient: a body in the box; perturbations inside, outside and on the box boundary (there tiny: it must stay layered)
         mesh = curvilinear_mesh(range(-14, 14, length=141), [x -> 0.0, x -> -3.0]; dz=0.2, bottom=-16)
         X, Z = mesh.x.val, mesh.z.val
@@ -1565,6 +1584,21 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         ea = exact(r, tab, w.t0 - sum(pa .* e3 .* xup(w, pa .* e3)) - SW.vertical_delay(La, ηs, 8000.0), pa .* e3, 1)
         @test maximum(abs, r.v[:, :, 1] - ea) < 0.04 * maximum(abs, ea)
         @test maximum(abs, r.v[:, :, 2]) < 1.2e-2 * maximum(abs, r.v[:, :, 1])
+        # a scatterer (vs) and a Q body inside the box (memory variables): the scattered field leaves the box (measured: at
+        # "in" 1.4e-2 and 4.3e-3 of the peak from the layered run, at "out" 7.2e-3 and 2.9e-3, layered 2.2e-3)
+        qb = @. (abs(X) < 2) & (abs(Y) < 2) & (-5.0 < Z < -3.5)
+        pk = maximum(abs, rp.v[:, :, 1])
+        rs = simulate(addfield(mesh, merge(base, (; vs=ifelse.(qb, 2.8, base.vs)))); kw..., sources=wave(:p, 20.0), dt, T=Float64)
+        @test 5e-3 < maximum(abs, rs.v[:, :, 1] - rp.v[:, :, 1]) / pk < 3e-2 && maximum(abs, rs.v[:, :, 2]) > 2 * maximum(abs, rp.v[:, :, 2])
+        rq = simulate(addfield(mesh, merge(base, (; Qp=ifelse.(qb, 20.0, Inf), Qs=ifelse.(qb, 10.0, Inf)))); kw..., sources=wave(:p, 20.0), dt, T=Float64)
+        @test all(isfinite, rq.v) && 1e-3 < maximum(abs, rq.v[:, :, 1] - rp.v[:, :, 1]) / pk < 1e-2
+        # the Cerjan sponge (na = 8: the box 18 nodes from the sides and the bottom; measured as with the impedance terms: 0.58,
+        # 0.43, 0.66 %, outside 2.2e-3)
+        mc = (me = curvilinear_mesh(range(-14, 14, length=57), range(-14, 14, length=57), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-20,
+                                    sbp=:staggered); addfield(me, layered(me)))
+        rc = simulate(mc; kw..., sources=wave(:p, 20.0), absorber=:cerjan, na=8, dt, T=Float64)
+        @test all(errors(rc, wave(:p, 20.0)) .< (0.008, 0.006, 0.009, 3.5e-3))
+        @test_throws "18 nodes from the sides" simulate(m; kw..., tmax=0.1, sources=wave(:p, 20.0), absorber=:cerjan, na=8)
         # a station within a cell of the box boundary: a warning
         @test_logs (:warn, r"within a cell of the box boundary") match_mode=:any simulate(m; kw..., tmax=0.1, sources=wave(:p, 20.0),
                                                                                            stations=[Station("edge", 5.2, 0.0, 0.0; surface=true)])
@@ -1583,6 +1617,8 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "box needs 5 values in 3D" setup(bw((-5.0, 5.0, -8.0)))
         @test_throws "nodes from the sides" setup(bw((-5.0, 5.0, -6.0, 5.0, -8.0)))
         @test_throws "wider" setup(bw((-5.0, 5.0, -2.0, 2.0, -8.0)))
+        @test_throws "nodes from the bottom" setup(bw((-5.0, 5.0, -5.0, 5.0, -14.0)))
+        @test_throws "deeper than 5 rows" setup(bw((-5.0, 5.0, -5.0, 5.0, -0.5)))
         @test_throws "elastic" setup(w45, addfield(mesh, merge(base, (; Qp=fill(100.0, size(Z)), Qs=fill(50.0, size(Z))))))
         fl = @. ((X - 5) / 1.5)^2 + (Y / 1.5)^2 + ((Z + 6) / 1)^2 <= 1
         @test_throws "fluids (vs = 0) only inside the box" setup(w45, addfield(mesh, merge(base, (; vs=ifelse.(fl, 0.0, base.vs)))))
