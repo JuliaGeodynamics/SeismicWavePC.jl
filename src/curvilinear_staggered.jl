@@ -117,19 +117,20 @@ end
 end
 
 "The stress update σ += dt C 𝔅 v (no tilt): σxx, σzz in the cells, σxz at the vertices (generalized Zener body if `vc !== nothing`)."
-@inline Base.@propagate_inbounds function ssbp_stress!(F, G, vc, dt, i, k)
+@inline Base.@propagate_inbounds function ssbp_stress!(F, G, vc, dt, sp, i, k)
     nx, nz = size(F.Sxz)
     if i < nx && k < nz
         I = CartesianIndex(i, k)
         exx, ezz = ss_normal_strain(F, G, i, k)
         P, S = ss_vti2(G.wx[I], G.wz[I], G.s13[I], zero(exx), exx, ezz, zero(exx))
         tp, ts = orzero(G.tp, I), orzero(G.ts, I)
-        F.Sxx[I] += ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt
-        F.Szz[I] += ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt
+        g = ss_sponge(sp, 1, i, k)
+        F.Sxx[I] = (F.Sxx[I] + ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt) * g
+        F.Szz[I] = (F.Szz[I] + ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt) * g
     end
     I = CartesianIndex(i, k)
     exz = ss_shear_strain(F, G, i, k)
-    F.Sxz[I] += ss_rate(memory(F, Val(:R12)), I, false, G.muv[I] * exz, false, orzero(G.tsv, I), vc, dt) * dt
+    F.Sxz[I] = (F.Sxz[I] + ss_rate(memory(F, Val(:R12)), I, false, G.muv[I] * exz, false, orzero(G.tsv, I), vc, dt) * dt) * ss_sponge(sp, 2, i, k)
     return nothing
 end
 
@@ -144,15 +145,16 @@ end
     return nothing
 end
 "TTI, cells: the normal stresses with the rotated stiffness of the full strain (ε_n, Πγ), and the cross terms of σxz × J/4."
-@inline Base.@propagate_inbounds function ssbp_tti_cells!(F, G, vc, dt, i, k)
+@inline Base.@propagate_inbounds function ssbp_tti_cells!(F, G, vc, dt, sp, i, k)
     (; Exz) = F
     I = CartesianIndex(i, k)
     γ = (Exz[i, k] + Exz[i+1, k] + Exz[i, k+1] + Exz[i+1, k+1]) / 4
     sn, cs = sincos(G.tilt[I])
     P, S = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], F.Exx[I], F.Ezz[I], γ)
     tp, ts = orzero(G.tp, I), orzero(G.ts, I)
-    F.Sxx[I] += ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt
-    F.Szz[I] += ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt
+    g = ss_sponge(sp, 1, i, k)
+    F.Sxx[I] = (F.Sxx[I] + ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt) * g
+    F.Szz[I] = (F.Szz[I] + ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt) * g
     kp, ks = G.Kp[I], G.Ks[I]
     F.Yxz[I] = G.J4[I] * (P[3] + S[3] - (kp + ks) * γ)
     ss_cross!(memory(F, Val(:Hxz)), I, G.J4[I] * (tp * (P[3] - kp * γ) + ts * (S[3] - ks * γ)))
@@ -161,7 +163,7 @@ end
 @inline Base.@propagate_inbounds ss_cross!(H, I, h) = (H[I] = h; nothing)
 @inline ss_cross!(::Nothing, I, h) = nothing
 "TTI, vertices: σxz = C̄55 γ + the cross terms of the adjacent cells / W."
-@inline Base.@propagate_inbounds function ssbp_tti_vertices!(F, G, vc, dt, i, k)
+@inline Base.@propagate_inbounds function ssbp_tti_vertices!(F, G, vc, dt, sp, i, k)
     nx, nz = size(F.Exz)
     I = CartesianIndex(i, k)
     γ = F.Exz[I]
@@ -170,7 +172,7 @@ end
         y += F.Yxz[a, b]
         h += ss_load(memory(F, Val(:Hxz)), a, b, γ)
     end
-    F.Sxz[I] += ss_zener(memory(F, Val(:R12)), I, G.C55[I] * γ + y * G.iWv[I], ss_tau(G, I, γ, h), vc, dt) * dt
+    F.Sxz[I] = (F.Sxz[I] + ss_zener(memory(F, Val(:R12)), I, G.C55[I] * γ + y * G.iWv[I], ss_tau(G, I, γ, h), vc, dt) * dt) * ss_sponge(sp, 2, i, k)
     return nothing
 end
 @inline Base.@propagate_inbounds ss_load(H, a, b, γ) = H[a, b]
@@ -195,20 +197,27 @@ end
     return nothing
 end
 
+"""
+The Cerjan sponge factor of the point (i, k) of the `c`-th kind of an update (`sp[c]`: its factors per axis; `nothing`: no
+sponge, a factor `true` that leaves the values as they are).
+"""
+@inline Base.@propagate_inbounds ss_sponge(sp, c, i, k) = sp[c][1][i] * sp[c][2][k]
+@inline ss_sponge(::Nothing, c, i, k) = true
+
 "The momentum update M v̇ = -𝔅ᵀ W σ, with the impedance damping `a` implicit (trapezoidal); `damp = false`: none (power iteration)."
-@inline Base.@propagate_inbounds function ssbp_momentum!(F, G, dt, damp, i, k)
+@inline Base.@propagate_inbounds function ssbp_momentum!(F, G, dt, damp, sp, i, k)
     (; Vx, Vz, Sxx, Sxz, Qx, Qz) = F
     nx, nz = size(Qx)
     T = eltype(Vx)
     if k < nz
         r = -(ss_dcvT(a -> @inbounds(G.AWc[a, k] * Sxx[a, k]), i, nx, T) + ss_dvcT(b -> @inbounds(Qx[i, b]), k, nz, T))
         b = damp ? ss_edge(G.ax, i, k, nx) * dt / 2 : zero(T)
-        Vx[i, k] = ((1 - b) * Vx[i, k] + dt * G.iMx[i, k] * r) / (1 + b)
+        Vx[i, k] = ((1 - b) * Vx[i, k] + dt * G.iMx[i, k] * r) / (1 + b) * ss_sponge(sp, 1, i, k)
     end
     if i < nx
         r = -(ss_dvcT(a -> @inbounds(G.AWv[a, k] * Sxz[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(Qz[i, b]), k, nz, T))
         b = damp ? ss_edge(G.az, i, k, nx - 1) * dt / 2 : zero(T)
-        Vz[i, k] = ((1 - b) * Vz[i, k] + dt * G.iMz[i, k] * r) / (1 + b)
+        Vz[i, k] = ((1 - b) * Vz[i, k] + dt * G.iMz[i, k] * r) / (1 + b) * ss_sponge(sp, 2, i, k)
     end
     return nothing
 end
@@ -437,7 +446,11 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         end
         return O.loc(A)
     end
-    sponge = absorber === :cerjan ? (map(sponge_of, O.velk), map(sponge_of, O.strk)) : nothing
+    # (operators with `ksponge` apply it in their kernels, as factors per axis (the same product); else per point after them)
+    sponge1(t) = ntuple(d -> O.loc([cerjan_factor(j + 0.5t[d], d == N ? typemax(Int) : sz[d], na) for j in 1:kdims(t)[d]]), N)
+    cerjan = absorber === :cerjan
+    spm, sps = cerjan && O.ksponge !== nothing ? O.ksponge(sponge1) : (nothing, nothing)
+    sponge = cerjan && O.ksponge === nothing ? (map(sponge_of, O.velk), map(sponge_of, O.strk)) : nothing
     # points → fractional node indices (ξ, [ψ,] η): linear in the columns
     function axcol(g, x, name)
         g[1] - 1e-6 <= x <= g[end] + 1e-6 || error("the point at $name = $(x / 1e3) km is outside the model")
@@ -532,7 +545,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     end
     ckp, state, it0 = ssbp_checkpoint(F, (rec, acc, prev), checkpoint, restart, nt, verbose)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
-    return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS, tfs_m!, tfs_s!, sponge, vc, dt=Δt, dtT,
+    return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS, tfs_m!, tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
             record_every, snapshot_every, snapshot_dir, callback, movie, WF, ckp, state, checkpoint_every, verbose, wall,
             # (the result)
@@ -546,17 +559,17 @@ The time steps `its` of the staggered SBP solvers (`P`: `ssbp_setup`): the leapf
 teleseismic wave, the sponge, the sources, the stations, frames of the wavefield and checkpoints.
 """
 function ssbp_steps!(P, its)
-    (; backend, momentum!, stress!, vel, str, TS, sponge, vc, dt, dtT, tbeg, FS, MS, nst, St, rec, acc, prev, record_every) = P
+    (; backend, momentum!, stress!, vel, str, TS, sponge, spm, sps, vc, dt, dtT, tbeg, FS, MS, nst, St, rec, acc, prev, record_every) = P
     for it in its
         n = it - 1
         itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, ssbp_vprev!, (prev, vel, St), nst)
-        momentum!(dtT, true)
+        momentum!(dtT, true, spm)
         TS === nothing || P.tfs_m!(backend, TS, tbeg + n * dt, dtT)
         ssbp_sponge!(vel, sponge, Val(1))
         FS.m > 0 && run_once!(backend, ssbp_inject!, (vel, FS, window_step!(P.Wf, it), dtT))
         nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, vel, str, P.grec, P.rec_strain, St, itw, dtT), nst)
-        stress!(vc, dtT)
+        stress!(vc, dtT, sps)
         TS === nothing || P.tfs_s!(backend, TS, tbeg + (n + 0.5) * dt, dtT)
         ssbp_sponge!(str, sponge, Val(2))
         MS.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(P.Wm, it), -one(dtT)))
@@ -772,12 +785,13 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     vel, str = (F.Vx, F.Vz), (F.Sxx, F.Szz, F.Sxz)
     nd = (nx, nz)
     G = (; tti, Gq, Gm, Gs, metric, Gt, Gv)
-    momentum!(dtT, damp) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
-    stress!(vc, dtT) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, nothing)
+    # (`sp`: the Cerjan sponge, `ksponge`)
+    momentum!(dtT, damp, sp=nothing) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, nothing, sp)
+    stress!(vc, dtT, sp=nothing) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, nothing, sp)
     tc, tv = (true, true), (false, false)
     layout = (; N=2, gax=(gx,), velk=((false, true), (true, false)), strk=(tc, tc, tv), fcol=(1, 3), iM=(iMx, iMz), mcol=(1, 3, 5),
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
-              snames=(:xx, :zz, :xz), pml=nothing, pml_setup! = nothing)
+              snames=(:xx, :zz, :xz), pml=nothing, pml_setup! = nothing, ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
     return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, momentum!, stress!, iMx, iMz, Jc, Wv,
                           dev, loc, z))
 end
@@ -792,17 +806,17 @@ function ssbp_launch!(backend, f, args, nd, R::Tuple, cells)
     foreach_region!(backend, f, Base.front(args), regions)
 end
 "v += dt M⁻¹(-𝔅ᵀ W σ) (`damp`: with the impedance terms)."
-function ssbp_momentum_on!(backend, F, G, dtT, damp, nd, R)
+function ssbp_momentum_on!(backend, F, G, dtT, damp, nd, R, sp=nothing)
     ssbp_launch!(backend, ssbp_q!, (F, G.Gq), nd, R, false)
-    ssbp_launch!(backend, ssbp_momentum!, (F, G.Gm, dtT, damp), nd, R, false)
+    ssbp_launch!(backend, ssbp_momentum!, (F, G.Gm, dtT, damp, sp), nd, R, false)
 end
 "σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
-function ssbp_stress_on!(backend, F, G, vc, dtT, nd, R)
+function ssbp_stress_on!(backend, F, G, vc, dtT, nd, R, sp=nothing)
     if G.Gt !== nothing                             # (TTI; resolved at compile time)
         ssbp_launch!(backend, ssbp_strain!, (F, G.metric), nd, R, false)
-        ssbp_launch!(backend, ssbp_tti_cells!, (F, G.Gt, vc, dtT), nd, R, true)
-        ssbp_launch!(backend, ssbp_tti_vertices!, (F, G.Gv, vc, dtT), nd, R, false)
+        ssbp_launch!(backend, ssbp_tti_cells!, (F, G.Gt, vc, dtT, sp), nd, R, true)
+        ssbp_launch!(backend, ssbp_tti_vertices!, (F, G.Gv, vc, dtT, sp), nd, R, false)
     else
-        ssbp_launch!(backend, ssbp_stress!, (F, G.Gs, vc, dtT), nd, R, false)
+        ssbp_launch!(backend, ssbp_stress!, (F, G.Gs, vc, dtT, sp), nd, R, false)
     end
 end

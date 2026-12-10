@@ -473,11 +473,11 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     vel, str = (F.Vx, F.Vy, F.Vz), (F.Sxx, F.Syy, F.Szz, F.Syz, F.Sxz, F.Sxy)
     nd = sz
     G = (; tti, Gq, Gm, Gs, metricG, Gt, Ge)
-    momentum!(dtT, damp) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, nothing)
-    stress!(vc, dtT) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, nothing)
+    momentum!(dtT, damp, sp=nothing) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, nothing)      # (sp: no sponge in the kernels, `ksponge`)
+    stress!(vc, dtT, sp=nothing) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, nothing)
     layout = (; N=3, gax=(gx, gy), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
-              rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), pml=nothing, pml_setup! = nothing)
+              rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), pml=nothing, pml_setup! = nothing, ksponge=nothing)
     return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, momentum!,
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, dev, loc, z))
 end

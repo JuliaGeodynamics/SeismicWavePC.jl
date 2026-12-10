@@ -182,12 +182,12 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     nd = (nx, nz)
     # (the coefficients as one value: the closures capture no variable assigned in two branches, which Julia would box)
     G = (; Gq, Gm, Gs, metric, Gt, Gp)
-    momentum!(dtT, damp) = sssh_momentum_on!(backend, F, G, dtT, damp, nd)
-    stress!(vc, dtT) = sssh_stress_on!(backend, F, G, vc, dtT, nd)
+    momentum!(dtT, damp, sp=nothing) = sssh_momentum_on!(backend, F, G, dtT, damp, nd)      # (sp: no sponge in the kernels, `ksponge`)
+    stress!(vc, dtT, sp=nothing) = sssh_stress_on!(backend, F, G, vc, dtT, nd)
     tyz, txy = (false, true), (true, false)
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
-            pml=nothing, pml_setup! = nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str,
+            pml=nothing, pml_setup! = nothing, ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str,
             momentum!, stress!, iMy, Jc, Wv, dev, loc, z)
 end
 

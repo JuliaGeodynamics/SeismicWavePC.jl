@@ -71,9 +71,11 @@ end
     for T in (Float32, Float64)
         O = SeismicWavePC.ssbp_operators(m; T)
         vc = SeismicWavePC.memory_coefficients(SeismicWavePC.relaxation_times(0.05, 5.0), 0.01, T)
-        for (f, args) in ((SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, vc, T(0.01))),
-                          (SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, nothing, T(1))), (SeismicWavePC.ssbp_q!, (O.F, O.G.Gq)),
-                          (SeismicWavePC.ssbp_momentum!, (O.F, O.G.Gm, T(0.01), true)))
+        # (a Cerjan sponge in the kernels: factors per axis, `ksponge`)
+        spm, sps = O.ksponge(t -> ntuple(d -> rand(T, size(O.F.Sxz, d) - t[d]), 2))
+        for (f, args) in ((SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, vc, T(0.01), nothing)),
+                          (SeismicWavePC.ssbp_stress!, (O.F, O.G.Gs, nothing, T(1), sps)), (SeismicWavePC.ssbp_q!, (O.F, O.G.Gq)),
+                          (SeismicWavePC.ssbp_momentum!, (O.F, O.G.Gm, T(0.01), true, spm)))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
@@ -130,8 +132,8 @@ end
         vc = vcq ? SW.memory_coefficients(SW.relaxation_times(0.05, 5.0), 0.01, T) : nothing
         O = SW.ssbp_operators(tti; T)
         O3, P3 = SW.ssbp3_operators(m3; T), SW.ssbp3_operators(t3; T)
-        for (f, args, ijk) in ((SW.ssbp_strain!, (O.F, O.G.metric), (3, 4)), (SW.ssbp_tti_cells!, (O.F, O.G.Gt, vc, T(0.01)), (3, 4)),
-                               (SW.ssbp_tti_vertices!, (O.F, O.G.Gv, vc, T(0.01)), (3, 4)),
+        for (f, args, ijk) in ((SW.ssbp_strain!, (O.F, O.G.metric), (3, 4)), (SW.ssbp_tti_cells!, (O.F, O.G.Gt, vc, T(0.01), nothing), (3, 4)),
+                               (SW.ssbp_tti_vertices!, (O.F, O.G.Gv, vc, T(0.01), nothing), (3, 4)),
                                (SW.ssbp3_grad!, (O3.F,), (3, 4, 2)), (SW.ssbp3_stress!, (O3.F, O3.G.Gs, vc, T(0.01)), (3, 4, 2)),
                                (SW.ssbp3_q!, (O3.F, O3.G.Gq), (3, 4, 2)), (SW.ssbp3_momentum!, (O3.F, O3.G.Gm, T(0.01), true), (3, 4, 2)),
                                (SW.ssbp3_strain!, (P3.F, P3.G.metricG), (3, 4, 2)), (SW.ssbp3_tti_cells!, (P3.F, P3.G.Gt, vc, T(0.01)), (3, 4, 2)),
