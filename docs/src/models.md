@@ -75,7 +75,7 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
 - **3D:** `curvilinear_mesh(x, y, surfaces; dz, bottom)` with surfaces z(x, y) (functions or surface `CartData`); columns
   are vertical in 3D too.
 - **MPI and GPUs** as on the staggered grid: `nproc` processes along x (2D) or `(npx, npy)` (3D); the columns are not
-  split. Results are identical to a run on one process. With `sbp = :staggered`: MPI in 2D (bit for bit as one process).
+  split. Results are identical to a run on one process. With `sbp = :staggered` too (bit for bit as one process).
 - **Gradients and Born modelling:** [`misfit_gradient`](@ref) (2D and 3D, attenuation, MPI, GPUs) uses the exact
   discrete adjoint (`checkpoint_steps` as on the staggered grid); the gradient is per model node. Source gradients
   (location, moment tensor, force, timing, source time function) as on the staggered grid. [`born`](@ref) works as on the staggered

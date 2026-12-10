@@ -113,14 +113,15 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
 - **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
   P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`), snapshot planes and checkpoints (`checkpoint`,
   `checkpoint_every`, `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on
-  Metal in 2D and 3D). MPI in 2D (below). Not (yet) supported: MPI in 3D and with a teleseismic wave, the PML, gradients
+  Metal in 2D and 3D). MPI in 2D and 3D (below). Not (yet) supported: MPI with a teleseismic wave, the PML, gradients
   and Born modelling.
-- **MPI** (`nproc` processes along x, as the collocated solver; also with a `DistributedModel`). A process owns the nodes
-  of its part of the columns and every unknown whose index along x is one of them (the points between two nodes: the node
-  on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so
+- **MPI** (`nproc` processes along x, `(npx, npy)` in 3D, as the collocated solver; also with a `DistributedModel`). A
+  process owns the nodes of its part of the columns and every unknown whose indices along x (and y) are among them (the
+  points between two nodes: the node on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so
   the boundary closures, the impedance terms and the kernels are those of one process. Each stage of an update runs on the
   own nodes ± its level (the stages that the next one reads next to a node, the shear strains and the loads of the ∂η
-  terms, one node further), and after each update 3 indices of every field beyond the own ones come from the neighbours.
+  terms, one node further), and after each update 3 indices of every field beyond the own ones come from the neighbours (3D: along x, then along y
+  over the whole width, which fills the corners).
   There are no reductions in the time steps: the results equal those of one process bit for bit (stations, wavefield,
   snapshot planes, checkpoints of one file per process). The time step from the power iteration starts from numbers of the
   global indices, so it does not depend on the decomposition, but differs from the serial one in the last digits.

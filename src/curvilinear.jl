@@ -877,7 +877,7 @@ model. Keywords as in `simulate`, and: `dt = nothing` (from the spectral radius 
 limit), `tmax` (duration) instead of `nt`, `absorber = :impedance` (or `:pml`: also a PML of `na = 20` nodes at the sides
 and the bottom, `:mpml`: the multiaxial PML with `mpml_ratio = 0.1`, `:cerjan`: a sponge of `na` nodes, or `:none`: free
 sides and bottom), `sbp = :collocated` (the upwind SBP operators of order 7 with SAT terms) or `:staggered` (staggered SBP 2/1
-operators in energy form, as MechanicsSBP: P-SV and SH in 2D, and 3D, each also with a `TeleseismicWave`; checkpoints; MPI in 2D (without a `TeleseismicWave`); see curvilinear_staggered.jl), `jump = 0.05` (relative jump of vp or vs that makes a grid row an interface, see `find_blocks`),
+operators in energy form, as MechanicsSBP: P-SV and SH in 2D, and 3D, each also with a `TeleseismicWave`; checkpoints; MPI (without a `TeleseismicWave`); see curvilinear_staggered.jl), `jump = 0.05` (relative jump of vp or vs that makes a grid row an interface, see `find_blocks`),
 `nproc` MPI processes along x (2D) or `(npx, npy)` (3D): start julia with `mpiexec`; the columns are not split.
 """
 function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothing, nt=nothing, tmax=nothing, sources, stations=Station[], stf=:kupper,

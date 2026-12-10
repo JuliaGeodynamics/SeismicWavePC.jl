@@ -371,7 +371,6 @@ if runs("curvilinear3d")
     rank == 0 && println("MPI curvilinear 3D M-PML nproc=(2, 2): seismograms $e")
     e < 1e-10 || error("MPI curvilinear 3D M-PML differs on rank $rank")
     # snapshot planes (netCDF): collected by rank 0 and in pieces, against the serial files
-    using NCDatasets
     snapdirs = MPI.bcast(rank == 0 ? (mktempdir(), mktempdir(), mktempdir()) : nothing, 0, MPI.COMM_WORLD)
     for (dir, nproc, pieces) in zip(snapdirs, (1, (2, 2), (2, 2)), (false, false, true))
         (nproc == 1 && rank > 0) || simulate(m; kw..., tmax=1.0, nproc, snapshot_every=25, snapshot_dir=dir,
@@ -427,7 +426,7 @@ MPI.Barrier(MPI.COMM_WORLD)
 # the results equal the serial ones bit for bit (no reductions in the time steps): tested with random numbers wherever a
 # process must not read (the stage arrays, the memory variables and the fields beyond the halos).
 if runs("staggered") || runs("staggered3d")
-    using Random
+    using Random, NCDatasets
     SW = SeismicWavePC
     # the halo exchange of fields of every kind (n or n - 1 points per axis) with a value per global index: after the
     # exchange the SS_HALO indices beyond the own ones (also the corners) hold theirs, on the buffers and on host copies
@@ -502,6 +501,7 @@ if runs("staggered")
     srcs = Dict(:psv => [DoubleCoupleSource(-6.05, 0.0, -7.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0), ForceSource(4.5, 0.0, -3.0; fz=1e14, fx=5e13, trise=1.0)],
                 :sh => [MomentTensorSource(-6.05, 0.0, -7.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0), ForceSource(4.5, 0.0, -3.0; fy=1e14, trise=1.0)])
     for wave in (:psv, :sh), (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))))
+        local kw, s1, s2, e                     # (the names of the runs below, global)
         kw = (; wave, dt=0.01, nt=300, sources=srcs[wave], stations=sts, T=Float64, wavefield=true, absorber=name == "TTI Q" ? :impedance : :cerjan, na=10)
         s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, kw...)
         s2 = poisoned(mk, (; kw..., nproc=4))
@@ -526,7 +526,6 @@ if runs("staggered")
     rank == 0 && println("MPI staggered restart (step 240) nproc=4: seismograms, displacements $e")
     all(==(0), e) || error("MPI staggered restart differs on rank $rank")
     # snapshot planes (netCDF): collected by rank 0 and in pieces, against the serial files
-    using NCDatasets
     snapdirs = MPI.bcast(rank == 0 ? (mktempdir(), mktempdir(), mktempdir()) : nothing, 0, MPI.COMM_WORLD)
     for (dir, nproc, pieces) in zip(snapdirs, (1, 4, 4), (false, false, true)), wave in (:psv, :sh)
         (nproc == 1 && rank > 0) || simulate(m; kw..., wave, sources=srcs[wave], tmax=1.5, nproc, snapshot_every=25, snapshot_dir=dir,
@@ -540,6 +539,55 @@ if runs("staggered")
             (a.axes == b.axes && a.t == b.t && all(v -> same(a[v], b[v]), a.variables)) || error("MPI staggered snapshot $f ($dir) differs")
         end
         println("MPI staggered snapshots: $(length(readdir(snapdirs[1]))) files, collected and in $(length(readdir(snapdirs[3]))) pieces, identical to the serial run")
+    end
+    MPI.Barrier(MPI.COMM_WORLD)
+end
+if runs("staggered3d")
+    check_ss_exchange((2, 2), (31, 29))
+    # 3D: a hill, a curved interface, Q, TTI (tilt and azimuth), a double couple within one node of the process boundaries
+    # (x = 0: nodes 15 | 16; y = 0: nodes 14 | 15), a force, stations at the surface, at depth and next to the boundaries
+    topo3(x, y) = 1.0 * exp(-(x^2 + y^2) / 18)
+    moho3(x, y) = -5.0 + 0.6 * sin(2π * x / 16) * cos(2π * y / 20)
+    mesh = curvilinear_mesh(range(-8, 8, length=31), range(-7, 7, length=29), [topo3, moho3]; dz=0.6, bottom=-10, sbp=:staggered)
+    X, Y, Z = mesh.x.val, mesh.y.val, mesh.z.val
+    low = Z .< moho3.(X, Y)
+    o = ones(size(X))
+    f = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=200 .* o, Qs=100 .* o,
+         epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.08 .* o, tilt=ifelse.(low, 20.0, -30.0), azimuth=ifelse.(low, 30.0, 120.0))
+    m = addfield(mesh, f)
+    srcs = [DoubleCoupleSource(-0.1, 0.1, -6.0; Mw=4.0, strike=30, dip=60, rake=70, trise=1.0), ForceSource(2.5, -1.5, -3.0; fz=1e14, fy=5e13, trise=1.0)]
+    sts = [[Station("s$x$y", Float64(x), Float64(y), 0.0; surface=true) for x in -6:3:6 for y in (-4, 0, 5)];
+           Station("d", 0.1, -0.2, -6.0); Station("b", 0.05, -0.05, -2.0); Station("c", -0.2, 0.2, 0.0; surface=true)]
+    for (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))))
+        local kw, s1, s2, e                     # (the names of the runs below, global)
+        kw = (; dims=3, dt=0.02, nt=125, sources=srcs, stations=sts, T=Float64, wavefield=true, absorber=name == "TTI Q" ? :impedance : :cerjan, na=6)
+        s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, Base.structdiff(kw, (; dims=0))...)
+        s2 = poisoned(mk, (; kw..., nproc=(2, 2)))
+        e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
+        rank == 0 && println("MPI staggered 3D $name nproc=(2, 2): seismograms, stresses, wavefield $e")
+        all(<(1e-10), e) || error("MPI staggered 3D $name differs on rank $rank")
+    end
+    # the same model built per process (DistributedModel), and snapshot planes (all orientations, the free surface, :ps)
+    pieces3(m) = (ix, iy) -> merge(map(A -> A[ix, iy, :], m.fields), (; Z=m.z.val[ix, iy, :]))
+    kw = (; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=2.0, sources=srcs, stations=sts, T=Float64, verbose=false, nproc=(2, 2))
+    s1 = simulate(m; kw...)
+    s2 = simulate(DistributedModel(pieces3(m), m.x.val[:, 1, 1], m.y.val[1, :, 1], size(m)[3]); kw...)
+    e = rel(s1.v, s2.v)
+    rank == 0 && println("MPI staggered 3D DistributedModel nproc=(2, 2): seismograms $e")
+    e == 0 || error("MPI staggered 3D DistributedModel differs on rank $rank")
+    snapdirs = MPI.bcast(rank == 0 ? (mktempdir(), mktempdir(), mktempdir()) : nothing, 0, MPI.COMM_WORLD)
+    for (dir, nproc, pieces) in zip(snapdirs, (1, (2, 2), (2, 2)), (false, false, true))
+        (nproc == 1 && rank > 0) || simulate(m; kw..., tmax=1.0, nproc, snapshot_every=10, snapshot_dir=dir,
+                                             snapshots=Snapshots(; xy=-1.0, xz=0.4, yz=-0.3, fs=true, quantities=(:v, :u, :ps), pieces))
+        MPI.Barrier(MPI.COMM_WORLD)
+    end
+    if rank == 0
+        same(a, b) = size(a) == size(b) && all(((x, y),) -> x == y || (isnan(x) && isnan(y)), zip(a, b))
+        for f in readdir(snapdirs[1]), dir in snapdirs[2:3]
+            a, b = read_snapshots(joinpath(snapdirs[1], f)), read_snapshots(joinpath(dir, f))
+            (a.axes == b.axes && a.t == b.t && all(v -> same(a[v], b[v]), a.variables)) || error("MPI staggered 3D snapshot $f ($dir) differs")
+        end
+        println("MPI staggered 3D snapshots: $(length(readdir(snapdirs[1]))) files, collected and in $(length(readdir(snapdirs[3]))) pieces, identical to the serial run")
     end
     MPI.Barrier(MPI.COMM_WORLD)
 end

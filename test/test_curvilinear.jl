@@ -1533,7 +1533,6 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         r = simulate(cm; ckw..., checkpoint=f, checkpoint_every=4, restart=true)
         @test r.v == ref.v && r.u == ref.u && r.stress == ref.stress
         # not (yet) supported
-        @test_throws "MPI in 2D" simulate(m; sbp=:staggered, nproc=2, tmax=0.1, sources=src, verbose=false)
         @test_throws "absorber" simulate(m; sbp=:staggered, absorber=:pml, tmax=0.1, sources=src, verbose=false)
         @test_throws "MomentTensorSource, ForceSource and TeleseismicWave" simulate(m; sbp=:staggered, tmax=0.1, verbose=false,
                                                                                    sources=PlaneWave(:p; depth=10.0, length=20.0))

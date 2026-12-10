@@ -559,7 +559,7 @@ one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:c
 TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and a
 `TeleseismicWave` (2D P-SV `:p` or `:sv`, 2D SH `:sh`, 3D any; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
 (`snapshot_every`, `callback`), snapshot planes (`snapshots`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
-MPI (`nproc` processes along x; see `ss_part`): 2D, without a TeleseismicWave.
+MPI (`nproc` processes along x, `(npx, npy)` in 3D; see `ss_part`): without a TeleseismicWave.
 
 The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describe their layout: the grids of the fields
 (kind t: per axis whether a point lies between two nodes), the force and moment components on each field and the 1/mass,
@@ -582,7 +582,6 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
     # MPI: subdomains in x (and y), `ss_part`
-    dims == 3 && prod(nproc) > 1 && error("sbp = :staggered: MPI in 2D (nproc = 1 in 3D), for now")
     par = cv_mpi(nproc, dims - 1)
     me = par === nothing ? 0 : par.me
     par === nothing || isempty(tws) || error("sbp = :staggered: a TeleseismicWave on one process (nproc = 1), for now")
