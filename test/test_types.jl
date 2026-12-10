@@ -247,26 +247,47 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
 @testset "type stability: adjoint kernels of the staggered SBP solvers (gradients)" begin
     SW = SeismicWavePC
     mesh = curvilinear_mesh(range(-5, 5, length=21), [x -> 0.3exp(-x^2)]; dz=0.5, bottom=-5, sbp=:staggered)
-    o = ones(size(mesh.z.val))
-    el = (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o, epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.0 .* o)
-    for T in (Float32, Float64), (m, tilted) in ((addfield(mesh, el), false), (addfield(mesh, merge(el, (; Qp=100 .* o, Qs=50 .* o, tilt=10 .* o))), true))
-        O = SW.ssbp_operators(m; T, tilted)
-        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), Val(:psv))
-        str() = map(copy, (O.F.Sxx, O.F.Szz, O.F.Sxz))
+    mesh3 = curvilinear_mesh(range(-2, 2, length=9), range(-2, 2, length=7), [(x, y) -> 0.2exp(-x^2 - y^2)]; dz=0.5, bottom=-3, sbp=:staggered)
+    el(m) = (o = ones(size(m.z.val)); (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o, epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.0 .* o))
+    tt(m) = (o = ones(size(m.z.val)); merge(el(m), (; Qp=100 .* o, Qs=50 .* o, tilt=10 .* o), m === mesh3 ? (; azimuth=20 .* o) : (;)))
+    # per solver: the operators, the stresses, the kernels of the strains, of the stiffness gradient and of the constitutive
+    # part (tilted: cells, then the stress points; `X`: the cross terms of the cells)
+    solvers = (; psv=(mesh, SW.ssbp_operators, F -> (F.Sxx, F.Szz, F.Sxz), SW.ssbp_strains!, Val(:psv), (3, 4)),
+               sh=(mesh, SW.ssbp_sh_operators, F -> (F.Syz, F.Sxy), SW.sssh_strains!, Val(:sh), (3, 4)),
+               d3=(mesh3, SW.ssbp3_operators, F -> (F.Sxx, F.Syy, F.Szz, F.Syz, F.Sxz, F.Sxy), SW.ssbp3_strains!, Val(3), (3, 4, 3)))
+    for T in (Float32, Float64), kind in keys(solvers), tilted in (false, true)
+        msh, ops, stresses, strains, v, I = solvers[kind]
+        O = ops(addfield(msh, tilted ? tt(msh) : el(msh)); T, tilted)
+        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), v)
+        str() = map(copy, stresses(O.F))
         E, H, Y = str(), str(), str()
         H2 = O.attenuation ? str() : nothing
-        G = tilted ? merge(O.G.Gt, O.G.Gv) : O.G.Gs
-        kernels = tilted ? ((SW.ssbp_grad_tti!, (A.g, H, H2, E, G, T(0.01))), (SW.ssbp_const_tti_cells!, (Y, similar(O.F.Sxx), H, H2, G)),
-                            (SW.ssbp_const_tti_vertices!, (Y, similar(O.F.Sxx), H, H2, G))) :
-                           ((SW.ssbp_grad!, (A.g, H, H2, E, G, T(0.01))), (SW.ssbp_const!, (Y, H, H2, G)))
-        for (f, args) in ((SW.ssbp_strains!, (E, O.F, O.G.metric)), kernels...)
-            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
+        dt = T(0.01)
+        metric = kind === :d3 ? O.G.metricG : O.G.metric
+        kernels = if kind === :psv
+            G = tilted ? merge(O.G.Gt, O.G.Gv) : O.G.Gs
+            X = similar(O.F.Sxx)
+            tilted ? ((SW.ssbp_grad_tti!, (A.g, H, H2, E, G, dt)), (SW.ssbp_const_tti_cells!, (Y, X, H, H2, G)), (SW.ssbp_const_tti_vertices!, (Y, X, H, H2, G))) :
+                     ((SW.ssbp_grad!, (A.g, H, H2, E, G, dt)), (SW.ssbp_const!, (Y, H, H2, G)))
+        elseif kind === :sh
+            G = tilted ? merge(O.G.Gt, O.G.Gp) : O.G.Gs
+            X = tilted ? (similar(O.F.Yxy), similar(O.F.Yxy)) : nothing
+            tilted ? ((SW.sssh_grad_tti!, (A.g, H, H2, E, G, dt)), (SW.sssh_const_tti_cells!, (Y, X, H, H2, G)), (SW.sssh_const_tti_points!, (Y, X, H, H2, G))) :
+                     ((SW.sssh_grad!, (A.g, H, H2, E, G, dt)), (SW.sssh_const!, (Y, H, H2, G)))
+        else
+            G = tilted ? merge(O.G.Gt, O.G.Ge) : O.G.Gs
+            X = ntuple(_ -> similar(O.F.Sxx), 3)
+            tilted ? ((SW.ssbp3_stiffgrad_tti!, (A.g, H, H2, E, G, dt)), (SW.ssbp3_const_tti_cells!, (Y, X, H, H2, G)), (SW.ssbp3_const_tti_edges!, (Y, X, H, H2, G))) :
+                     ((SW.ssbp3_stiffgrad!, (A.g, H, H2, E, G, dt)), (SW.ssbp3_const!, (Y, H, H2, G)))
+        end
+        for (f, args) in ((strains, (E, O.F, metric)), kernels...)
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., I...))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
         end
         # (the launches of one adjoint step: no allocations)
-        adjoint_step_allocated(A, O.F, E, H, H2, Y, T(0.01))
-        @test adjoint_step_allocated(A, O.F, E, H, H2, Y, T(0.01)) == 0
+        adjoint_step_allocated(A, O.F, E, H, H2, Y, dt)
+        @test adjoint_step_allocated(A, O.F, E, H, H2, Y, dt) == 0
     end
 end
 

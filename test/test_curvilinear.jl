@@ -1976,6 +1976,92 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
         @test_throws "on one process only" misfit_gradient(m, obs; kw..., nproc=2)
         @test_throws "not yet with a TeleseismicWave" misfit_gradient(m, obs; kw..., sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -6.0), t0=0.5, trise=1.0))
-        @test_throws "2D P-SV only" misfit_gradient(m, obs; kw..., wave=:sh, sources=ForceSource(2.07, 0.0, -2.5; fy=1e14, trise=1.0))
+    end
+    cvpart(3) && @testset "staggered SBP 2/1: misfit gradients (SH, 3D) against Born and finite differences" begin
+        # SH: the model of the P-SV test; every field against Born, vs and the sources against finite differences
+        hill(x) = 1.2 * exp(-x^2 / 12)
+        mh(x) = -4.0 + 0.6 * sin(2π * x / 10)
+        mesh = curvilinear_mesh(range(-8, 8, length=41), [hill, mh]; dz=(0.3, 0.45), bottom=-10, sbp=:staggered)
+        X, Z = mesh.x.val, mesh.z.val
+        low = Z .< mh.(X) .- 1e-9
+        base = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2), Qp=ifelse.(low, 300.0, 60.0),
+                Qs=ifelse.(low, 150.0, 30.0), epsilon=ifelse.(low, 0.05, 0.15), delta=ifelse.(low, 0.02, 0.06), gamma=ifelse.(low, 0.03, 0.1))
+        bump(c, s) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / s)
+        δ = (; rho=50 .* bump((0.5, -2), 4), vs=0.08 .* bump((2, 0.2), 3) .+ 0.05 .* bump((-7.5, -5), 2), Qs=10 .* bump((1, -3), 4),
+             gamma=0.04 .* bump((0, -3), 4))
+        sts = [[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -6:3:6]; Station("d", 0.3, 0.0, -6.0)]
+        srcs = [DoubleCoupleSource(-2.03, 0.0, -4.71; Mw=4.0, strike=90, dip=60, rake=20, trise=1.0), ForceSource(2.07, 0.0, -2.33; fy=1e14, trise=0.8)]
+        m = addfield(mesh, base)
+        kw = (; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=2.5, T=Float64, sources=srcs)
+        kw = merge(kw, (; dt=simulate(m; kw..., tmax=0.1, verbose=false).t[2]))
+        obs = simulate(addfield(mesh, merge(base, (; vs=base.vs .* (1 .- 0.04 .* bump((0.5, -1), 3))))); kw..., stations=sts, verbose=false)
+        J, g, sg = misfit_gradient(m, obs; kw...)
+        @test keys(g.fields) == (:rho, :vp, :vs, :epsilon, :delta, :gamma, :Qp, :Qs)
+        @test all(k -> all(iszero, g.fields[k]), (:vp, :epsilon, :delta, :Qp))             # (SH: no P waves)
+        Jof(m; k...) = L2Misfit()(simulate(m; kw..., k..., stations=sts, verbose=false).v, obs.v, obs.t)[1]
+        @test Jof(m) ≈ J rtol = 1e-12
+        _, adj = L2Misfit()(simulate(m; kw..., stations=sts, verbose=false).v, obs.v, obs.t)
+        for k in keys(δ)
+            _, δd = born(m, addfield(mesh, NamedTuple{(k,)}((δ[k],))); kw..., stations=sts)
+            @test sum(adj .* δd.v) ≈ sum(g.fields[k] .* δ[k]) rtol = 1e-10
+        end
+        d = 0.02 .* base.vs .* bump((2, 0.2), 3)
+        @test sum(g.fields.vs .* d) ≈ (Jof(addfield(mesh, merge(base, (; vs=base.vs .+ 1e-3 .* d)))) -
+                                       Jof(addfield(mesh, merge(base, (; vs=base.vs .- 1e-3 .* d))))) / 2e-3 rtol = 1e-6
+        ms, fs = srcs
+        fdx(f) = (e = 1e-4; (Jof(m; sources=f(e)) - Jof(m; sources=f(-e))) / 2e)
+        MT(; x=ms.x, z=ms.z, M=ms.M) = MomentTensorSource(x, 0.0, z, ms.M0, M; trise=ms.trise)
+        FS(; x=fs.x, fy=fs.F[2], trise=fs.trise) = ForceSource(x, 0.0, fs.z; fy, trise)
+        @test sg[1].x ≈ fdx(e -> [MT(x=ms.x + e), fs]) rtol = 1e-5
+        @test sg[1].z ≈ fdx(e -> [MT(z=ms.z + e), fs]) rtol = 1e-5
+        @test sg[1].M[4] ≈ fdx(e -> [MT(M=ms.M .+ (0, 0, 0, e, 0, 0)), fs]) / ms.M0 rtol = 1e-6
+        @test sg[2].x ≈ fdx(e -> [ms, FS(x=fs.x + e)]) rtol = 1e-5
+        @test sg[2].F[2] ≈ fdx(e -> [ms, FS(fy=fs.F[2] + 1e13e)]) / 1e13 rtol = 1e-6
+        @test sg[2].trise ≈ fdx(e -> [ms, FS(trise=fs.trise + e)]) rtol = 1e-5
+        # SH TTI (a tilted body) with the sponge: all fields at once
+        mt = addfield(mesh, merge(base, (; tilt=30 .* bump((0.5, -2.5), 3))))
+        kt = merge(kw, (; absorber=:cerjan, na=6))
+        δt = merge(δ, (; tilt=6 .* bump((0.5, -2), 4)))
+        _, gt, _ = misfit_gradient(mt, obs; kt...)
+        b0, δd = born(mt, addfield(mesh, δt); kt..., stations=sts)
+        _, adj = L2Misfit()(b0.v, obs.v, obs.t)
+        @test sum(adj .* δd.v) ≈ sum(k -> sum(gt.fields[k] .* δt[k]), keys(δt)) rtol = 1e-10
+        # 3D: a hill, a tilted interface, VTI and Q, then TTI (tilt and azimuth) with the sponge: all fields against Born,
+        # the sources against finite differences
+        mesh3 = curvilinear_mesh(range(-5, 5, length=21), range(-4, 4, length=17), [(x, y) -> 1.0 * exp(-(x^2 + y^2) / 10), (x, y) -> -3.0 + 0.3x / 5];
+                                 dz=(0.4, 0.6), bottom=-7, sbp=:staggered)
+        X3, Y3, Z3 = mesh3.x.val, mesh3.y.val, mesh3.z.val
+        low3 = Z3 .< (-3.0 .+ 0.3 .* X3 ./ 5) .- 1e-9; o3 = ones(size(X3))
+        base3 = (; rho=ifelse.(low3, 2900.0, 2600.0), vp=ifelse.(low3, 6.5, 5.5), vs=ifelse.(low3, 3.75, 3.2), Qp=150 .* o3, Qs=80 .* o3,
+                 epsilon=0.1 .* o3, delta=0.05 .* o3, gamma=0.08 .* o3)
+        bump3(c, s) = @. exp(-((X3 - c[1])^2 + (Y3 - c[2])^2 + (Z3 - c[3])^2) / s)
+        δ3 = (; rho=50 .* bump3((0.5, 0, -2), 4), vp=0.1 .* bump3((-1, 1, -3), 3), vs=0.08 .* bump3((2, -1, 0.2), 3), Qp=20 .* bump3((0, 1, -1), 4),
+              Qs=10 .* bump3((0, 0, -2), 4), epsilon=0.05 .* bump3((1, 0, -2), 4), gamma=0.05 .* bump3((1, 1, -1), 4), delta=0.05 .* bump3((-1, 0, -2), 4))
+        sts3 = [Station("s$x$y", Float64(x) + 0.1, Float64(y) - 0.1, 0.0; surface=true) for x in -3:3:3 for y in (-2, 2)]
+        srcs3 = [DoubleCoupleSource(-1.03, 0.47, -4.0; Mw=4.0, strike=30, dip=60, rake=70, trise=0.8), ForceSource(1.07, -0.53, -2.0; fz=1e14, fy=4e13, trise=0.8)]
+        m3 = addfield(mesh3, base3)
+        kw3 = (; grid=:curvilinear, sbp=:staggered, tmax=1.5, T=Float64, sources=srcs3)
+        kw3 = merge(kw3, (; dt=simulate(m3; kw3..., tmax=0.1, verbose=false).t[2]))
+        obs3 = simulate(addfield(mesh3, merge(base3, (; vs=base3.vs .* (1 .- 0.04 .* bump3((0.5, 0, -1), 3))))); kw3..., stations=sts3, verbose=false)
+        Jof3(m; k...) = L2Misfit()(simulate(m; kw3..., k..., stations=sts3, verbose=false).v, obs3.v, obs3.t)[1]
+        J3, g3, sg3 = misfit_gradient(m3, obs3; kw3...)
+        @test keys(g3.fields) == (:rho, :vp, :vs, :epsilon, :delta, :gamma, :Qp, :Qs)
+        @test Jof3(m3) ≈ J3 rtol = 1e-12
+        b0, δd = born(m3, addfield(mesh3, δ3); kw3..., stations=sts3)
+        _, adj = L2Misfit()(b0.v, obs3.v, obs3.t)
+        @test sum(adj .* δd.v) ≈ sum(k -> sum(g3.fields[k] .* δ3[k]), keys(δ3)) rtol = 1e-10
+        ms, fs = srcs3
+        fdx3(f) = (e = 1e-4; (Jof3(m3; sources=f(e)) - Jof3(m3; sources=f(-e))) / 2e)
+        @test sg3[1].y ≈ fdx3(e -> [MomentTensorSource(ms.x, ms.y + e, ms.z, ms.M0, ms.M; trise=ms.trise), fs]) rtol = 1e-5
+        @test sg3[1].M[2] ≈ fdx3(e -> [MomentTensorSource(ms.x, ms.y, ms.z, ms.M0, ms.M .+ (0, e, 0, 0, 0, 0); trise=ms.trise), fs]) / ms.M0 rtol = 1e-6
+        @test sg3[2].y ≈ fdx3(e -> [ms, ForceSource(fs.x, fs.y + e, fs.z; fx=fs.F[1], fy=fs.F[2], fz=fs.F[3], trise=fs.trise)]) rtol = 1e-5
+        mt3 = addfield(mesh3, merge(base3, (; tilt=30 .* bump3((0.5, 0, -2.5), 3), azimuth=40 .* o3)))
+        kt3 = merge(kw3, (; absorber=:cerjan, na=4))
+        δt3 = merge(δ3, (; tilt=6 .* bump3((0.5, 0, -2), 4), azimuth=10 .* bump3((-1, 1, -3), 4)))
+        _, gt3, _ = misfit_gradient(mt3, obs3; kt3...)
+        @test keys(gt3.fields) == (:rho, :vp, :vs, :epsilon, :delta, :gamma, :tilt, :azimuth, :Qp, :Qs)
+        b0, δd = born(mt3, addfield(mesh3, δt3); kt3..., stations=sts3)
+        _, adj = L2Misfit()(b0.v, obs3.v, obs3.t)
+        @test sum(adj .* δd.v) ≈ sum(k -> sum(gt3.fields[k] .* δt3[k]), keys(δt3)) rtol = 1e-10
     end
 end

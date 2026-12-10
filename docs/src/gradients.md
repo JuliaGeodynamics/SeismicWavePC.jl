@@ -83,8 +83,8 @@ background, scattered = born(model, δm; dt, nt, sources, stations)
   medium holds the perturbation, and the tangent of the wavefield is the scattered wavefield.
 - **Cost:** about 2.5 forward simulations on GPUs, 4.5 on CPU threads. All keywords of `simulate` work, including MPI
   (`nproc`), except teleseismic waves (for now).
-- **Staggered SBP operators** on curvilinear grids (`sbp = :staggered`): `misfit_gradient` in 2D P-SV on one process
-  (not yet SH, 3D, MPI or a teleseismic wave), exact to rounding errors (also with the Cerjan sponge) for all fields (VTI,
+- **Staggered SBP operators** on curvilinear grids (`sbp = :staggered`): `misfit_gradient` in 2D P-SV and SH and 3D on
+  one process (not yet with MPI or a teleseismic wave), exact to rounding errors (also with the Cerjan sponge) for all fields (VTI,
   TTI, Q) and the source gradients; the location of a source exactly on a node is where the gradient jumps (its mean is
   returned). Born modelling: the operators are built from node fields that
   carry the perturbation, so every coefficient (averages, harmonic means at interfaces, the moduli of VTI and TTI,

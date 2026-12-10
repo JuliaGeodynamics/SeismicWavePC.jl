@@ -38,8 +38,8 @@ a source or a vector of sources) the misfits and model gradients of all shots ar
   and the PML with adjoint PML memory variables, and adjoint memory variables of attenuation), on all backends (CPU
   threads, GPUs); about 5 forward simulations. It is the exact gradient of the discrete simulation (to rounding errors),
   except for the Cerjan sponge, the side extrapolation of plane waves and the density in the source cell of P-SV forces.
-  With the staggered SBP operators of curvilinear grids (`sbp = :staggered`): 2D P-SV on one process (not yet SH, 3D, MPI
-  or a teleseismic wave), exact also with the sponge, for every field of the model (VTI, TTI, Q) and the sources.
+  With the staggered SBP operators of curvilinear grids (`sbp = :staggered`): 2D P-SV and SH and 3D on one process (not
+  yet with MPI or a teleseismic wave), exact also with the sponge, for every field of the model (VTI, TTI, Q) and the sources.
 - `:ad`: reverse-mode automatic differentiation of the whole simulation (needs `using Enzyme`): exact in all cases, but
   ~20-50 forward simulations, CPU and one process only, the default misfit only and no source gradients. Use
   `T = Float64` with it.

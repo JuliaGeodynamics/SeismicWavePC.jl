@@ -513,7 +513,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
               rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), ksponge=nothing)
     return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!,
-                          host=(; absorber, DN, UP, mat, dual, Jc, WVx, WVy, WVz, Wx, Wy, Wz, sz, rows, below),
+                          host=(; absorber, DN, UP, mat, dual, Jc, WVx, WVy, WVz, Wx, Wy, Wz, sz, rows, below, nodes, moduli, part, gx, gy, Zm, rng, dims),
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, divrot, nodemed, dev, loc, z), ss_layout(part))
 end
 

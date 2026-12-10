@@ -118,14 +118,14 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   tangents, so every coefficient (the means on the grids, the harmonic means of C55 at interface rows, the moduli of VTI and
   TTI, τ, 1/M, the impedance) gets its exact derivative; the discrete switches (interface rows, the VTI form of TTI
   vertices) follow the background, and the time step is computed from it. Misfit gradients
-  ([`misfit_gradient`](@ref), 2D P-SV, one process): the exact discrete adjoint of the time loop. The scheme is the gradient
+  ([`misfit_gradient`](@ref), 2D P-SV and SH and 3D, one process): the exact discrete adjoint of the time loop. The scheme is the gradient
   of a stored energy (also with TTI), so the transpose of the stress update is the constitutive part of the stress kernels
   applied to W⁻¹ × the adjoint stresses, and the transpose of the strains is the momentum operator with unit masses: no
   transposed stencils. The gradient with respect to the stored coefficients (cell moduli, C55 and τ of the vertices or the
-  rotated moduli of TTI, 1/M, the impedance) goes back to the node fields through the transposes of the averages and the
+  rotated moduli of TTI, 1/M, the impedance; in 3D also C̄ and the shear moduli of the cross terms of TTI per component) goes back to the node fields through the transposes of the averages and the
   partial derivatives of the harmonic means and of the moduli (by tangents). Sources: forces, moment tensors, location (central
   differences of the interpolation weights), timing. Exact (to rounding errors, against `born`) also with the sponge. Not
-  (yet) supported: the PML, gradients in SH and 3D, gradients and Born modelling with MPI or a teleseismic wave.
+  (yet) supported: the PML, gradients and Born modelling with MPI or a teleseismic wave.
 - **MPI** (`nproc` processes along x, `(npx, npy)` in 3D, as the collocated solver; also with a `DistributedModel`). A
   process owns the nodes of its part of the columns and every unknown whose indices along x (and y) are among them (the
   points between two nodes: the node on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so
