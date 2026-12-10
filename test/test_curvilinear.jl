@@ -866,6 +866,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "flat along the box" simulate(hm; kw..., tmax=0.1, verbose=false)
         @test_throws "PML needs na" simulate(hm; kw..., na=4, verbose=false)
         @test_throws "already in the box at the start" simulate(addfield(mesh, base); kw..., tbeg=1.0, tmax=1.1, verbose=false)
+        # a short run that ends before the wave arrives (the tables hold only its precursors): no error
+        late = TeleseismicWave(:p; angle=20.0, box=(-6.0, 6.0, -9.0), backazimuth=270.0, t0=2.0, trise=1.0)
+        @test simulate(addfield(mesh, base); kw..., tmax=nothing, nt=10, sources=late, verbose=false) isa Seismograms
         Jof(m) =L2Misfit()(simulate(m; kw..., stations=sts, verbose=false).v, obs.v, obs.t)[1]
         bump(c, s) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / s)
         for (f, δ, ε) in ((:vs, 0.05 .* bump((0, -2), 2), 1e-3), (:rho, 50 .* bump((2, -5), 2), 1e-3), (:vs, 0.05 .* bump((11, -5), 0.5), 1e-3),
@@ -1189,6 +1192,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test norm(re.v[n0+1:end, :, :] - r20.v) < 1e-5 * norm(r20.v) && maximum(abs, re.t[n0+1:end] - r20.t) < 1e-9
         @test_throws "already in the box at the start" simulate(m; kw..., sources=wave(:p, 20.0), tbeg=2.0, tmax=2.1, T=Float64)
         @test_logs (:warn, r"not quite zero in the box at the start") match_mode=:any simulate(m; kw..., sources=wave(:p, 20.0), tbeg=1.1, tmax=1.15, T=Float64)
+        # a short run that ends before the wave arrives (the tables hold only its precursors): no error
+        late = TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=4.0, trise=1.0)
+        @test simulate(m; kw..., tmax=nothing, nt=10, dt, sources=late, T=Float64) isa Seismograms
         # a station within a cell of the box boundary: a warning
         @test_logs (:warn, r"within a cell of the box boundary") match_mode=:any simulate(m; kw..., tmax=0.1, sources=wave(:p, 20.0),
                                                                                            stations=[Station("edge", 8.1, 0.0, 0.0; surface=true)])
@@ -1503,6 +1509,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                                                                  density_unit=:kg_m3, T=Float64)
         @test_throws "already in the box at the start" setup(wave(:p, 20.0); tbeg=3.0)
         @test_logs (:warn, r"not quite zero in the box at the start") match_mode=:any setup(wave(:p, 20.0); tbeg=1.15)
+        # a short run that ends before the wave arrives (the tables hold only its precursors): no error
+        @test SW.teleseismic_ssbp3(TeleseismicWave(:p; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -8.0), backazimuth=240.0, t0=3.0, trise=1.0), O, m;
+                                   absorber=:impedance, na=0, dt=0.04, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T=Float64) isa NamedTuple
         w45 = wave(:p, 45.0)
         bw(box) = TeleseismicWave(:p; angle=20.0, box, trise=2.0)
         @test_throws "box needs 5 values in 3D" setup(bw((-5.0, 5.0, -8.0)))

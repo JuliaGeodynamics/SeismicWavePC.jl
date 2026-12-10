@@ -34,7 +34,7 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     kl = kB - r0[bB]
     (kl - 5 > SBP_NB + (pml && bB == 1 ? na : 0) && kl + 5 <= hostblocks[bB].nz - SBP_NB) ||
         error("TeleseismicWave: the bottom of the box must be 5 nodes inside a block (away from interfaces, the bottom, the PML)")
-    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip) = tf_tables(w, bg, N, sh, gx, gy, dt, nt, tbeg, stf, FT)
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, N, sh, gx, gy, dt, nt, tbeg, stf, FT)
     # the nodes to correct (owned): a stencil (±4) reaches across the box boundary
     inside(ig, jg, kg) = i1 <= ig <= i2 && j1 <= jg <= j2 && kg >= kB
     band = (b=Int32[], i=Int32[], j=Int32[], k=Int32[])
@@ -74,7 +74,7 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     ins = filter(n -> inside(band.i[n] + ox, band.j[n] + oy, r0[band.b[n]] + band.k[n]), eachindex(band.b))
     node(n) = N == 3 ? CartesianIndex(band.i[n], band.j[n], band.k[n]) : CartesianIndex(band.i[n], band.k[n])
     tf_check_start(tabs, sh ? (:Vy,) : N == 3 ? (:Vx, :Vy, :Vz) : (:Vx, :Vz), [Zh[band.b[n]][node(n)] for n in ins],
-                   [tshift + τ0 + px(band.i[n] + ox, band.j[n] + oy) for n in ins], tbeg, dτ)
+                   [tshift + τ0 + px(band.i[n] + ox, band.j[n] + oy) for n in ins], tbeg, dτ, peak0)
     Zn = Tuple(dev(FT.(P)) for P in Zh)
     gxd = dev(FT.(gx)); gyd = N == 3 ? dev(FT.(gy)) : nothing
     W = (; tab=map(dev, tabs), flip, τ0=FT(τ0), dτ=FT(dτ), zs=FT(zs), p=FT.(pv), tshift=FT(tshift), gx=gxd, gy=gyd,
@@ -88,12 +88,13 @@ tf_frac(zr, d) = (n = length(zr); j = clamp(searchsortedlast(zr, d), 1, n - 1); 
 
 """
 The simulation starts at rest: the incoming velocities (`names` of the tables `tabs`) at the start `tbeg` at the points
-inside the box (table columns `d`, time offsets `off` = `tshift + τ0 + p⋅x`) must be zero. Above 1 % of their peak the wave
+inside the box (table columns `d`, time offsets `off` = `tshift + τ0 + p⋅x`) must be zero. Above 1 % of their peak (that of
+the tables, at least the peak `peak0` of the incoming wave: the tables of a short simulation hold only its onset) the wave
 is in the box (error), above 0.1 % a warning (e.g. the onset of the wave, or a wavelet that starts before `t0`; the tables,
 band-limited to the grid, have precursors: 2·10⁻⁴ of the peak 1 s before the onset of a 1 s wavelet on a 500 m grid).
 """
-function tf_check_start(tabs, names, d, off, tbeg, dτ)
-    peak = maximum(n -> maximum(abs, getfield(tabs, n)), names)
+function tf_check_start(tabs, names, d, off, tbeg, dτ, peak0)
+    peak = max(maximum(n -> maximum(abs, getfield(tabs, n)), names), peak0)
     f0 = maximum(n -> maximum(q -> abs(tf_interp(getfield(tabs, n), d[q], (tbeg - off[q]) / dτ)), eachindex(d); init=0.0), names) / peak
     f0 > 1e-2 && error(@sprintf("TeleseismicWave: the incoming wave is already in the box at the start (tbeg = %g s: %.2g of its peak); give a later t0 or an earlier tbeg",
                                 tbeg, f0))
@@ -198,7 +199,9 @@ function tf_tables(w::TeleseismicWave, bg, N, sh, gx, gy, dt, nt, tbeg, stf, ::T
                 teleseismic_tables_cv(w, fk, rot, p, L, zt, names, τ0, τ1, dτ, stf, FT; fcap)
     # z up: vz, σxz, σyz change sign (the tables: z down)
     flip = map(n -> n in (:Vz, :Sxz, :Syz) ? -one(FT) : one(FT), NamedTuple{names}(names))
-    return (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip)
+    # the peak of the incoming wave (the tables may hold only its onset: short simulations)
+    peak0 = abs(w.amplitude) * maximum(t -> abs(moment_rate(stf, t, 0.0, w.trise)), range(-w.trise, 4w.trise, length=2001))
+    return (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0)
 end
 
 "Tables `tab[name][iτ, iz]` of the incoming field at the depths `zt` [m] and delay times `τ0 + (iτ - 1) dτ` (SI; z down)."

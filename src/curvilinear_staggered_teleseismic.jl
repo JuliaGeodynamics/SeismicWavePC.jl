@@ -51,7 +51,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     (; zs, kB) = bg
     kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
     kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
-    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip) = tf_tables(w, bg, 2, false, gx, nothing, dt, nt, tbeg, stf, FT)
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 2, false, gx, nothing, dt, nt, tbeg, stf, FT)
     # the strips (vertex ranges (lo, ndr), not overlapping): the sides down to the bottom strip, and the bottom strip
     R = (((i1 - W - 1, kB + W), (2W + 1, nz - kB - W)), ((i2 - W - 1, kB + W), (2W + 1, nz - kB - W)),
          ((i1 - W - 1, kB - W - 1), (i2 - i1 + 2W + 1, 2W + 1)))
@@ -85,7 +85,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     Sh = (; x=points(0, 1), z=points(1, 0), c=points(1, 1), v=points(0, 0))
     # at rest at the start: the incoming velocities zero in the box
     ins(P) = findall(==(1), P.χ)
-    tf_check_start(tabs, (:Vx, :Vz), [Sh.x.d[ins(Sh.x)]; Sh.z.d[ins(Sh.z)]], [Sh.x.off[ins(Sh.x)]; Sh.z.off[ins(Sh.z)]], tbeg, dτ)
+    tf_check_start(tabs, (:Vx, :Vz), [Sh.x.d[ins(Sh.x)]; Sh.z.d[ins(Sh.z)]], [Sh.x.off[ins(Sh.x)]; Sh.z.off[ins(Sh.z)]], tbeg, dτ, peak0)
     S = map(P -> (; i=dev(P.i), k=dev(P.k), d=dev(FT.(P.d)), off=dev(FT.(P.off)), χ=dev(P.χ)), Sh)
     # the scratch fields (no memory variables: the strips are elastic)
     ks = filter(k -> !(k in (:R11, :R22, :R12, :Hxz)), keys(F))
@@ -206,7 +206,7 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     (; zs, kB) = bg
     kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
     kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
-    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip) = tf_tables(w, bg, 3, false, gx, gy, dt, nt, tbeg, stf, FT)
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 3, false, gx, gy, dt, nt, tbeg, stf, FT)
     # the regions (first and last node)
     R = (((i1 - W, j1 - W, kB + W + 1), (i1 + W, j2 + W, nz)), ((i2 - W, j1 - W, kB + W + 1), (i2 + W, j2 + W, nz)),
          ((i1 + W + 1, j1 - W, kB + W + 1), (i2 - W - 1, j1 + W, nz)), ((i1 + W + 1, j2 - W, kB + W + 1), (i2 - W - 1, j2 + W, nz)),
@@ -240,7 +240,7 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
         (k == kB || i in (i1, i2 - t[1]) || j in (j1, j2 - t[2])) || continue
         push!(d0, tf_frac(zr, depth(t, i, j, k))); push!(o0, ox[t[1]+1][i] + oy[t[2]+1][j])
     end
-    tf_check_start(tabs, (:Vx, :Vy, :Vz), d0, o0, tbeg, dτ)
+    tf_check_start(tabs, (:Vx, :Vy, :Vz), d0, o0, tbeg, dτ, peak0)
     # the parts: a window (B: first and last node), the nodes of the updates (K), the regions of its source terms
     nd = (nx, ny, nz)
     clip(lo, hi) = (max.(lo, 1), min.(hi, nd))
