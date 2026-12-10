@@ -244,8 +244,10 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     # the parts: a window (B: first and last node), the nodes of the updates (K), the regions of its source terms
     nd = (nx, ny, nz)
     clip(lo, hi) = (max.(lo, 1), min.(hi, nd))
+    # (the closure of Dvcᵀ at the cell N - 1 reads the last node n, two away: a window that ends at n - 1 reaches to n)
+    edge((lo, hi)) = (lo, map((h, n) -> h == n - 1 ? n : h, hi, nd))
     parts = scratch === :full ? [((ntuple(_ -> 1, 3), nd), (ntuple(_ -> 1, 3), nd), R)] :
-            [(clip(r[1] .- H, r[2] .+ H), clip(r[1] .- (H - 1), r[2] .+ (H - 1)), (r,)) for r in R]
+            [(edge(clip(r[1] .- H, r[2] .+ H)), clip(r[1] .- (H - 1), r[2] .+ (H - 1)), (r,)) for r in R]
     ext(B) = B[2] .- B[1] .+ 1
     # the scratch fields (no memory variables: the regions are elastic), one storage for all windows
     ks = filter(k -> !(k in (:R11, :R22, :R33, :R23, :R13, :R12, :Hyz, :Hxz, :Hxy)), keys(F))
