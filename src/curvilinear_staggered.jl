@@ -478,7 +478,7 @@ the side of the mesh (`ends`). One process: the whole mesh, `ownr = own = nothin
 function ss_part(par, gsz)
     N = length(gsz)
     rs = ntuple(d -> d < N && par !== nothing ? part_range(gsz[d], par.dims[d], par.coords[d]) : 1:gsz[d], N)
-    par === nothing || all(d -> length(rs[d]) >= 8, 1:N-1) ||
+    par === nothing || all(d -> fld(gsz[d], par.dims[d]) >= 8, 1:N-1) ||          # (the shortest part: on every process)
         error("sbp = :staggered: too many processes for $(join(gsz, " × ")) nodes (at least 8 nodes per process in x and y)")
     win = ntuple(d -> d < N ? (max(1, first(rs[d]) - SS_PAD):min(gsz[d], last(rs[d]) + SS_PAD)) : 1:gsz[d], N)
     off = map(w -> first(w) - 1, win)
@@ -496,16 +496,23 @@ has one, so that none waits for the others).
 """
 function ss_collective(f, par)
     par === nothing && return f()
-    msg = try
-        f()
-        nothing
+    val, msg = try
+        f(), nothing
     catch e
         e isa ErrorException || rethrow()
-        e.msg
+        nothing, e.msg
     end
     m = cv_max(par, msg === nothing ? typemin(Int) : -par.me)   # (minus the first rank with an error)
     m == typemin(Int) || error(MPI.bcast(msg, -m, par.comm))
-    return nothing
+    return val
+end
+"The checks of the mesh and the material on the window of this process (MPI: raised on all processes, `ss_collective`)."
+function ss_window_checks(Zm, vsn, vpn, par)
+    ss_collective(par) do
+        all(>(0), diff(Zm; dims=ndims(Zm))) || error("curvilinear grid: z must increase with the row index (and rows must not touch)")
+        minimum(vsn) >= 0 || error("curvilinear grids: vs >= 0 everywhere (vs = 0: fluid)")
+        minimum(vpn) > 0 || error("curvilinear grids: vp > 0 everywhere: no air (vp = 0) inside the mesh, whose top is the free surface")
+    end
 end
 "The local indices 1 and `n` along the split axis `d` of the part `p` (`ss_part`) that are sides of the mesh (the impedance)."
 ss_ends(p, d, n) = Tuple(i for (i, e) in zip((1, n), p.ends[d]) if e)
@@ -545,6 +552,8 @@ function ss_exchanger(par, backend, arrays, ownr; hostcopy=nothing)
         sides = map(par.nb[a], (oa - 1, ob - h), (oa - 1 - h, ob), (1, 0), (0, 1)) do nbr, so, ro, stag, rtag
             len = nbr == MPI.PROC_NULL ? 0 : offs[end]
             send, recv = KernelAbstractions.allocate(backend, FT, len), KernelAbstractions.allocate(backend, FT, len)
+            hostcopy || applicable(MPI.Buffer, send) ||
+                error("SWPC_GPUAWARE_MPI=1: MPI.jl cannot send from a $(typeof(send)) (no MPI.Buffer for it); unset the variable")
             msend, mrecv = hostcopy ? (Vector{FT}(undef, len), Vector{FT}(undef, len)) : (send, recv)
             (; nbr, stag, rtag, send, recv, msend, mrecv, sbuf=MPI.Buffer(msend), rbuf=MPI.Buffer(mrecv),
                blk=map((off, ndr) -> (; off, slo=at(so), rlo=at(ro), ndr), Base.front(offs), ndrs))
@@ -697,8 +706,11 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         end
         return (; q=O.dev(tab.q), L=O.dev(tab.L), a=O.dev(FT.(tab.a)), n=O.dev(tab.n), m=length(tab.q))
     end
-    ft = source_table(forces, O.velk, (s, q, L) -> s.F[O.fcol[q]] * O.iM[q][L])
-    mt = source_table(moments, O.strk, (s, q, L) -> s.M0 * s.M[O.mcol[q]] * O.iW[q][L])
+    # (MPI: a point outside the model at depth is found by the processes near it only; their error on all)
+    ft, mt = ss_collective(par) do
+        (source_table(forces, O.velk, (s, q, L) -> s.F[O.fcol[q]] * O.iM[q][L]),
+         source_table(moments, O.strk, (s, q, L) -> s.M0 * s.M[O.mcol[q]] * O.iW[q][L]))
+    end
     amp_f(n) = (s = forces[n]; amp_row(source_stf(s, stf), 1, 1, 1, tbeg, 1, Δt, s.t0, s.trise))
     amp_m(n) = (s = moments[n]; amp_row(source_stf(s, stf), 1, Δt, 1, tbeg, 0.5, Δt, s.t0, s.trise))
     Wf, Wm = source_window(amp_f, length(forces), nt, O.dev, FT, backend), source_window(amp_m, length(moments), nt, O.dev, FT, backend)
@@ -857,12 +869,10 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     nx = length(gx)                                           # (the local nodes)
     Zw, f = model_columns(model, part.win[1], 1:1, 2)
     Zm = 1e3 .* Zw
-    all(>(0), diff(Zm; dims=2)) || error("curvilinear grid: z must increase with the row index (and rows must not touch)")
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
     ρn = f.rho .* (density_unit === :g_cm3 ? 1e3 : 1.0)
     vpn, vsn = 1e3 .* f.vp, 1e3 .* f.vs
-    minimum(vsn) >= 0 || error("curvilinear grids: vs >= 0 everywhere (vs = 0: fluid)")
-    minimum(vpn) > 0 || error("curvilinear grids: vp > 0 everywhere: no air (vp = 0) inside the mesh, whose top is the free surface")
+    ss_window_checks(Zm, vsn, vpn, par)
     qpn = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, nx, nz)
     qsn = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, nx, nz)
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
@@ -921,7 +931,7 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     zξv = [d1(q -> Zm[q, k], i, nx) for i in 1:nx, k in 1:nz]
     zηv = [d1(q -> Zm[i, q], k, nz) for i in 1:nx, k in 1:nz]
     Jc = xξc .* zηc
-    minimum(Jc) > 0 && minimum(zηv) > 0 || error("curvilinear grid: the mesh folds")
+    ss_collective(() -> minimum(Jc) > 0 && minimum(zηv) > 0 || error("curvilinear grid: the mesh folds"), par)
     # the norms: cell areas, the dual areas of the vertices (¼ of the adjacent cells) and of the velocity points (½)
     adj(i, k) = ((a, b) for a in max(i - 1, 1):min(i, nx - 1), b in max(k - 1, 1):min(k, nz - 1))
     Wv = [sum(Jc[a, b] for (a, b) in adj(i, k)) / 4 for i in 1:nx, k in 1:nz]

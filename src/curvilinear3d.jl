@@ -623,7 +623,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), deg2rad(fz(:azimuth, q))) for q in axes(cz[1], 3)]))
     TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
               teleseismic_cv(tws[1], 3, false, (; hostblocks, gx, nx, ia, ib, ow, ox, gy, ny, ja, jb, owy, oy, dev, FT, dt, nt, tbeg, stf, aniso,
-                                                 blocks, na, pml, column, rows, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock)
+                                                 blocks, na, pml, column, rows, par, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     mine(t) = (q = findall(n -> ia <= t.i[n] <= ib && ja <= t.j[n] <= jb, eachindex(t.i));

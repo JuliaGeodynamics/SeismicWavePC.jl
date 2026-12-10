@@ -38,21 +38,24 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     # the nodes to correct (owned): a stencil (±4) reaches across the box boundary
     inside(ig, jg, kg) = i1 <= ig <= i2 && j1 <= jg <= j2 && kg >= kB
     band = (b=Int32[], i=Int32[], j=Int32[], k=Int32[])
-    for (b, H) in enumerate(hostblocks), k in 1:H.nz, jg in (N == 3 ? (ja:jb) : (1:1)), ig in ia:ib
-        kg = r0[b] + k
-        χ = inside(ig, jg, kg)
-        near = any(q -> inside(ig + q, jg, kg) != χ, -4:4) || (N == 3 && any(q -> inside(ig, jg + q, kg) != χ, -4:4)) ||
-               (b == bB && any(q -> inside(ig, jg, kg + q) != χ, -4:4))
-        near || continue
-        Iw = N == 2 ? CartesianIndex(ig - ow, k) : CartesianIndex(ig - ow, jg - owy, k)
-        (H.taup[Iw] == 0 && H.taus[Iw] == 0) || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
-        # horizontally layered there: the material of the background at the depth of the node (away from layer boundaries)
-        dn = zs - H.Z[Iw]
-        kg == length(Zcol) && abs(dn) > 1e-3 * hz &&
-            error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $(ir) outside it)")
-        tf_layered(bg, (H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0), dn, hz) ||
-            error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((ig, jg, kg)))")
-        push!(band.b, b); push!(band.i, ig - ox); push!(band.j, jg - oy); push!(band.k, k)
+    # (MPI: the checks of the model on the nodes of this process; an error on one process is raised on all, `ss_collective`)
+    ss_collective(c.par) do
+        for (b, H) in enumerate(hostblocks), k in 1:H.nz, jg in (N == 3 ? (ja:jb) : (1:1)), ig in ia:ib
+            kg = r0[b] + k
+            χ = inside(ig, jg, kg)
+            near = any(q -> inside(ig + q, jg, kg) != χ, -4:4) || (N == 3 && any(q -> inside(ig, jg + q, kg) != χ, -4:4)) ||
+                   (b == bB && any(q -> inside(ig, jg, kg + q) != χ, -4:4))
+            near || continue
+            Iw = N == 2 ? CartesianIndex(ig - ow, k) : CartesianIndex(ig - ow, jg - owy, k)
+            (H.taup[Iw] == 0 && H.taus[Iw] == 0) || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
+            # horizontally layered there: the material of the background at the depth of the node (away from layer boundaries)
+            dn = zs - H.Z[Iw]
+            kg == length(Zcol) && abs(dn) > 1e-3 * hz &&
+                error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $(ir) outside it)")
+            tf_layered(bg, (H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0), dn, hz) ||
+                error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((ig, jg, kg)))")
+            push!(band.b, b); push!(band.i, ig - ox); push!(band.j, jg - oy); push!(band.k, k)
+        end
     end
     # the position of every local node in the tables (column, fractional): its depth; on an interface row the one-sided
     # column of its side (the block above an interface: the upper layer)

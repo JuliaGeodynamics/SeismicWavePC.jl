@@ -316,12 +316,10 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     nx, ny = length(gx), length(gy)                          # (the local nodes)
     Zw, f = model_columns(model, part.win[1], part.win[2], 3)
     Zm = 1e3 .* Zw
-    all(>(0), diff(Zm; dims=3)) || error("curvilinear grid: z must increase with the row index (and rows must not touch)")
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
     ρn = f.rho .* (density_unit === :g_cm3 ? 1e3 : 1.0)
     vpn, vsn = 1e3 .* f.vp, 1e3 .* f.vs
-    minimum(vsn) >= 0 || error("curvilinear grids: vs >= 0 everywhere (vs = 0: fluid)")
-    minimum(vpn) > 0 || error("curvilinear grids: vp > 0 everywhere: no air (vp = 0) inside the mesh, whose top is the free surface")
+    ss_window_checks(Zm, vsn, vpn, par)
     sz = (nx, ny, nz)
     qpn = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, sz)
     qsn = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, sz)
@@ -415,7 +413,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     tc, tx, ty, tz = (true, true, true), (true, false, false), (false, true, false), (false, false, true)
     tvx, tvy, tvz = (false, true, true), (true, false, true), (true, true, false)
     Jc = [xξc[i] * yψc[j] * zder(tc, 3, CartesianIndex(i, j, k)) for i in 1:nx-1, j in 1:ny-1, k in 1:nz-1]
-    minimum(Jc) > 0 || error("curvilinear grid: the mesh folds")
+    ss_collective(() -> minimum(Jc) > 0 || error("curvilinear grid: the mesh folds"), par)
     "the dual volumes of the points of kind t: the adjacent cells / 2 per node direction"
     function dual(t)
         W = zeros(dims(t))

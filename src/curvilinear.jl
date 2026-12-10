@@ -1186,7 +1186,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), 0.0) for q in axes(cz[1], 2)]))
     TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
               teleseismic_cv(tws[1], 2, sh, (; hostblocks, gx, nx, ia, ib, ow, ox, dev, FT, dt, nt, tbeg, stf, blocks, na, pml, column, aniso,
-                                              rows, loc=A -> A[xr .- ow, :])) |> r -> (r[1], r[2], r[3].clock)
+                                              rows, par, loc=A -> A[xr .- ow, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     # the nodes of this process, in local indices
