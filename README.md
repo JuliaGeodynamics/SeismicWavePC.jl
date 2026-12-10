@@ -49,7 +49,7 @@ gradients for full-waveform inversion. It started as a Julia port of [OpenSWPC](
   mesh (the default operators need fluids as whole layers, e.g. oceans). Second order; 2D P-SV and SH and 3D, with
   attenuation, VTI and TTI anisotropy, point sources, teleseismic waves (all types, injected along a box), stations,
   wavefield snapshots, snapshot planes (netCDF) and checkpoints, on CPUs and GPUs, and MPI (bit for bit as one
-  process). Not yet: MPI with teleseismic waves, the PML (absorbing impedance boundaries or a sponge instead),
+  process). Not yet: the PML (absorbing impedance boundaries or a sponge instead),
   gradients and Born modelling.
 - **Fast everywhere:** Julia threads (faster than OpenSWPC), GPUs from NVIDIA, AMD and Apple, and MPI for several GPUs or nodes.
 - **Any GMG model:** geology tools, geographic data, thermal models

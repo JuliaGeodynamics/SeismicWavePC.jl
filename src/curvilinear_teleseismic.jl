@@ -110,13 +110,15 @@ inside the box (table columns `d`, time offsets `off` = `tshift + τ0 + p⋅x`) 
 the tables, at least the peak `peak0` of the incoming wave: the tables of a short simulation hold only its onset) the wave
 is in the box (error), above 0.1 % a warning (e.g. the onset of the wave, or a wavelet that starts before `t0`; the tables,
 band-limited to the grid, have precursors: 2·10⁻⁴ of the peak 1 s before the onset of a 1 s wavelet on a 500 m grid).
+MPI (`par`, staggered grid): the points of this process, the largest value of all processes.
 """
-function tf_check_start(tabs, names, d, off, tbeg, dτ, peak0)
+function tf_check_start(tabs, names, d, off, tbeg, dτ, peak0; par=nothing)
     peak = max(maximum(n -> maximum(abs, getfield(tabs, n)), names), peak0)
     f0 = maximum(n -> maximum(q -> abs(tf_interp(getfield(tabs, n), d[q], (tbeg - off[q]) / dτ)), eachindex(d); init=0.0), names) / peak
+    f0 = cv_max(par, f0)                               # (MPI: the points of all processes; the warning once)
     f0 > 1e-2 && error(@sprintf("TeleseismicWave: the incoming wave is already in the box at the start (tbeg = %g s: %.2g of its peak); give a later t0 or an earlier tbeg",
                                 tbeg, f0))
-    f0 > 1e-3 && @warn @sprintf("TeleseismicWave: the incoming wave is not quite zero in the box at the start (tbeg = %g s: %.2g of its peak); a later t0 or an earlier tbeg avoids that",
+    f0 > 1e-3 && (par === nothing || par.me == 0) && @warn @sprintf("TeleseismicWave: the incoming wave is not quite zero in the box at the start (tbeg = %g s: %.2g of its peak); a later t0 or an earlier tbeg avoids that",
                                 tbeg, f0)
     return nothing
 end

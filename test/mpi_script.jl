@@ -509,6 +509,36 @@ if runs("staggered")
         rank == 0 && println("MPI staggered $wave $name nproc=4: seismograms, stresses, wavefield $e")
         all(<(1e-10), e) || error("MPI staggered $wave $name differs on rank $rank")
     end
+    # a teleseismic wave, P-SV and SH: the TF/SF box (x = ±6 km, down to -8 km) across the process boundaries (its strips around
+    # the nodes 25 and 73), TTI layers (the strips) with a body inside the box, a station next to a process boundary; a box
+    # (x from -9 to -3 km) that the processes 3 and 4 do not reach (no source terms there)
+    ml = curvilinear_mesh(range(-12, 12, length=97), [x -> 0.0, x -> -3.0]; dz=0.4, bottom=-15, sbp=:staggered)
+    Xl, Zl = ml.x.val, ml.z.val
+    lowl = Zl .< -3.0 - 1e-9
+    body = @. exp(-((Xl - 0.5)^2 + (Zl + 4.0)^2) / 0.5) * (abs(Xl - 0.5) < 1.5 && abs(Zl + 4.0) < 1.2)
+    mt = addfield(ml, (; rho=ifelse.(lowl, 2800.0, 2400.0), vp=ifelse.(lowl, 6.0, 4.0) .* (1 .- 0.05 .* body), vs=ifelse.(lowl, 3.4, 2.3),
+                       epsilon=ifelse.(lowl, 0.1, 0.2), delta=ifelse.(lowl, 0.03, 0.05), gamma=ifelse.(lowl, 0.08, 0.15), tilt=ifelse.(lowl, -20.0, 35.0)))
+    stst = [[Station("s$x", x, 0.0, 0.0; surface=true) for x in -10.5:3.0:10.5]; Station("b", -0.1, 0.0, -2.0)]
+    for (wave, box) in ((:p, (-6.0, 6.0, -8.0)), (:sh, (-6.0, 6.0, -8.0)), (:p, (-9.0, -3.0, -8.0)))
+        local kw, s1, s2, e
+        w = TeleseismicWave(wave; angle=20.0, box, backazimuth=270.0, t0=0.3, trise=1.0)
+        kw = (; wave=wave === :sh ? :sh : :psv, dt=0.01, nt=300, sources=w, stations=stst, T=Float64, wavefield=true, absorber=:impedance)
+        s1 = simulate(mt; grid=:curvilinear, sbp=:staggered, verbose=false, kw...)
+        s2 = poisoned(mt, (; kw..., nproc=4))
+        e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
+        rank == 0 && println("MPI staggered teleseismic $wave, box $box, nproc=4: seismograms, stresses, wavefield $e")
+        all(<(1e-10), e) || error("MPI staggered teleseismic $wave, box $box differs on rank $rank")
+    end
+    # a model not layered along the box boundary at one node of one process (x = -5.5 km, node 27): the error on all of them
+    bad = addfield(ml, merge(mt.fields, (; vp=mt.fields.vp .* (1 .+ 0.1 .* (abs.(Xl .+ 5.5) .< 0.1) .* (abs.(Zl .+ 5.0) .< 0.3)))))
+    msg = try
+        simulate(bad; grid=:curvilinear, sbp=:staggered, verbose=false, dt=0.01, nt=10, sources=TeleseismicWave(:p; angle=20.0, box=(-6.0, 6.0, -8.0), t0=0.3, trise=1.0), nproc=4)
+        ""
+    catch err
+        err isa ErrorException ? err.msg : rethrow()
+    end
+    occursin("horizontally layered along the box boundary (it differs at the node (27,", msg) || error("MPI staggered teleseismic: no error on rank $rank ($msg)")
+    rank == 0 && println("MPI staggered teleseismic: a model check that fails on one process raises its error on all")
     # the same model built per process (DistributedModel: the columns of each process), and a restart from the checkpoints of
     # the processes (one file each)
     pieces(m) = (ix, iy) -> merge(map(A -> A[ix, iy, :], m.fields), (; Z=m.z.val[ix, iy, :]))
@@ -567,6 +597,23 @@ if runs("staggered3d")
         rank == 0 && println("MPI staggered 3D $name nproc=(2, 2): seismograms, stresses, wavefield $e")
         all(<(1e-10), e) || error("MPI staggered 3D $name differs on rank $rank")
     end
+    # a teleseismic wave: the TF/SF box (columns 11–23 × 25–39, down to -6 km; the processes split at 22 | 23 and 24 | 25)
+    # across the process boundaries, TTI layers with a body inside the box (away from the checks of the layering)
+    ml = curvilinear_mesh(range(-11, 11, length=45), range(-12, 12, length=49), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-12, sbp=:staggered)
+    Xl, Yl, Zl = ml.x.val, ml.y.val, ml.z.val
+    lowl = Zl .< -3.0 - 1e-9
+    body = @. exp(-((Xl + 3)^2 + (Yl - 3.5)^2 + (Zl + 2.0)^2) / 0.5) * (abs(Xl + 3) < 0.4 && abs(Yl - 3.5) < 0.6 && abs(Zl + 2.0) < 0.6)
+    mt = addfield(ml, (; rho=ifelse.(lowl, 2800.0, 2400.0), vp=ifelse.(lowl, 6.0, 4.0) .* (1 .- 0.05 .* body), vs=ifelse.(lowl, 3.4, 2.3),
+                       epsilon=ifelse.(lowl, 0.1, 0.2), delta=ifelse.(lowl, 0.03, 0.05), gamma=ifelse.(lowl, 0.08, 0.15),
+                       tilt=ifelse.(lowl, -20.0, 35.0), azimuth=ifelse.(lowl, 60.0, -30.0)))
+    stst = [Station("s$x$y", x, y, 0.0; surface=true) for x in (-8.0, -3.0, 3.0) for y in (-7.0, 3.5, 9.0)]
+    w = TeleseismicWave(:p; angle=20.0, box=(-6.0, 0.0, 0.0, 7.0, -6.0), backazimuth=240.0, t0=0.3, trise=1.0)
+    kw = (; dims=3, dt=0.03, nt=120, sources=w, stations=stst, T=Float64, wavefield=true, absorber=:impedance)
+    s1 = simulate(mt; grid=:curvilinear, sbp=:staggered, verbose=false, Base.structdiff(kw, (; dims=0))...)
+    s2 = poisoned(mt, (; kw..., nproc=(2, 2)))
+    e = (rel(s1.v, s2.v), rel(s1.stress, s2.stress), wdiff(s1, s2))
+    rank == 0 && println("MPI staggered 3D teleseismic nproc=(2, 2): seismograms, stresses, wavefield $e")
+    all(<(1e-10), e) || error("MPI staggered 3D teleseismic differs on rank $rank")
     # the same model built per process (DistributedModel), and snapshot planes (all orientations, the free surface, :ps)
     pieces3(m) = (ix, iy) -> merge(map(A -> A[ix, iy, :], m.fields), (; Z=m.z.val[ix, iy, :]))
     kw = (; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=2.0, sources=srcs, stations=sts, T=Float64, verbose=false, nproc=(2, 2))

@@ -467,6 +467,23 @@ function ss_part(par, gsz)
     ends = ntuple(d -> (first(win[d]) == 1, last(win[d]) == gsz[d]), N - 1)
     return (; par, win, off, gsz=Tuple(gsz), ownr=par === nothing ? nothing : ownr, own, ends)
 end
+"""
+Run the checks `f()` on every process (MPI: an error on one is raised on all, with the message of the first process that
+has one, so that none waits for the others).
+"""
+function ss_collective(f, par)
+    par === nothing && return f()
+    msg = try
+        f()
+        nothing
+    catch e
+        e isa ErrorException || rethrow()
+        e.msg
+    end
+    m = cv_max(par, msg === nothing ? typemin(Int) : -par.me)   # (minus the first rank with an error)
+    m == typemin(Int) || error(MPI.bcast(msg, -m, par.comm))
+    return nothing
+end
 "The local indices 1 and `n` along the split axis `d` of the part `p` (`ss_part`) that are sides of the mesh (the impedance)."
 ss_ends(p, d, n) = Tuple(i for (i, e) in zip((1, n), p.ends[d]) if e)
 "The own unknowns of `V` (`ownr`: the own nodes, `ss_part`; `nothing`: all)."
@@ -559,7 +576,7 @@ one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:c
 TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and a
 `TeleseismicWave` (2D P-SV `:p` or `:sv`, 2D SH `:sh`, 3D any; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
 (`snapshot_every`, `callback`), snapshot planes (`snapshots`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
-MPI (`nproc` processes along x, `(npx, npy)` in 3D; see `ss_part`): without a TeleseismicWave.
+MPI (`nproc` processes along x, `(npx, npy)` in 3D; see `ss_part`).
 
 The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describe their layout: the grids of the fields
 (kind t: per axis whether a point lies between two nodes), the force and moment components on each field and the 1/mass,
@@ -584,7 +601,6 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     # MPI: subdomains in x (and y), `ss_part`
     par = cv_mpi(nproc, dims - 1)
     me = par === nothing ? 0 : par.me
-    par === nothing || isempty(tws) || error("sbp = :staggered: a TeleseismicWave on one process (nproc = 1), for now")
     verbose = verbose && me == 0
     kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump, par)
     O = dims == 3 ? ssbp3_operators(model; kw...) : wave === :sh ? ssbp_sh_operators(model; kw...) : ssbp_operators(model; kw...)
@@ -712,7 +728,9 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     ckname = par === nothing || checkpoint === nothing ? checkpoint : "$(checkpoint)_rank$me"
     ckp, state, it0 = ssbp_checkpoint(F, O.ckfields, (rec, acc, prev, pstate...), ckname, restart, nt, verbose, ckmeta)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
-    return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS, tfs_m!, tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
+    # (MPI: a process without source terms of the teleseismic wave, `active`, skips them)
+    return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS=TS === nothing || !TS.active ? nothing : TS, tfs_m!,
+            tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
             record_every, snapshot_every, snapshot_dir, callback, movie, WF, planes, ckp, state, ckmeta, checkpoint_every, verbose, wall,
             par, X, exv, exs, ownr, F, ckfields=O.ckfields,
