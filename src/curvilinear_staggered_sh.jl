@@ -7,18 +7,13 @@
 # its 2 points around the cell) and apply the rotated stiffness, and every stress point adds C̄ γ (C̄: the J-weighted mean of
 # the rotated diagonal modulus of its 2 cells): energy stable (Jensen), exactly the VTI scheme without tilt.
 
-@inline Base.@propagate_inbounds function sssh_grad!(F, i, k)
-    nz = size(F.Vy, 2)
-    k < nz && (F.gy[i, k] = F.Vy[i, k+1] - F.Vy[i, k])
-    return nothing
-end
 "exy at the point (i, k) of kind (c, v)."
 @inline Base.@propagate_inbounds function sssh_exy(F, G, i, k)
-    (; Vy, gy) = F
+    (; Vy) = F
     nz = size(Vy, 2)
-    return G.Axy[i] * (Vy[i+1, k] - Vy[i, k]) + G.Bxy[i, k] * ss_pcv(b -> @inbounds(gy[i, b] + gy[i+1, b]) / 2, k, nz)
+    return G.Axy[i] * (Vy[i+1, k] - Vy[i, k]) + G.Bxy[i, k] * ss_pcv(b -> @inbounds(ss_gz(Vy, i, b) + ss_gz(Vy, i + 1, b)) / 2, k, nz)
 end
-@inline Base.@propagate_inbounds sssh_eyz(F, G, i, k) = G.Cyz[i, k] * F.gy[i, k]
+@inline Base.@propagate_inbounds sssh_eyz(F, G, i, k) = G.Cyz[i, k] * ss_gz(F.Vy, i, k)
 
 "The SH stress update (no tilt): σxy with C66, σyz with C44 (generalized Zener body if `vc !== nothing`)."
 @inline Base.@propagate_inbounds function sssh_stress!(F, G, vc, dt, i, k)
@@ -181,7 +176,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     Gq = (; BWxy=loc(Bxy .* Wxy), CWyz=loc(Cyz .* Wyz))
     Gm = (; AWxy=loc(Axy .* Wxy), iMy=loc(iMy), ay=loc(ay))
     mem = attenuation ? (; R12=z(NM, nx - 1, nz), R23=z(NM, nx, nz - 1)) : (;)
-    F = merge((; Vy=z(nx, nz), Sxy=z(nx - 1, nz), Syz=z(nx, nz - 1), gy=z(nx, nz - 1), Qy=z(nx, nz - 1)), mem, tfields)
+    F = merge((; Vy=z(nx, nz), Sxy=z(nx - 1, nz), Syz=z(nx, nz - 1), Qy=z(nx, nz - 1)), mem, tfields)
     vel, str = (F.Vy,), (F.Syz, F.Sxy)                        # (stations: σyz, σxy, as the other solvers)
     nd = (nx, nz)
     # (the coefficients as one value: the closures capture no variable assigned in two branches, which Julia would box)
@@ -202,7 +197,6 @@ function sssh_momentum_on!(backend, F, G, dtT, damp, nd)
 end
 "SH: σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
 function sssh_stress_on!(backend, F, G, vc, dtT, nd)
-    foreach_cell!(backend, sssh_grad!, (F,), (0, 0), nd)
     if G.Gt !== nothing                               # (TTI; resolved at compile time)
         foreach_cell!(backend, sssh_strain!, (F, G.metric), (0, 0), nd)
         foreach_cell!(backend, sssh_tti_cells!, (F, G.Gt), (0, 0), nd .- 1)

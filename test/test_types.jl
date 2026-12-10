@@ -147,7 +147,7 @@ end
     for T in (Float32, Float64), vcq in (true, false)
         vc = vcq ? SW.memory_coefficients(SW.relaxation_times(0.05, 5.0), 0.01, T) : nothing
         S, St = SW.ssbp_sh_operators(m; T), SW.ssbp_sh_operators(tti; T)
-        for (f, args) in ((SW.sssh_grad!, (S.F,)), (SW.sssh_stress!, (S.F, S.Gs, vc, T(0.01))), (SW.sssh_q!, (S.F, S.Gq)),
+        for (f, args) in ((SW.sssh_stress!, (S.F, S.Gs, vc, T(0.01))), (SW.sssh_q!, (S.F, S.Gq)),
                           (SW.sssh_momentum!, (S.F, S.Gm, T(0.01), true)), (SW.sssh_strain!, (St.F, St.metric)),
                           (SW.sssh_tti_cells!, (St.F, St.Gt)), (SW.sssh_tti_points!, (St.F, St.Gp, vc, T(0.01))))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., 3, 4))
