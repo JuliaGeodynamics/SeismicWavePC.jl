@@ -386,9 +386,15 @@ The operators (`ssbp_operators`, `ssbp_sh_operators`, `ssbp3_operators`) describ
 (kind t: per axis whether a point lies between two nodes), the force and moment components on each field and the 1/mass,
 1/W of their points, and what the stations record. This driver does the rest the same way for all of them.
 """
-function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, dt, nt, tmax, sources, stations, stf, tbeg,
-                       absorber, na, fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback,
-                       checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump) where {FT}
+function simulate_ssbp(model; kw...)
+    P = ssbp_setup(model; kw...)
+    ssbp_steps!(P, P.it0:P.nt)
+    return ssbp_finish(P)
+end
+"The setup of `simulate_ssbp` (same keywords): the operators, the sources and stations, the outputs; `P` for `ssbp_steps!`."
+function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, dt, nt, tmax, sources, stations, stf, tbeg,
+                    absorber, na, fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback,
+                    checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump) where {FT}
     srcs = sources isa AbstractVector ? sources : [sources]
     all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
@@ -401,15 +407,15 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
     O = dims == 3 ? ssbp3_operators(model; kw...) : wave === :sh ? ssbp_sh_operators(model; kw...) : ssbp_operators(model; kw...)
     (; N, gax, Zm, F, vel, str, momentum!, stress!) = O
     sz = size(Zm)
-    dt === nothing && (dt = ssbp_time_step(vel, str, stress!, momentum!, backend, FT))
-    nt = something(nt, tmax === nothing ? nothing : round(Int, tmax / dt))
+    Δt = dt === nothing ? ssbp_time_step(vel, str, stress!, momentum!, backend, FT) : Float64(dt)   # (not reassigned: typed in the closures)
+    nt = something(nt, tmax === nothing ? nothing : round(Int, tmax / Δt))
     nt === nothing && error("give the duration tmax (or nt, with dt)")
-    dtT = FT(dt)
+    dtT = FT(Δt)
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
-    TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
+    TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt=Δt, nt, tbeg, stf, density_unit, T)
     tfs_m!, tfs_s! = N == 3 ? (tfs3_momentum!, tfs3_stress!) : (tfs_momentum!, tfs_stress!)
-    vc = O.attenuation ? memory_coefficients(O.ts, dt, FT) : nothing
-    O.pml === nothing || O.pml_setup!(dt, maximum(s -> 1 / s.trise, srcs))
+    vc = O.attenuation ? memory_coefficients(O.ts, Δt, FT) : nothing
+    O.pml === nothing || O.pml_setup!(Δt, maximum(s -> 1 / s.trise, srcs))
     kdims(t) = ntuple(d -> sz[d] - t[d], N)
     # Cerjan sponge (node distances to the sides and the bottom; half a node for the points between nodes)
     function sponge_of(t)
@@ -454,8 +460,8 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
         LI = LinearIndices(m)
         return [(LI[ntuple(d -> ax[d][1] + c[d], N)...], prod(ax[d][2][1+c[d]] for d in 1:N)) for c in Iterators.product(ntuple(_ -> 0:1, N)...)][:]
     end
-    forces = filter(s -> s isa ForceSource, srcs)
-    moments = filter(s -> s isa MomentTensorSource, srcs)
+    forces = ForceSource[s for s in srcs if s isa ForceSource]                       # (typed: the source windows)
+    moments = MomentTensorSource[s for s in srcs if s isa MomentTensorSource]
     "the source entries: field q, linear index, amplitude (weight × 1/mass or 1/W × the source component), source"
     function source_table(list, kinds, amp)
         tab = (q=Int32[], L=Int32[], a=Float64[], n=Int32[])
@@ -471,8 +477,8 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
     end
     ft = source_table(forces, O.velk, (s, q, L) -> s.F[O.fcol[q]] * O.iM[q][L])
     mt = source_table(moments, O.strk, (s, q, L) -> s.M0 * s.M[O.mcol[q]] * O.iW[q][L])
-    amp_f(n) = (s = forces[n]; amp_row(source_stf(s, stf), 1, 1, 1, tbeg, 1, dt, s.t0, s.trise))
-    amp_m(n) = (s = moments[n]; amp_row(source_stf(s, stf), 1, dt, 1, tbeg, 0.5, dt, s.t0, s.trise))
+    amp_f(n) = (s = forces[n]; amp_row(source_stf(s, stf), 1, 1, 1, tbeg, 1, Δt, s.t0, s.trise))
+    amp_m(n) = (s = moments[n]; amp_row(source_stf(s, stf), 1, Δt, 1, tbeg, 0.5, Δt, s.t0, s.trise))
     Wf, Wm = source_window(amp_f, length(forces), nt, O.dev, FT, backend), source_window(amp_m, length(moments), nt, O.dev, FT, backend)
     FS, MS = merge(ft, (; s=Wf.s)), merge(mt, (; s=Wm.s))
     # stations (surface stations exactly on the top row): the tables of the velocities, stresses and recording moduli
@@ -506,7 +512,7 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
     movie = (snapshot_every > 0 && callback === nothing) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
         @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s), %d steps of %.4g s%s%s%s%s\n",
-                N == 3 ? "3D" : uppercase(string(wave)), join(sz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "), nt, dt,
+                N == 3 ? "3D" : uppercase(string(wave)), join(sz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "), nt, Δt,
                 O.attenuation ? ", attenuation" : "", O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
                 absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" :
                 absorber === :pml ? ", PML of $na nodes" : ", absorbing sides and bottom",
@@ -514,38 +520,71 @@ function simulate_ssbp(model::Union{CartData,DistributedModel}; dims=2, wave=:ps
                                       (N == 3 ? " × $(TS.info.j1)–$(TS.info.j2)" : "") * ", rows ≥ $(TS.info.kB)")
     end
     ckp, state, it0 = ssbp_checkpoint(F, (rec, acc, prev), checkpoint, restart, nt, verbose)
-    for it in it0:nt
+    # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
+    return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS, tfs_m!, tfs_s!, sponge, vc, dt=Δt, dtT,
+            tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
+            record_every, snapshot_every, snapshot_dir, callback, movie, WF, ckp, state, checkpoint_every, verbose, wall,
+            # (the result)
+            nrec, nv, ns, stations, vnames=O.vnames, snames=O.snames, wavefield)
+end
+
+"""
+    ssbp_steps!(P, its)
+
+The time steps `its` of the staggered SBP solvers (`P`: `ssbp_setup`): the leapfrog of v and σ, the source terms of a
+teleseismic wave, the sponge, the sources, the stations, frames of the wavefield and checkpoints.
+"""
+function ssbp_steps!(P, its)
+    (; backend, momentum!, stress!, vel, str, TS, sponge, vc, dt, dtT, tbeg, FS, MS, nst, St, rec, acc, prev, record_every) = P
+    for it in its
         n = it - 1
         itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, ssbp_vprev!, (prev, vel, St), nst)
         momentum!(dtT, true)
-        TS === nothing || tfs_m!(backend, TS, tbeg + n * dt, dtT)
-        sponge === nothing || foreach((V, g) -> V .*= g, vel, sponge[1])
-        ft.m > 0 && run_once!(backend, ssbp_inject!, (vel, FS, window_step!(Wf, it), dtT))
-        nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, vel, str, O.grec, O.rec_strain, St, itw, dtT), nst)
+        TS === nothing || P.tfs_m!(backend, TS, tbeg + n * dt, dtT)
+        ssbp_sponge!(vel, sponge, Val(1))
+        FS.m > 0 && run_once!(backend, ssbp_inject!, (vel, FS, window_step!(P.Wf, it), dtT))
+        nst > 0 && foreach_item!(backend, ssbp_record!, (rec, acc, prev, vel, str, P.grec, P.rec_strain, St, itw, dtT), nst)
         stress!(vc, dtT)
-        TS === nothing || tfs_s!(backend, TS, tbeg + (n + 0.5) * dt, dtT)
-        sponge === nothing || foreach((S, g) -> S .*= g, str, sponge[2])
-        mt.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(Wm, it), -one(FT)))
-        if snapshot_every > 0 && n % snapshot_every == 0
-            data = ssbp_wavefield!(WF)
-            callback === nothing ? (movie = write_paraview(data, "wavefield_$(lpad(n, 6, '0'))"; directory=snapshot_dir, pvd=movie,
-                                                            time=tbeg + n * dt, verbose=false)) : callback(data, tbeg + n * dt)
-        end
-        ssbp_save(ckp, state, it, nt, checkpoint_every, backend)
-        if verbose && (it % max(1, nt ÷ 10) == 0 || it == nt)
-            vmax = Float64(maximum(V -> maximum(abs, V), vel))
-            isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it")
-            @printf("  step %6d/%d  t = %8.4f s  max|v| = %.3e m/s\n", it, nt, tbeg + it * dt, vmax)
-        end
+        TS === nothing || P.tfs_s!(backend, TS, tbeg + (n + 0.5) * dt, dtT)
+        ssbp_sponge!(str, sponge, Val(2))
+        MS.m > 0 && run_once!(backend, ssbp_inject!, (str, MS, window_step!(P.Wm, it), -one(dtT)))
+        P.snapshot_every > 0 && n % P.snapshot_every == 0 && ssbp_frame(P, n)
+        ssbp_save(P.ckp, P.state, it, P.nt, P.checkpoint_every, backend)
+        P.verbose && (it % max(1, P.nt ÷ 10) == 0 || it == P.nt) && ssbp_progress(P, it)
     end
-    KernelAbstractions.synchronize(backend)
-    movie === nothing || movie_paraview(movie)
-    verbose && @printf("  finished in %.2f s\n", time() - wall)
-    traces = Float64.(Array(rec))
-    return Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:nv, :], traces[:, nv+1:2nv, :],
-                       traces[:, 2nv+1:2nv+ns, :], traces[:, 2nv+ns+1:2nv+2ns, :], collect(stations), O.vnames, O.snames,
-                       wavefield ? ssbp_wavefield_copy(WF) : nothing)
+    return nothing
+end
+"The Cerjan sponge on the fields `A` (`sponge[s]`: their factors; `nothing`: none)."
+ssbp_sponge!(A, ::Nothing, ::Val) = nothing
+ssbp_sponge!(A, sponge::Tuple, ::Val{s}) where {s} = (map((V, g) -> (V .*= g; nothing), A, sponge[s]); nothing)
+"A frame of the wavefield after step `n`: to the callback, or to the ParaView movie."
+function ssbp_frame(P, n)
+    data = ssbp_wavefield!(P.WF)
+    t = P.tbeg + n * P.dt
+    if P.callback === nothing
+        write_paraview(data, "wavefield_$(lpad(n, 6, '0'))"; directory=P.snapshot_dir, pvd=P.movie, time=t, verbose=false)
+    else
+        P.callback(data, t)
+    end
+    return nothing
+end
+function ssbp_progress(P, it)
+    vmax = Float64(maximum(V -> maximum(abs, V), P.vel))
+    isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it")
+    @printf("  step %6d/%d  t = %8.4f s  max|v| = %.3e m/s\n", it, P.nt, P.tbeg + it * P.dt, vmax)
+    return nothing
+end
+"The seismograms (and the wavefield) at the end of the time steps."
+function ssbp_finish(P)
+    (; nrec, nv, ns) = P
+    KernelAbstractions.synchronize(P.backend)
+    P.movie === nothing || movie_paraview(P.movie)
+    P.verbose && @printf("  finished in %.2f s\n", time() - P.wall)
+    traces = Float64.(Array(P.rec))
+    return Seismograms(collect(P.tbeg .+ (0:nrec-1) .* (P.record_every * P.dt)), traces[:, 1:nv, :], traces[:, nv+1:2nv, :],
+                       traces[:, 2nv+1:2nv+ns, :], traces[:, 2nv+ns+1:2nv+2ns, :], collect(P.stations), P.vnames, P.snames,
+                       P.wavefield ? ssbp_wavefield_copy(P.WF) : nothing)
 end
 
 """
@@ -748,7 +787,7 @@ end
 "σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
 function ssbp_stress_on!(backend, F, G, vc, dtT, nd, R)
     ssbp_launch!(backend, ssbp_grad!, (F,), nd, R, false)
-    if G.tti
+    if G.Gt !== nothing                             # (TTI; resolved at compile time)
         ssbp_launch!(backend, ssbp_strain!, (F, G.metric), nd, R, false)
         ssbp_launch!(backend, ssbp_tti_cells!, (F, G.Gt, vc, dtT), nd, R, true)
         ssbp_launch!(backend, ssbp_tti_vertices!, (F, G.Gv, vc, dtT), nd, R, false)

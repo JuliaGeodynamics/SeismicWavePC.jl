@@ -492,7 +492,7 @@ end
 "σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
 function ssbp3_stress_on!(backend, F, G, vc, dtT, nd, R)
     ssbp_launch!(backend, ssbp3_grad!, (F,), nd, R, false)
-    if G.tti
+    if G.Gt !== nothing                             # (TTI; resolved at compile time)
         ssbp_launch!(backend, ssbp3_strain!, (F, G.metricG), nd, R, false)
         ssbp_launch!(backend, ssbp3_tti_cells!, (F, G.Gt, vc, dtT), nd, R, true)
         ssbp_launch!(backend, ssbp3_tti_edges!, (F, G.Ge, vc, dtT), nd, R, false)

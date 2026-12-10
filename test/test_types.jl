@@ -202,3 +202,60 @@ wavefield_allocated(W) = (SeismicWavePC.ssbp_wavefield!(W); @allocated SeismicWa
         @test SW.ssbp_wavefield_copy(W).fields.V == W.data.fields.V
     end
 end
+
+# The time steps of the staggered SBP solver (`ssbp_steps!`, behind the function barrier of `ssbp_setup`) allocate nothing:
+# sources, stations, sponge, teleseismic wave, frames to a callback (models of < 4096 nodes: one task per loop, no threads
+# to start), and JET finds no runtime dispatch in them
+ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
+@testset "staggered SBP: the time steps" begin
+    SW = SeismicWavePC
+    # (the defaults of simulate_curvilinear)
+    base = (; dims=2, wave=:psv, dt=nothing, nt=105, tmax=nothing, stations=Station[], stf=:kupper, tbeg=0.0, absorber=:impedance,
+            na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0, record_every=1, density_unit=:kg_m3, snapshot_every=10,
+            snapshot_dir="snapshots", callback=(d, t) -> nothing, checkpoint=nothing, checkpoint_every=0, restart=false,
+            backend=SW.KernelAbstractions.CPU(), T=Float32, verbose=false, wavefield=false, jump=0.05)
+    hill = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.8exp(-x^2 / 8), x -> -4.0]; dz=0.5, bottom=-14, sbp=:staggered)
+    flat = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0, x -> -3.0]; dz=0.5, bottom=-14, sbp=:staggered)
+    mesh3 = curvilinear_mesh(range(-6, 6, length=13), range(-6, 6, length=13), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=1.0, bottom=-11, sbp=:staggered)
+    # (the box of a 3D wave keeps 10 nodes from the sides: more than 4096 nodes, allocation-free with one thread)
+    mesh3w = curvilinear_mesh(range(-9, 9, length=37), range(-9, 9, length=37), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-13, sbp=:staggered)
+    # (body: Q and TTI only in a body inside the box of the teleseismic wave)
+    function med(m; q=false, tti=false, body=false)
+        Z, o = m.z.val, ones(size(m.z.val))
+        body && (o = Float64.((abs.(m.x.val) .< 1.5) .& (-6 .< Z .< -3.5)))
+        l = Z .< -3.0 - 1e-9
+        f = (; rho=ifelse.(l, 2800.0, 2400.0), vp=ifelse.(l, 6.0, 4.0), vs=ifelse.(l, 3.4, 2.3))
+        q && (f = merge(f, (; Qp=ifelse.(o .> 0, 100.0, Inf), Qs=ifelse.(o .> 0, 50.0, Inf))))
+        tti && (f = merge(f, (; epsilon=0.2 .* o, delta=0.1 .* o, gamma=0.1 .* o, tilt=(30 .+ m.x.val) .* o)))
+        return addfield(m, f)
+    end
+    pts = [ForceSource(2.0, 0.0, -5.0; fz=1e15, fx=5e14, trise=0.8), DoubleCoupleSource(-2.0, 0.0, -6.0; Mw=3.0, strike=0, dip=45, rake=90, trise=1.0)]
+    sh = [ForceSource(2.0, 0.0, -5.0; fy=1e15, trise=0.8), MomentTensorSource(-2.0, 0.0, -6.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0)]
+    st = [Station("a", 3.0, 0.0, 0.0; surface=true), Station("b", -1.0, 0.0, -7.0)]
+    wave = TeleseismicWave(:p; angle=30.0, box=(-5.0, 5.0, -9.0), backazimuth=270.0, t0=1.5, trise=1.0)
+    st3 = [Station("a", 2.0, 1.0, 0.0; surface=true), Station("b", -1.0, 2.0, -5.0)]
+    wave3 = TeleseismicWave(:p; angle=30.0, box=(-3.5, 3.5, -3.5, 3.5, -7.0), backazimuth=240.0, t0=2.0, trise=1.5)
+    cases = ["elastic" => (med(hill), (; sources=pts, stations=st)),
+             "Q" => (med(hill; q=true), (; sources=pts, stations=st)),
+             "TTI Q" => (med(hill; q=true, tti=true), (; sources=pts, stations=st)),
+             "cerjan" => (med(hill), (; sources=pts, stations=st, absorber=:cerjan, na=8)),
+             "wave" => (med(flat), (; sources=wave, stations=st)),
+             "wave TTI Q body" => (med(flat; q=true, tti=true, body=true), (; sources=wave, stations=st)),
+             "SH TTI Q" => (med(hill; q=true, tti=true), (; sources=sh, stations=st, wave=:sh)),
+             "3D" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3)),
+             "3D wave" => (med(mesh3w), (; dims=3, sources=wave3, stations=st3))]
+    for (name, (m, k)) in cases
+        P = SW.ssbp_setup(m; base..., k...)
+        SW.ssbp_steps!(P, 1:5)
+        if prod(size(P.vel[1])) < 4096 || Threads.nthreads() == 1
+            bytes = ssbp_steps_allocated(P, 6:105)
+            bytes == 0 || println("$name: $bytes bytes in 100 steps")
+            @test bytes == 0
+        end
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SW.ssbp_steps!(P, 1:5))
+        # (allowed: @printf, and the source time functions (untyped in the sources) when a source window is filled)
+        hot = filter(r -> !any(b -> occursin(b, sprint(show, r)), ("format(", "source_stf(", "amp_row(", "fill_row!(")), reports)
+        foreach(r -> println(sprint(show, r)), hot)
+        @test isempty(hot)
+    end
+end

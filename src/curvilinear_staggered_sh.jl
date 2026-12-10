@@ -180,23 +180,30 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     F = merge((; Vy=z(nx, nz), Sxy=z(nx - 1, nz), Syz=z(nx, nz - 1), gy=z(nx, nz - 1), Qy=z(nx, nz - 1)), mem, tfields)
     vel, str = (F.Vy,), (F.Syz, F.Sxy)                        # (stations: σyz, σxy, as the other solvers)
     nd = (nx, nz)
-    function momentum!(dtT, damp)
-        foreach_cell!(backend, sssh_q!, (F, Gq), (0, 0), nd)
-        foreach_cell!(backend, sssh_momentum!, (F, Gm, dtT, damp), (0, 0), nd)
-    end
-    function stress!(vc, dtT)
-        foreach_cell!(backend, sssh_grad!, (F,), (0, 0), nd)
-        if tti
-            foreach_cell!(backend, sssh_strain!, (F, metric), (0, 0), nd)
-            foreach_cell!(backend, sssh_tti_cells!, (F, Gt), (0, 0), (nx - 1, nz - 1))
-            foreach_cell!(backend, sssh_tti_points!, (F, Gp, vc, dtT), (0, 0), nd)
-        else
-            foreach_cell!(backend, sssh_stress!, (F, Gs, vc, dtT), (0, 0), nd)
-        end
-    end
+    # (the coefficients as one value: the closures capture no variable assigned in two branches, which Julia would box)
+    G = (; Gq, Gm, Gs, metric, Gt, Gp)
+    momentum!(dtT, damp) = sssh_momentum_on!(backend, F, G, dtT, damp, nd)
+    stress!(vc, dtT) = sssh_stress_on!(backend, F, G, vc, dtT, nd)
     tyz, txy = (false, true), (true, false)
     return (; N=2, gax=(gx,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
             pml=nothing, pml_setup! = nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, Gs, Gq, Gm, metric, Gt, Gp, vel, str,
             momentum!, stress!, iMy, Jc, Wv, dev, loc, z)
+end
+
+"SH: v += dt M⁻¹(-𝔅ᵀ W σ) (`damp`: with the impedance terms; `G`: the coefficients of `ssbp_sh_operators`)."
+function sssh_momentum_on!(backend, F, G, dtT, damp, nd)
+    foreach_cell!(backend, sssh_q!, (F, G.Gq), (0, 0), nd)
+    foreach_cell!(backend, sssh_momentum!, (F, G.Gm, dtT, damp), (0, 0), nd)
+end
+"SH: σ += dt C 𝔅 v (memory variables if `vc !== nothing`)."
+function sssh_stress_on!(backend, F, G, vc, dtT, nd)
+    foreach_cell!(backend, sssh_grad!, (F,), (0, 0), nd)
+    if G.Gt !== nothing                               # (TTI; resolved at compile time)
+        foreach_cell!(backend, sssh_strain!, (F, G.metric), (0, 0), nd)
+        foreach_cell!(backend, sssh_tti_cells!, (F, G.Gt), (0, 0), nd .- 1)
+        foreach_cell!(backend, sssh_tti_points!, (F, G.Gp, vc, dtT), (0, 0), nd)
+    else
+        foreach_cell!(backend, sssh_stress!, (F, G.Gs, vc, dtT), (0, 0), nd)
+    end
 end
