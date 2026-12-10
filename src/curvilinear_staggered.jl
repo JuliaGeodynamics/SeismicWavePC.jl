@@ -579,6 +579,16 @@ function ssbp_checkpoint(F, names, extra, checkpoint, restart, nt, verbose, meta
     restart && verbose && @printf("  restart from step %d\n", it0 - 1)
     return ckp, state, it0
 end
+"""
+A restart (MPI): the checkpoint files of all processes hold the same step `it0 - 1` (a run killed while they were written
+may leave files of different steps).
+"""
+ss_same_step(::Nothing, it0) = nothing
+function ss_same_step(par, it0)
+    lo, hi = -cv_max(par, -it0), cv_max(par, it0)
+    lo == hi || error("restart: the checkpoint files of the processes hold different steps ($(lo - 1) to $(hi - 1)); restart from files of one step, or start again")
+    return nothing
+end
 "Write the checkpoint after step `it` (every `every` steps, not after the last)."
 function ssbp_save(ckp, state, it, nt, every, backend, meta)
     (ckp === nothing || every <= 0 || it % every != 0 || it >= nt) && return nothing
@@ -688,7 +698,8 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         return (map(sum, h)..., k0 + (z - col[k0]) / (col[k0+1] - col[k0]))
     end
     # (MPI: the horizontal position of a point within the own nodes, or within one node of them: its entries may be own)
-    within(h, m) = all(d -> first(ownr[d]) + off[d] - m <= sum(h[d]) < last(ownr[d]) + off[d] + 1 + m, 1:N-1)
+    # (a point up to 1 μm beyond the first or last node, which `axcol` accepts: at that node)
+    within(h, m) = all(d -> first(ownr[d]) + off[d] - m <= clamp(sum(h[d]), 1, gsz[d]) < last(ownr[d]) + off[d] + 1 + m, 1:N-1)
     weights(t, p) = ss_weights_at(O, sz, t, p)
     forces = ForceSource[s for s in srcs if s isa ForceSource]                       # (typed: the source windows)
     moments = MomentTensorSource[s for s in srcs if s isa MomentTensorSource]
@@ -719,13 +730,16 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     # station is recorded by the owner of the node below its position (its points: within one node of the own ones)
     ownst = [n for (n, s) in enumerate(stations) if ownr === nothing || within(horizontal(s), 0)]
     nst = length(ownst)
+    par === nothing || cv_sum(par, nst) == length(stations) || error("sbp = :staggered: not every station has one process (MPI)")
     kinds = (O.velk..., O.strk..., O.greck...)
     nb = 2^N
     stL, stw = zeros(Int32, length(kinds), nb, nst), zeros(FT, length(kinds), nb, nst)
-    for (n, s) in enumerate(stations[ownst])
-        p = s.surface ? (map(sum, horizontal(s))..., Float64(sz[N])) : locate(s)
-        for (g, t) in enumerate(kinds), (a, (L, w, _)) in enumerate(weights(t, p))
-            stL[g, a, n], stw[g, a, n] = L, w
+    ss_collective(par) do
+        for (n, s) in enumerate(stations[ownst])
+            p = s.surface ? (map(sum, horizontal(s))..., Float64(sz[N])) : locate(s)
+            for (g, t) in enumerate(kinds), (a, (L, w, _)) in enumerate(weights(t, p))
+                stL[g, a, n], stw[g, a, n] = L, w
+            end
         end
     end
     nv, ns = length(vel), length(str)
@@ -762,7 +776,9 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     pstate = planes === nothing ? () : Tuple(Iterators.flatten((p.U, p.PK) for p in planes.list))
     # (MPI: a checkpoint file per process)
     ckname = par === nothing || checkpoint === nothing ? checkpoint : "$(checkpoint)_rank$me"
-    ckp, state, it0 = ssbp_checkpoint(F, O.ckfields, (rec, acc, prev, pstate...), ckname, restart, nt, verbose, ckmeta)
+    # (MPI: a missing or unreadable file of one process raises the error on all, and their steps must agree)
+    ckp, state, it0 = ss_collective(() -> ssbp_checkpoint(F, O.ckfields, (rec, acc, prev, pstate...), ckname, restart, nt, verbose, ckmeta), par)
+    restart && ss_same_step(par, it0)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
     # (MPI: a process without source terms of the teleseismic wave, `active`, skips them)
     return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS=TS === nothing || !TS.active ? nothing : TS, tfs_m!,

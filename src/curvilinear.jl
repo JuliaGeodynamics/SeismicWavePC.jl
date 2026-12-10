@@ -1302,11 +1302,13 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         TW, ntw, clock, tfkind=sh ? Val(:sh) : Val(:psv)))
     # checkpoints (one file per process): the wavefield and memory variables, the recording and the plane accumulators
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
-    restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")
+    # (MPI: a missing or unreadable file of one process raises the error on all (`ss_collective`), and their steps must agree)
+    restart && ss_collective(() -> (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp"), par)
     fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^[VSR][0-9]+$", string(k)))..., pml_arrays(B)...)
     state = (Iterators.flatten(map(fields_of, blocks))..., rec, acc, prev,
              (planes === nothing ? () : Iterators.flatten((p.U, p.PK) for p in planes))...)
-    it0 = restart ? load_state!(state, ckp, nt) + 1 : 1
+    it0 = restart ? ss_collective(() -> load_state!(state, ckp, nt), par) + 1 : 1
+    restart && ss_same_step(par, it0)
     restart && verbose && @printf("  restart from step %d\n", it0 - 1)
     for it in it0:nt
         n = it - 1
