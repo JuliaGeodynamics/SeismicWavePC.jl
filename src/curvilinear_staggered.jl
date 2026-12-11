@@ -658,7 +658,9 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(Δt)
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
-    TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt=Δt, nt, tbeg, stf, density_unit, T)
+    # (gradients, 3D: the scratch fields on the whole grid, `scratch = :full`, which the adjoint of the source terms takes)
+    tfk = N == 3 ? (; scratch=adjoint ? :full : :strips) : (;)
+    TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt=Δt, nt, tbeg, stf, density_unit, T, tfk...)
     tfs_m!, tfs_s! = N == 3 ? (tfs3_momentum!, tfs3_stress!) : (tfs_momentum!, tfs_stress!)
     vc = O.attenuation ? memory_coefficients(O.ts, Δt, FT) : nothing
     kdims(t) = ntuple(d -> sz[d] - t[d], N)

@@ -332,6 +332,39 @@ tfs_momentum_adjoint_allocated(gM, λ, tf, iM, st!, dt) = @allocated SeismicWave
     end
 end
 
+# 3D (`scratch = :full`, as the gradients take it): the kernel of the gradient of 1/M, both host functions
+@testset "type stability: the adjoint of the teleseismic source terms (staggered SBP, 3D)" begin
+    SW = SeismicWavePC
+    tm3 = curvilinear_mesh(range(-17, 17, length=35), range(-17, 17, length=35), [(x, y) -> 0.0]; dz=1.0, bottom=-20, sbp=:staggered)
+    o3t = ones(size(tm3.z.val))
+    i3t = addfield(tm3, (; rho=2600 .* o3t, vp=5.5 .* o3t, vs=3.2 .* o3t))
+    a3t = addfield(i3t, (; epsilon=0.2 .* o3t, delta=0.1 .* o3t, gamma=0.1 .* o3t, tilt=30 .* o3t, azimuth=20 .* o3t))
+    for T in (Float32, Float64), mt3 in (i3t, a3t)
+        O = SW.ssbp3_operators(mt3; T, tilted=mt3 === a3t)
+        TS = SW.teleseismic_ssbp3(TeleseismicWave(:sv; angle=20.0, box=(-6.0, 6.0, -6.0, 6.0, -8.0), backazimuth=240.0, trise=2.0, t0=3.0), O, mt3;
+                                  absorber=:impedance, na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T, scratch=:full)
+        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), Val(3))
+        F = O.F
+        vn, sn = (:Vx, :Vy, :Vz), (:Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
+        vel, str = map(k -> getfield(F, k), vn), map(k -> getfield(F, k), sn)
+        tf = SW.ss_tfs3_adjoint(TS, vn, sn, O)
+        gM, λ, iM = map(copy, vel), map(copy, vel), map(O.loc, O.iM)
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SW.ss_tfs3_gradm!(gM, λ, tf.v0, tf.v1, tf.cv, iM, 3, 4, 5))
+        foreach(r -> println(sprint(show, r)), reports)
+        @test isempty(reports)
+        st! = (E, V) -> A.strains!(E, merge(F, (; Vx=V[1], Vy=V[2], Vz=V[3])))
+        η, E, H = map(copy, str), map(copy, str), map(copy, str)
+        dt = T(0.05)
+        # (more than 4096 nodes: the loops run as tasks with several threads, which allocate; Julia 1.10: a fixed ~10 kB
+        # per call, as in 2D, not per node)
+        Threads.nthreads() == 1 || continue
+        tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt)
+        @test tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt) <= (VERSION < v"1.11" ? 16000 : 0)
+        tfs_momentum_adjoint_allocated(gM, λ, tf, iM, st!, dt)
+        @test tfs_momentum_adjoint_allocated(gM, λ, tf, iM, st!, dt) <= (VERSION < v"1.11" ? 16000 : 0)
+    end
+end
+
 @testset "staggered SBP: the time steps" begin
     SW = SeismicWavePC
     # (the defaults of simulate_curvilinear)
