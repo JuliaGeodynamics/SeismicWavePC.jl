@@ -661,7 +661,8 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("sbp = :staggered: one TeleseismicWave at a time")
-    fcut = maximum(s -> 1 / s.trise, srcs)              # (the PML: the highest source frequency, as the collocated solver)
+    # (the PML: the highest frequency of the sources, also of a teleseismic wave, as the collocated solver; none: fq_max)
+    fcut = absorber in (:pml, :mpml) ? (isempty(srcs) ? Float64(fq_max) : maximum(s -> 1 / s.trise, srcs)) : 0.0
     srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     absorber === :mpml && !(0 <= mpml_ratio <= 1) && error("mpml_ratio must be between 0 and 1, got $mpml_ratio")
     wall = time()

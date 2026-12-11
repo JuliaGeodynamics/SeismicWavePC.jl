@@ -1111,6 +1111,12 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test all(isfinite, r64.v) && maximum(abs, r64.v[end-50:end, :, :]) < 0.02maximum(abs, r64.v)
             @test r64.wavefield isa CartData && size(r64.wavefield.fields.V[2]) == size(m.z.val)
         end
+        # a run without sources (every absorber; the PML takes fq_max as its highest frequency): zero seismograms
+        for absorber in (:impedance, :cerjan, :pml, :mpml)
+            r = simulate(m; grid=:curvilinear, sbp=:staggered, absorber, na=10, dt=0.01, nt=20, sources=MomentTensorSource[], stations=fst,
+                         T=Float64, verbose=false)
+            @test !isempty(r.v) && iszero(r.v)
+        end
         # errors
         @test_throws "absorber" simulate(m; grid=:curvilinear, sbp=:staggered, absorber=:other, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "sbp = :collocated or :staggered" simulate(m; grid=:curvilinear, sbp=:other, tmax=0.1, sources=fsrc, verbose=false)

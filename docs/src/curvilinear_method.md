@@ -60,7 +60,8 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   on any mesh and for any material. The free surface is natural (no SAT term). The sides and the bottom absorb with an
   impedance condition (`absorber = :impedance`, optionally `:cerjan`, or a PML, below).
 - **PML (experimental).** `absorber = :pml` adds a CFS-PML of `na` nodes (at least 4; default 20) at the sides and the
-  bottom, with the profiles and auxiliary differential equations of the collocated solver; `:mpml` the multiaxial PML
+  bottom, with the profiles and auxiliary differential equations of the collocated solver (the frequency shift from
+  the highest source frequency, `fq_max` without sources); `:mpml` the multiaxial PML
   (the damping of each direction plus `mpml_ratio` (0.1) times that of the others). The stretching follows the physical
   axes, not ξ and η: with vertical columns ∂x = ∂ξ + (∂η/∂x) ∂η is stretched as a whole with the profile of x, and
   ∂z = (∂η/∂z) ∂η with that of z (the depth of the rows of the first column). Each strain rate and each part of −𝔅ᵀ W σ
