@@ -5,8 +5,10 @@ using SeismicWavePC, GeophysicalModelGenerator, LinearAlgebra, NCDatasets, Test
 const SW = SeismicWavePC
 isdefined(@__MODULE__, :rayleigh_modes) || include("rayleigh_modes.jl")
 
-# CI runs the testsets in four parts, as parallel jobs (runtests.jl: "curvilinear:1", "curvilinear:2", "curvilinear:3" = the
-# staggered SBP solvers, "curvilinear:4" = their Born modelling and misfit gradients; default: all)
+# CI runs the testsets in five parts, as parallel jobs (runtests.jl: "curvilinear:1", "curvilinear:2", "curvilinear:3" = the
+# staggered SBP solvers, "curvilinear:4" = their Born modelling and misfit gradients, "curvilinear:5" = the PMLs (the
+# multiaxial PML of the collocated solver, the PML and M-PML of the staggered one) and the gradients at small amplitudes;
+# default: all)
 cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || string(k) in Main.TEST_PARTS[]
 
 @testset verbose = true "curvilinear" begin
@@ -410,7 +412,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         M = simulate(addfield(mesh, merge(base, (; vs=base.vs .- 1e-3 .* δv))); kw..., stations=sts, verbose=false)
         @test maximum(abs, δd.v .- (P.v .- M.v) ./ 2e-3) < 1e-6 * maximum(abs, δd.v)
     end
-    cvpart(2) && @testset "multiaxial PML (absorber = :mpml)" begin
+    cvpart(5) && @testset "multiaxial PML (absorber = :mpml)" begin
         # the reproducer of issue #6, coarse: under a soft surface layer the classical PML grows exponentially, the M-PML decays
         mesh = curvilinear_mesh(range(0, 10, length=101), [x -> 0.0, x -> -0.4]; dz=0.1, bottom=-3.0)
         soft = mesh.z.val .>= -0.4 - 1e-9
@@ -1108,8 +1110,8 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test all(isfinite, r64.v) && maximum(abs, r64.v[end-50:end, :, :]) < 0.02maximum(abs, r64.v)
             @test r64.wavefield isa CartData && size(r64.wavefield.fields.V[2]) == size(m.z.val)
         end
-        # not (yet) supported
-        @test_throws "absorber" simulate(m; grid=:curvilinear, sbp=:staggered, absorber=:pml, tmax=0.1, sources=fsrc, verbose=false)
+        # errors
+        @test_throws "absorber" simulate(m; grid=:curvilinear, sbp=:staggered, absorber=:other, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "sbp = :collocated or :staggered" simulate(m; grid=:curvilinear, sbp=:other, tmax=0.1, sources=fsrc, verbose=false)
         @test_throws "MomentTensorSource, ForceSource and TeleseismicWave" simulate(m; grid=:curvilinear, sbp=:staggered, tmax=0.1, verbose=false,
                                                                                    sources=PlaneWave(:p; depth=10.0, length=20.0))
@@ -1223,6 +1225,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         # elastic result, measured 6e-10); a point source along with the wave (linear: the sum)
         ri = simulate(m; kw..., absorber=:impedance, sources=wave(:p, 20.0), T=Float64)
         @test all(errors(ri, wave(:p, 20.0)) .< (0.013, 0.004, 6e-4))
+        # the PML and the M-PML around the box (10 + na nodes from the sides and the bottom)
+        for ab in (:pml, :mpml)
+            @test all(errors(simulate(m; kw..., absorber=ab, sources=wave(:p, 20.0), T=Float64), wave(:p, 20.0)) .< (0.013, 0.004, 6e-4))
+        end
+        @test_throws "must keep 65 nodes from the sides" simulate(m; kw..., absorber=:pml, na=55, tmax=0.1, sources=wave(:p, 20.0), T=Float64)
         body = @. ((X - 1) / 3)^2 + ((Z + 6) / 2)^2 <= 1
         rq = simulate(addfield(mesh, merge(base, (; Qp=ifelse.(body, 1e9, Inf), Qs=ifelse.(body, 1e9, Inf)))); kw..., sources=wave(:p, 20.0), dt, T=Float64)
         @test norm(rq.v - r20.v) < 1e-8 * norm(r20.v)
@@ -1396,6 +1403,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test norm(r90.v[:, 1, 1] + r20.v[:, 1, 1]) < 1e-12 * norm(r20.v[:, 1, 1])
         dt = r20.t[2] - r20.t[1]
         @test norm(simulate(m; kw..., sources=wave(20.0), dt, T=Float32).v - r20.v) < 1e-6 * norm(r20.v)
+        # the PML around the box
+        rp = simulate(m; kw..., absorber=:pml, sources=wave(20.0), dt)
+        @test norm(rp.v[:, 1, 1] - r20.v[:, 1, 1]) < 0.01 * norm(r20.v[:, 1, 1]) && maximum(abs, rp.v[:, 1, 2:3]) < 1e-3 * maximum(abs, rp.v[:, 1, 1])
         # a hill and a slow TTI body inside the box against the collocated solver (PML), also the response of the body alone
         # (measured: 1.7–4.2 %, the body response 2.3–11.5 %; both a third with half the spacing, against a collocated run with
         # half its spacing)
@@ -1426,6 +1436,86 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         end
         # errors: a P-SV wave in SH
         @test_throws "SH simulations need wave = :sh" simulate(m; kw..., dt=0.01, tmax=0.05, sources=TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -12.0), trise=2.0))
+    end
+    cvpart(5) && @testset "staggered SBP 2/1: PML and M-PML (absorber = :pml, :mpml; experimental)" begin
+        # reflections: a flat model against one 4 times as wide and deep with the same node spacing (h = 0.1 km), all absorbers
+        # of the default width (na = 20). P-SV: a dipping double couple (the Rayleigh wave along the surface, body waves at
+        # normal and grazing incidence: the station "g" near the bottom corner); SH: a force. (Measured, P-SV: impedance
+        # 26.6 %, sponge 19.8 %, PML 0.11 %, M-PML 6.4 %; SH: 18.7 %, 9.7 %, 0.27 %, 3.3 %; the M-PML at grazing incidence)
+        h = 0.1
+        mkf(nx, nz) = (mesh = curvilinear_mesh(range(-h * (nx - 1) / 2, h * (nx - 1) / 2, length=nx), [x -> 0.0]; dz=h, bottom=-h * (nz - 1), sbp=:staggered);
+                       o = ones(size(mesh.x.val)); addfield(mesh, (; rho=2600 .* o, vp=4.0 .* o, vs=2.3 .* o)))
+        sts = [[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in (0, 3, 5)]; Station("d", 4.0, 0.0, -4.0); Station("g", -5.5, 0.0, -5.5)]
+        for (wave, src, lim) in ((:psv, DoubleCoupleSource(3.0, 0.0, -3.0; Mw=3.0, strike=0, dip=45, rake=90, trise=0.5), (; pml=0.0025, mpml=0.13)),
+                                 (:sh, ForceSource(3.0, 0.0, -3.0; fy=1e15, trise=0.5), (; pml=0.006, mpml=0.07)))
+            r0 = simulate(mkf(161, 81); grid=:curvilinear, sbp=:staggered, wave, tmax=0.05, sources=src, T=Float64, verbose=false)
+            kw = (; grid=:curvilinear, sbp=:staggered, wave, dt=0.95(r0.t[2] - r0.t[1]), tmax=10.0, sources=src, stations=sts, T=Float64,
+                  verbose=false)
+            ref = simulate(mkf(641, 321); kw..., absorber=:impedance)
+            err(r) = maximum(n -> norm(r.v[:, :, n] .- ref.v[:, :, n]) / norm(ref.v[:, :, n]), eachindex(sts))
+            e = Dict(ab => err(simulate(mkf(161, 81); kw..., absorber=ab)) for ab in (:impedance, :cerjan, :pml, :mpml))
+            @test e[:pml] < lim.pml && e[:mpml] < lim.mpml
+            @test 10e[:pml] < e[:cerjan] && 2e[:mpml] < e[:cerjan] < e[:impedance]
+        end
+        # long-time stability: 100 s on a coarse mesh (h = 100 m, 10 × 3 km), growth = max |v| in the last 20 s / in the first
+        # 20 s. TTI with attenuation and a hill inside the right layers, a fluid layer reaching the layers, strong TTI, and a
+        # soft surface layer (vs 0.35 over 3.35 km/s; issue #6). (Measured: ≤ 4e-4 but the soft layer, 0.14–0.19 (P-SV M-PML)
+        # and 0.07–0.11 (SH), and SH with the fluid layer, 0.04 (the slowly decaying reverberations, as with :impedance).) The
+        # classical PML grows exponentially under the soft layer (P-SV: 1.9e10 in 100 s) and with strong TTI (4e5): the guard
+        # stops it with an error once the energy after the sources exceeds 100 times its value then
+        sm(ifs) = curvilinear_mesh(range(0, 10, length=101), ifs; dz=0.1, bottom=-3.0, sbp=:staggered)
+        function smodel(case)
+            mesh = sm(case === :tq ? [x -> 0.6 * exp(-(x - 9.3)^2 / 0.5)] : [x -> 0.0, x -> case === :fluid ? -0.5 : -0.4])
+            X, Z = mesh.x.val, mesh.z.val
+            o = ones(size(X))
+            case === :tq && return addfield(mesh, (; rho=2600 .* o, vp=4.0 .* o, vs=2.3 .* o, Qp=50 .* o, Qs=25 .* o, epsilon=0.25 .* o,
+                                                   delta=-0.05 .* o, gamma=0.15 .* o, tilt=30 .+ 2 .* X))
+            case === :strong && return addfield(mesh, (; rho=2600 .* o, vp=4.0 .* o, vs=2.3 .* o, epsilon=0.4 .* o, delta=-0.2 .* o,
+                                                       gamma=0.3 .* o, tilt=40 .* o))
+            s = Z .>= (case === :fluid ? -0.5 : -0.4) - 1e-9
+            return addfield(mesh, case === :fluid ? (; rho=ifelse.(s, 1020.0, 2700.0), vp=ifelse.(s, 1.5, 5.8), vs=ifelse.(s, 0.0, 3.35)) :
+                                                    (; rho=ifelse.(s, 2000.0, 2700.0), vp=ifelse.(s, 1.6, 5.8), vs=ifelse.(s, 0.35, 3.35)))
+        end
+        skw(wave) = (; grid=:curvilinear, sbp=:staggered, wave, tmax=100.0, record_every=10, verbose=false, wavefield=false, T=Float64,
+                     check_resolution=false, stations=[Station("pml", 9.75, 0.0, 0.0; surface=true), Station("in", 7.0, 0.0, 0.0; surface=true),
+                                                       Station("deep", 5.0, 0.0, -2.9)],
+                     sources=wave === :sh ? ForceSource(5.0, 0.0, -1.0; fy=1e15, trise=1.5) :
+                             MomentTensorSource(5.0, 0.0, -1.0, 1e15, (1.0, 0.0, -1.0, 0.0, 1.0, 0.0); trise=1.5))
+        growth(r) = maximum(abs, r.v[r.t .>= 80, :, :]) / maximum(abs, r.v[r.t .< 20, :, :])
+        models = Dict(c => smodel(c) for c in (:tq, :fluid, :soft, :strong))
+        for wave in (:psv, :sh), (case, lim) in ((:tq, 0.002), (:fluid, wave === :sh ? 0.1 : 0.002), (:strong, 0.002), (:soft, 0.3)),
+            ab in (:pml, :mpml)
+            wave === :psv && ab === :pml && case in (:soft, :strong) && continue
+            @test growth(simulate(models[case]; skw(wave)..., absorber=ab)) < lim
+        end
+        for case in (:soft, :strong)
+            @test_throws "became unstable" simulate(models[case]; skw(:psv)..., absorber=:pml)
+        end
+        @test_throws "use absorber = :cerjan" simulate(models[:soft]; skw(:psv)..., absorber=:pml)
+        # Float32 (TTI, Q, the hill in the layers); snapshot planes (with and without them the same); an interrupted run
+        # restarts bit for bit (the memory variables of the PML in the checkpoint)
+        for (wave, ab) in ((:psv, :pml), (:sh, :mpml))
+            k = (; skw(wave)..., tmax=20.0, record_every=1, absorber=ab)
+            r64 = simulate(models[:tq]; k...)
+            r32 = simulate(models[:tq]; k..., dt=r64.t[2] - r64.t[1], T=Float32)
+            @test norm(r32.v - r64.v) / norm(r64.v) < 1e-4
+            dir = mktempdir()
+            rp = simulate(models[:tq]; k..., snapshot_every=100, snapshot_dir=dir, snapshots=Snapshots(xz=true, quantities=wave === :sh ? (:v,) : (:v, :ps)))
+            s = read_snapshots(joinpath(dir, "swpc.$wave.xz.v.nc"))
+            @test rp.v == r64.v && length(s.t) > 5 && all(isfinite, s[wave === :sh ? "Vy" : "Vz", length(s.t)])
+            f = joinpath(mktempdir(), "ck")
+            @test_throws "interrupted" simulate(models[:tq]; k..., checkpoint=f, checkpoint_every=70, callback=(w, t) -> t > 9 && error("interrupted"),
+                                                snapshot_every=100)
+            @test simulate(models[:tq]; k..., checkpoint=f, checkpoint_every=70, restart=true).v == r64.v
+        end
+        # errors
+        k = (; skw(:psv)..., tmax=0.1)
+        @test_throws "na >= 4" simulate(models[:tq]; k..., absorber=:pml, na=3)
+        @test_throws "too small for a PML" simulate(models[:tq]; k..., absorber=:pml, na=40)
+        @test_throws "mpml_ratio" simulate(models[:tq]; k..., absorber=:mpml, mpml_ratio=1.5)
+        gk = (; grid=:curvilinear, sbp=:staggered, tmax=0.5, T=Float64, sources=k.sources)
+        obs = simulate(models[:tq]; gk..., stations=k.stations, verbose=false)
+        @test_throws "misfit gradients with absorber = :pml are not supported" misfit_gradient(models[:tq], obs; gk..., absorber=:pml)
     end
     cvpart(3) && @testset "staggered SBP 2/1 in 3D (sbp = :staggered): energy, TTI, against the collocated solver" begin
         topo3(x, y) = 0.8 * exp(-(x^2 + (y - 0.5)^2) / (2 * 2.0^2))
@@ -1533,8 +1623,8 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                                             callback=(w, t) -> t > 1.0 && error("interrupted"))
         r = simulate(cm; ckw..., checkpoint=f, checkpoint_every=4, restart=true)
         @test r.v == ref.v && r.u == ref.u && r.stress == ref.stress
-        # not (yet) supported
-        @test_throws "absorber" simulate(m; sbp=:staggered, absorber=:pml, tmax=0.1, sources=src, verbose=false)
+        # errors
+        @test_throws "absorber" simulate(m; sbp=:staggered, absorber=:other, tmax=0.1, sources=src, verbose=false)
         @test_throws "MomentTensorSource, ForceSource and TeleseismicWave" simulate(m; sbp=:staggered, tmax=0.1, verbose=false,
                                                                                    sources=PlaneWave(:p; depth=10.0, length=20.0))
     end
@@ -1716,6 +1806,10 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         rc = simulate(mc; kw..., sources=wave(:p, 20.0), absorber=:cerjan, na=8, dt, T=Float64)
         @test all(errors(rc, wave(:p, 20.0)) .< (0.008, 0.006, 0.009, 3.5e-3))
         @test_throws "18 nodes from the sides" simulate(m; kw..., tmax=0.1, sources=wave(:p, 20.0), absorber=:cerjan, na=8)
+        # the M-PML (na = 8, the same margin)
+        rm = simulate(mc; kw..., sources=wave(:p, 20.0), absorber=:mpml, na=8, dt, T=Float64)
+        @test all(errors(rm, wave(:p, 20.0)) .< (0.008, 0.006, 0.009, 3.5e-3))
+        @test_throws "18 nodes from the sides" simulate(m; kw..., tmax=0.1, sources=wave(:p, 20.0), absorber=:pml, na=8)
         # a station within a cell of the box boundary: a warning
         @test_logs (:warn, r"within a cell of the box boundary") match_mode=:any simulate(m; kw..., tmax=0.1, sources=wave(:p, 20.0),
                                                                                            stations=[Station("edge", 5.2, 0.0, 0.0; surface=true)])
@@ -1745,6 +1839,52 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test_throws "flat along the box" setup(TeleseismicWave(:p; angle=20.0, box=(-1.0, 5.0, -5.0, 5.0, -8.0), trise=2.0), hm; O=SW.ssbp3_operators(hm))
         ekw = (; grid=:curvilinear, sbp=:staggered, dt=0.02, tmax=0.05, verbose=false, check_resolution=false)
         @test_throws "one TeleseismicWave" simulate(m; ekw..., sources=[w45, w45])
+    end
+    cvpart(5) && @testset "staggered SBP 2/1 in 3D: PML and M-PML (experimental)" begin
+        # x and y alike: a vertical force in the middle of a square model, stations mirrored at the diagonal (two in the
+        # layers); fewer late reverberations than with the sponge of the same width
+        mesh = curvilinear_mesh(range(0, 6, length=31), range(0, 6, length=31), [(x, y) -> 0.0]; dz=0.2, bottom=-4, sbp=:staggered)
+        o = ones(size(mesh.x.val))
+        m = addfield(mesh, (; rho=2600 .* o, vp=4.0 .* o, vs=2.3 .* o))
+        sts = [Station("a", 4.6, 3.0, 0.0; surface=true), Station("b", 3.0, 4.6, 0.0; surface=true), Station("c", 5.6, 0.8, -2.0), Station("d", 0.8, 5.6, -2.0)]
+        kw = (; grid=:curvilinear, sbp=:staggered, tmax=6.0, sources=ForceSource(3.0, 3.0, -1.0; fz=1e15, trise=0.8), stations=sts, T=Float64,
+              verbose=false, na=6)
+        late(r) = maximum(abs, r.v[r.t .> 4, :, 1:2]) / maximum(abs, r.v[:, :, 1:2])
+        rc = simulate(m; kw..., absorber=:cerjan)
+        for ab in (:pml, :mpml)
+            r = simulate(m; kw..., absorber=ab)
+            @test norm(r.v[:, 1, 1] - r.v[:, 2, 2]) < 1e-10 * norm(r.v[:, 1, 1]) && norm(r.v[:, 3, 1] - r.v[:, 3, 2]) < 1e-10 * norm(r.v[:, 3, 1])
+            @test norm(r.v[:, 1, 3] - r.v[:, 2, 4]) < 1e-10 * norm(r.v[:, 1, 3]) && norm(r.v[:, 3, 3] - r.v[:, 3, 4]) < 1e-10 * norm(r.v[:, 3, 3])
+            @test late(r) < late(rc)
+        end
+        # long-time stability (40 s; growth = max |v| in the last 10 s / in the first 10 s): TTI with an azimuth, attenuation,
+        # a hill in a corner of the layers; Float32 against Float64
+        tq = curvilinear_mesh(range(0, 10, length=31), range(0, 10, length=31), [(x, y) -> 0.6 * exp(-((x - 9.3)^2 + (y - 9.0)^2) / 0.5)];
+                              dz=1 / 3, bottom=-3, sbp=:staggered)
+        o = ones(size(tq.x.val))
+        mq = addfield(tq, (; rho=2600 .* o, vp=4.0 .* o, vs=2.3 .* o, Qp=50 .* o, Qs=25 .* o, epsilon=0.25 .* o, delta=-0.05 .* o, gamma=0.15 .* o,
+                           tilt=30 .+ 2 .* tq.x.val, azimuth=20 .+ 3 .* tq.y.val))
+        qkw = (; grid=:curvilinear, sbp=:staggered, tmax=40.0, record_every=10, verbose=false, wavefield=false, T=Float64, check_resolution=false, na=6,
+               sources=MomentTensorSource(5.0, 5.0, -1.0, 1e15, (1.0, -0.5, -0.5, 0.3, 0.6, 0.2); trise=1.5),
+               stations=[Station("pml", 9.75, 5.0, 0.0; surface=true), Station("in", 7.0, 6.0, 0.0; surface=true), Station("deep", 5.0, 5.0, -2.9)])
+        growth(r) = maximum(abs, r.v[r.t .>= 30, :, :]) / maximum(abs, r.v[r.t .< 10, :, :])
+        for ab in (:pml, :mpml)
+            @test growth(simulate(mq; qkw..., absorber=ab)) < 1e-2
+        end
+        r64 = simulate(mq; qkw..., tmax=8.0, record_every=1, absorber=:pml)
+        r32 = simulate(mq; qkw..., tmax=8.0, record_every=1, absorber=:pml, dt=r64.t[2] - r64.t[1], T=Float32)
+        @test norm(r32.v - r64.v) / norm(r64.v) < 1e-4
+        # an interrupted run restarts bit for bit; the snapshot planes
+        ckw = (; kw..., absorber=:mpml, stations=sts[1:2])
+        ref = simulate(m; ckw...)
+        f = joinpath(mktempdir(), "ck")
+        @test_throws "interrupted" simulate(m; ckw..., checkpoint=f, checkpoint_every=40, snapshot_every=50, callback=(w, t) -> t > 3 && error("interrupted"))
+        @test simulate(m; ckw..., checkpoint=f, checkpoint_every=40, restart=true).v == ref.v
+        dir = mktempdir()
+        rp = simulate(m; ckw..., snapshot_every=50, snapshot_dir=dir, snapshots=Snapshots(fs=true, xz=3.0, quantities=(:v, :ps)))
+        s = read_snapshots(joinpath(dir, "swpc.3d.xz.v.nc"))
+        @test rp.v == ref.v && length(s.t) > 2 && all(isfinite, s["Vz", length(s.t)])
+        @test_throws "too small for a PML" simulate(m; kw..., tmax=0.1, absorber=:pml, na=15)
     end
     cvpart(3) && @testset "staggered SBP 2/1: snapshot planes (netCDF)" begin
         # 3D: the free surface against the wavefield at the top nodes, a horizontal plane through the hill (zero and NaN above
@@ -1880,13 +2020,16 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         rs = Dict()
         for (name, b, d, k) in (("P-SV VTI Q", base, δ, (; sources=psv)), ("P-SV TTI Q", tb, δt, (; sources=psv)),
                                 ("P-SV VTI Q, sponge", base, δ, (; sources=psv, absorber=:cerjan, na=6)),
-                                ("SH VTI Q", base, δ, (; wave=:sh, sources=sh)), ("SH TTI Q", tb, δt, (; wave=:sh, sources=sh)))
+                                ("SH VTI Q", base, δ, (; wave=:sh, sources=sh)), ("SH TTI Q", tb, δt, (; wave=:sh, sources=sh)),
+                                ("P-SV TTI Q, PML", tb, δt, (; sources=psv, absorber=:pml, na=6)),
+                                ("SH TTI Q, M-PML", tb, δt, (; wave=:sh, sources=sh, absorber=:mpml, na=6)))
             same, ev, es, rs[name] = bornfd(mesh, b, d, merge(kw, k))
             @test same
             @test ev < 1e-6
             @test es < 1e-6
         end
         @test rs["P-SV VTI Q"].v != rs["P-SV VTI Q, sponge"].v         # (the sponge acts)
+        @test rs["P-SV TTI Q"].v != rs["P-SV TTI Q, PML"].v && rs["SH TTI Q"].v != rs["SH TTI Q, M-PML"].v
         # 3D: a hill, a tilted interface, VTI and TTI (tilt and azimuth)
         mesh3 = curvilinear_mesh(range(-5, 5, length=21), range(-4, 4, length=17), [(x, y) -> 1.0 * exp(-(x^2 + y^2) / 10), (x, y) -> -3.0 + 0.3x / 5];
                                  dz=(0.4, 0.6), bottom=-7, sbp=:staggered)
@@ -1901,10 +2044,12 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         sts3 = [Station("s$x$y", Float64(x) + 0.1, Float64(y) - 0.1, 0.0; surface=true) for x in -3:3:3 for y in (-2, 2)]
         kw3 = (; grid=:curvilinear, sbp=:staggered, tmax=1.5, T=Float64, stations=sts3,
                sources=[DoubleCoupleSource(-1.0, 0.5, -4.0; Mw=4.0, strike=30, dip=60, rake=70, trise=0.8), ForceSource(1.0, -0.5, -2.0; fz=1e14, fy=4e13, trise=0.8)])
-        same, ev, es, _ = bornfd(mesh3, base3, δ3, kw3)
-        @test same
-        @test ev < 1e-6
-        @test es < 1e-6
+        for k in ((;), (; absorber=:mpml, na=4))
+            same, ev, es, _ = bornfd(mesh3, base3, δ3, merge(kw3, k))
+            @test same
+            @test ev < 1e-6
+            @test es < 1e-6
+        end
         # Float32 (the Born numbers of Float32), the errors of what is not supported
         dt = simulate(addfield(mesh, base); kw..., sources=psv, tmax=0.1, verbose=false).t[2]
         _, δ32 = born(addfield(mesh, base), addfield(mesh, δ); kw..., sources=psv, dt, T=Float32)
@@ -2225,7 +2370,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         _, g32, _ = misfit_gradient(m, obs; kw..., T=Float32)
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
     end
-    cvpart(4) && @testset "staggered SBP 2/1: misfit gradients at small amplitudes (Float32: the scaled adjoint)" begin
+    cvpart(5) && @testset "staggered SBP 2/1: misfit gradients at small amplitudes (Float32: the scaled adjoint)" begin
         # The gradient is quadratic in the amplitude of the sources. The adjoint runs with the residuals and the forward field
         # scaled by powers of two (exact), so that Float32 keeps this to rounding also where the products of both would be
         # subnormal numbers (GPUs flush them to zero; the CPU loses digits): 3D TTI with Q and a TeleseismicWave of the

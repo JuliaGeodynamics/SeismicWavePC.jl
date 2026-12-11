@@ -11,8 +11,8 @@ function ss_hmean(a::Tan, b::Tan, wa, wb)
     (a.v <= 0 || b.v <= 0) && return Tan(h, zero(h))
     return Tan(h, (wa * a.d / a.v^2 + wb * b.d / b.v^2) * h^2 / (wa + wb))
 end
-"Σ |v|² of the values (the time step of a Born simulation: the same as that of the simulation)."
-ss_sum2(V::AbstractArray{<:Tan}) = sum(abs2, value.(V))
+"Σ |v|² of the values (the time step of a Born simulation: the same as that of the simulation; the guard of the PML, no copy)."
+ss_sum2(V::AbstractArray{<:Tan}) = sum(x -> abs2(value(x)), V)
 
 """
 The combinations that Born modelling and misfit gradients of the staggered SBP solvers do not support (yet): several MPI
@@ -594,6 +594,8 @@ backwards (see above), the gradient with respect to the model fields and the sou
 """
 function drive_ssbp(d::CurvilinearGradient, model; kw...)
     ss_driver_checks("misfit gradients"; kw...)
+    kw[:absorber] in (:pml, :mpml) &&
+        error("sbp = :staggered: misfit gradients with absorber = :$(kw[:absorber]) are not supported (the adjoint of the PML memory variables); use absorber = :cerjan or :impedance")
     ss_tilt_note(model, "the tilt gradient")
     P = ssbp_setup(model; kw..., tilted=true, snapshot_every=0, adjoint=true)       # (no frames: the forward run is done twice)
     O = P.ops

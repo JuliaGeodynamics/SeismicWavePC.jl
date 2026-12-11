@@ -58,7 +58,27 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
 - **Energy form.** σ̇ = C 𝔅 v and M v̇ = −𝔅ᵀ W σ, where 𝔅 is the strain operator, W holds the cell volumes and the dual
   volumes of the other points, and M = ρ × the dual volumes of the velocity points. The semi-discrete energy is conserved
   on any mesh and for any material. The free surface is natural (no SAT term). The sides and the bottom absorb with an
-  impedance condition (`absorber = :impedance`, optionally `:cerjan`).
+  impedance condition (`absorber = :impedance`, optionally `:cerjan`, or a PML, below).
+- **PML (experimental).** `absorber = :pml` adds a CFS-PML of `na` nodes (at least 4; default 20) at the sides and the
+  bottom, with the profiles and auxiliary differential equations of the collocated solver; `:mpml` the multiaxial PML
+  (the damping of each direction plus `mpml_ratio` (0.1) times that of the others). The stretching follows the physical
+  axes, not ξ and η: with vertical columns ∂x = ∂ξ + (∂η/∂x) ∂η is stretched as a whole with the profile of x, and
+  ∂z = (∂η/∂z) ∂η with that of z (the depth of the rows of the first column). Each strain rate and each part of −𝔅ᵀ W σ
+  keeps a memory variable in the layers only, and the stretched strain rates go through the constitutive code as they
+  are (attenuation, VTI, TTI, fluids). Outside the layers the kernels are those of the other absorbers (bit for bit the
+  same results with them), and the time step is unchanged. Born modelling works with it (the memory variables are linear
+  and the profiles do not depend on the model); misfit gradients do not (an error). In the layers the scheme is no longer
+  in energy form, so there is no proof of stability: what is known is measured. Reflections (flat model, 100 m, `na = 20`,
+  against a model 4 times as wide and deep; the maximum relative error over stations at the surface, at depth and near the
+  bottom corner; 10 s): P-SV 0.11 % (PML) and 6.4 % (M-PML, mostly at grazing incidence; 1.5 % elsewhere), against 19.8 %
+  (sponge) and 26.6 % (impedance); SH 0.27 %, 3.3 %, 9.7 % and 18.7 %. Stability (100 s in 2D, 60 s in 3D, at 100–200 m;
+  growth of the late over the early peak velocities): stable with attenuation, VTI, TTI (tilt 30–80°), topography into the
+  layers, a fluid layer reaching them, and a dipping interface; the M-PML (ratio 0.1–0.3) also with strong TTI (ε = 0.4,
+  δ = −0.2, tilt 40°) and under a soft surface layer (vs 0.35 over 3.35 km/s), where the classical PML grows
+  exponentially in P-SV (a factor 10¹⁰ in 100 s; 4·10⁵ with the strong TTI; in 3D under the soft layer too, slower; SH
+  stays stable). A guard stops an unstable run: after the last source term (also the incoming teleseismic wave) the
+  energy of the velocities cannot grow, so a kinetic energy above 100 times that at the end of the sources (checked every
+  `nt ÷ 50` steps) is an error that suggests `absorber = :cerjan`. Use the M-PML under soft surface layers.
 - **Materials.** One block: at an interface row the cells on either side take the material of their side, and the shear
   modulus at the interface nodes is the harmonic mean of both sides, weighted with the cell areas below and above (rows of
   different spacing across the interface, e.g. `dz` per layer). Fluids (vs = 0) need no special terms: oceans and also fluid pockets
@@ -83,8 +103,8 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   boundaries and the time step are unchanged. The source terms come from the solver's own kernels, run on scratch fields
   over strips of ±5 nodes around the box boundary, so the surface closures, the metric terms and the anisotropy at the box
   boundary are exactly those of the solver. Along the strips the model must be layered, elastic and solid (isotropic, VTI
-  or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance` or `:cerjan` (a sponge of
-  `na` nodes; no PML). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
+  or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance`, `:cerjan` (a sponge of
+  `na` nodes), `:pml` or `:mpml` (the box keeps 10 + `na` nodes from the sides and the bottom). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
   record the total field, outside the scattered one; within a cell of the box boundary a mix of both (a warning).
   In 2D SH σxy lies on the grid rows, and jumps at an interface row: there the incoming σxy is what the scheme holds for that
   field, the strain of the upper side times the shear modulus of the scheme at that row (the weighted harmonic mean of both
@@ -129,7 +149,7 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   rotated moduli of TTI, 1/M, the impedance; in 3D also C̄ and the shear moduli of the cross terms of TTI per component) goes back to the node fields through the transposes of the averages and the
   partial derivatives of the harmonic means and of the moduli (by tangents). Sources: forces, moment tensors, location (central
   differences of the interpolation weights, one-sided on the boundaries of the model), timing. Exact (to rounding errors, against `born`) also with the sponge. Not
-  (yet) supported: the PML, gradients and Born modelling with MPI. With a
+  (yet) supported: misfit gradients with the PML (Born modelling works with it), gradients and Born modelling with MPI. With a
   teleseismic wave the source terms on the strips (3D: regions) around the box, s_v = dt M⁻¹ r(σ_inc) after the momentum update
   and s_σ = dt 𝒞(e_inc) after the stress update (both passes), do not depend on the state: the adjoint recursion is
   unchanged, and their coefficients add ⟨λ, s_v⟩ to the gradient of 1/M (over M⁻¹) and dt ∂⟨η, 𝒞(e_inc)⟩ to that of the

@@ -143,11 +143,13 @@ end
 end
 
 "The stress update σ += dt C 𝔅 v (no tilt): σxx, σzz in the cells, σxz at the vertices (generalized Zener body if `vc !== nothing`)."
-@inline Base.@propagate_inbounds function ssbp_stress!(F, G, vc, dt, sp, i, k)
+@inline Base.@propagate_inbounds ssbp_stress!(F, G, vc, dt, sp, i, k) = ssbp_stress_pml!(F, G, vc, dt, sp, nothing, i, k)
+"The same with the strain rates stretched in a region `L` of the PML (curvilinear_staggered_pml.jl; `nothing`: not)."
+@inline Base.@propagate_inbounds function ssbp_stress_pml!(F, G, vc, dt, sp, L, i, k)
     nx, nz = size(F.Sxz)
     if i < nx && k < nz
         I = CartesianIndex(i, k)
-        exx, ezz = ss_normal_strain(F, G, i, k)
+        exx, ezz = ss_normal_strain(F, G, L, i, k)
         P, S = ss_vti2(G.wx[I], G.wz[I], G.s13[I], zero(exx), exx, ezz, zero(exx))
         tp, ts = orzero(G.tp, I), orzero(G.ts, I)
         g = ss_sponge(sp, 1, i, k)
@@ -155,24 +157,26 @@ end
         F.Szz[I] = (F.Szz[I] + ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt) * g
     end
     I = CartesianIndex(i, k)
-    exz = ss_shear_strain(F, G, i, k)
+    exz = ss_shear_strain(F, G, L, i, k)
     F.Sxz[I] = (F.Sxz[I] + ss_rate(memory(F, Val(:R12)), I, false, G.muv[I] * exz, false, orzero(G.tsv, I), vc, dt) * dt) * ss_sponge(sp, 2, i, k)
     return nothing
 end
 
 # TTI: the shear strain rates (vertices), then the cells (normal strain rates, normal stresses, cross terms), then the vertices (σxz)
 "TTI: the shear strain rate exz of the vertices into `Exz` (the cells compute their normal strain rates themselves)."
-@inline Base.@propagate_inbounds function ssbp_strain!(F, G, i, k)
-    F.Exz[i, k] = ss_shear_strain(F, G, i, k)
+@inline Base.@propagate_inbounds ssbp_strain!(F, G, i, k) = ssbp_strain_pml!(F, G, nothing, i, k)
+@inline Base.@propagate_inbounds function ssbp_strain_pml!(F, G, L, i, k)
+    F.Exz[i, k] = ss_shear_strain(F, G, L, i, k)
     return nothing
 end
 "TTI, cells: the normal stresses with the rotated stiffness of the full strain (ε_n, Πγ), and the cross terms of σxz × J/4."
-@inline Base.@propagate_inbounds function ssbp_tti_cells!(F, G, vc, dt, sp, i, k)
+@inline Base.@propagate_inbounds ssbp_tti_cells!(F, G, vc, dt, sp, i, k) = ssbp_tti_cells_pml!(F, G, vc, dt, sp, nothing, i, k)
+@inline Base.@propagate_inbounds function ssbp_tti_cells_pml!(F, G, vc, dt, sp, L, i, k)
     (; Exz) = F
     I = CartesianIndex(i, k)
     γ = (Exz[i, k] + Exz[i+1, k] + Exz[i, k+1] + Exz[i+1, k+1]) / 4
     sn, cs = sincos(G.tilt[I])
-    exx, ezz = ss_normal_strain(F, G, i, k)
+    exx, ezz = ss_normal_strain(F, G, L, i, k)
     P, S = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], exx, ezz, γ)
     tp, ts = orzero(G.tp, I), orzero(G.ts, I)
     g = ss_sponge(sp, 1, i, k)
@@ -228,21 +232,36 @@ sponge, a factor `true` that leaves the values as they are).
 @inline ss_sponge(::Nothing, c, i, k) = true
 
 "The momentum update M v̇ = -𝔅ᵀ W σ, with the impedance damping `a` implicit (trapezoidal); `damp = false`: none (power iteration)."
-@inline Base.@propagate_inbounds function ssbp_momentum!(F, G, dt, damp, sp, i, k)
-    (; Vx, Vz, Sxx, Sxz, Qx, Qz) = F
+@inline Base.@propagate_inbounds ssbp_momentum!(F, G, dt, damp, sp, i, k) = ssbp_momentum_pml!(F, G, dt, damp, sp, nothing, i, k)
+"The same with the x and z parts of -𝔅ᵀ W σ stretched in a region `L` of the PML (`nothing`: not)."
+@inline Base.@propagate_inbounds function ssbp_momentum_pml!(F, G, dt, damp, sp, L, i, k)
+    (; Vx, Vz, Qx) = F
     nx, nz = size(Qx)
     T = eltype(Vx)
     if k < nz
-        r = -(ss_dcvT(a -> @inbounds(G.AWc[a, k] * Sxx[a, k]), i, nx, T) + ss_dvcT(b -> @inbounds(Qx[i, b]), k, nz, T))
+        r = ss_rx(F, G, L, i, k, T)
         b = damp ? ss_edge(G.ax, i, k, nx) * dt / 2 : zero(T)
         Vx[i, k] = ((1 - b) * Vx[i, k] + dt * G.iMx[i, k] * r) / (1 + b) * ss_sponge(sp, 1, i, k)
     end
     if i < nx
-        r = -(ss_dvcT(a -> @inbounds(G.AWv[a, k] * Sxz[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(Qz[i, b]), k, nz, T))
+        r = ss_rz(F, G, L, i, k, T)
         b = damp ? ss_edge(G.az, i, k, nx - 1) * dt / 2 : zero(T)
         Vz[i, k] = ((1 - b) * Vz[i, k] + dt * G.iMz[i, k] * r) / (1 + b) * ss_sponge(sp, 2, i, k)
     end
     return nothing
+end
+
+"-𝔅ᵀ W σ at the vx point (i, k) (`L`: a region of the PML, curvilinear_staggered_pml.jl)."
+@inline Base.@propagate_inbounds function ss_rx(F, G, ::Nothing, i, k, ::Type{T}) where {T}
+    (; Sxx, Qx) = F
+    nx, nz = size(Qx)
+    return -(ss_dcvT(a -> @inbounds(G.AWc[a, k] * Sxx[a, k]), i, nx, T) + ss_dvcT(b -> @inbounds(Qx[i, b]), k, nz, T))
+end
+"-𝔅ᵀ W σ at the vz point (i, k)."
+@inline Base.@propagate_inbounds function ss_rz(F, G, ::Nothing, i, k, ::Type{T}) where {T}
+    (; Sxz, Qz) = F
+    nx, nz = size(F.Qx)
+    return -(ss_dvcT(a -> @inbounds(G.AWv[a, k] * Sxz[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(Qz[i, b]), k, nz, T))
 end
 
 """
@@ -615,7 +634,8 @@ end
 2D (P-SV or SH) or 3D (`dims = 3`) on a deformed `CartData` (or `DistributedModel`) with the staggered SBP
 2/1 operators: called by [`simulate_curvilinear`](@ref) and `simulate_curvilinear3d` for `sbp = :staggered` (see the top of
 curvilinear_staggered.jl). The mesh: vertical columns, x (and y) and z increasing with the indices (any spacing; a uniform
-one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:cerjan`, `:none`; attenuation; VTI and
+one from `curvilinear_mesh(...; sbp = :staggered)`). Absorbers `:impedance`, `:cerjan`, `:pml` and `:mpml` (experimental,
+see curvilinear_staggered_pml.jl), `:none`; attenuation; VTI and
 TTI anisotropy (fields `epsilon`, `delta`, `gamma`, `tilt`, 3D `azimuth`); force and moment-tensor sources, and a
 `TeleseismicWave` (2D P-SV `:p` or `:sv`, 2D SH `:sh`, 3D any; see curvilinear_staggered_teleseismic.jl); stations; the wavefield, snapshots
 (`snapshot_every`, `callback`), snapshot planes (`snapshots`) and checkpoints (`checkpoint`, `checkpoint_every`, `restart`).
@@ -635,13 +655,15 @@ end
 function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, nproc=1, dt, nt, tmax, sources, stations, stf, tbeg,
                     absorber, na, fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback,
                     snapshots, checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump, δm=nothing,
-                    tilted=false, adjoint=false) where {FT}
+                    tilted=false, adjoint=false, mpml_ratio=0.1) where {FT}
     srcs = sources isa AbstractVector ? sources : [sources]
     all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("sbp = :staggered: one TeleseismicWave at a time")
+    fcut = maximum(s -> 1 / s.trise, srcs)              # (the PML: the highest source frequency, as the collocated solver)
     srcs = filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
+    absorber === :mpml && !(0 <= mpml_ratio <= 1) && error("mpml_ratio must be between 0 and 1, got $mpml_ratio")
     wall = time()
     # MPI: subdomains in x (and y), `ss_part`
     par = cv_mpi(nproc, dims - 1)
@@ -657,6 +679,10 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     nt = something(nt, tmax === nothing ? nothing : round(Int, tmax / Δt))
     nt === nothing && error("give the duration tmax (or nt, with dt)")
     dtT = FT(Δt)
+    # PML (curvilinear_staggered_pml.jl): the updates on its regions, with its memory variables (the time step above and the
+    # source terms of a teleseismic wave take the operators without it)
+    pml = absorber in (:pml, :mpml) ? ssbp_pml(O, na, absorber === :mpml ? mpml_ratio : 0.0, fcut, dtT) : nothing
+    mom!, str! = pml === nothing ? (momentum!, stress!) : O.ranges(pml.R)
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
     # (gradients, 3D: the scratch fields on the whole grid, `scratch = :full`, which the adjoint of the source terms takes)
     tfk = N == 3 ? (; scratch=adjoint ? :full : :strips) : (;)
@@ -743,6 +769,9 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     amp_m(n) = (s = moments[n]; amp_row(source_stf(s, stf), 1, Δt, 1, tbeg, 0.5, Δt, s.t0, s.trise))
     Wf, Wm = source_window(amp_f, length(forces), nt, O.dev, FT, backend), source_window(amp_m, length(moments), nt, O.dev, FT, backend)
     FS, MS = merge(ft, (; s=Wf.s)), merge(mt, (; s=Wm.s))
+    # (the guard of the PML, `ss_pml_guard`: the end of the source terms)
+    pmlg = pml === nothing ? nothing :
+           (; absorber, E=Ref(0.0), frozen=Ref(false), tact=ss_sources_end(amp_f, length(forces), amp_m, length(moments), nt, tbeg, Δt, TS))
     # stations (surface stations exactly on the top row): the tables of the velocities, stresses and recording moduli. MPI: a
     # station is recorded by the owner of the node below its position (its points: within one node of the own ones)
     ownst = [n for (n, s) in enumerate(stations) if ownr === nothing || within(horizontal(s), 0)]
@@ -785,12 +814,14 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
                 par === nothing ? "" : " on $(join(par.dims, " × ")) processes", nt, Δt,
                 O.attenuation ? ", attenuation" : "", O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
                 absorber === :none ? "" :
-                absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom",
+                absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" :
+                absorber in (:pml, :mpml) ? ", absorbing sides and bottom ($(absorber === :mpml ? "M-PML, ratio $mpml_ratio" : "PML") of $na nodes)" :
+                ", absorbing sides and bottom",
                 TS === nothing ? "" : ", teleseismic wave in the box of columns $(TS.info.i1)–$(TS.info.i2)" *
                                       (N == 3 ? " × $(TS.info.j1)–$(TS.info.j2)" : "") * ", rows ≥ $(TS.info.kB)")
     end
     ckmeta = (; dt=Δt, tbeg=Float64(tbeg))
-    pstate = planes === nothing ? () : Tuple(Iterators.flatten((p.U, p.PK) for p in planes.list))
+    pstate = (planes === nothing ? () : Tuple(Iterators.flatten((p.U, p.PK) for p in planes.list)))..., (pml === nothing ? () : pml.state)...
     # (MPI: a checkpoint file per process)
     ckname = par === nothing || checkpoint === nothing ? checkpoint : "$(checkpoint)_rank$me"
     # (MPI: a missing or unreadable file of one process raises the error on all, and their steps must agree)
@@ -798,7 +829,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     restart && ss_same_step(par, it0)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
     # (MPI: a process without source terms of the teleseismic wave, `active`, skips them)
-    return (; backend, momentum! = momentum!, stress! = stress!, vel, str, TS=TS === nothing || !TS.active ? nothing : TS, tfs_m!,
+    return (; backend, momentum! = mom!, stress! = str!, pml=pmlg, every=max(1, nt ÷ (pml === nothing ? 10 : 50)), vel, str, TS=TS === nothing || !TS.active ? nothing : TS, tfs_m!,
             tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
             record_every, snapshot_every, snapshot_dir, callback, movie, WF, planes, ckp, state, ckmeta, checkpoint_every, verbose, wall,
@@ -837,7 +868,7 @@ function ssbp_steps!(P, its)
         P.planes === nothing || ssbp_planes!(P.planes, P, n)
         P.snapshot_every > 0 && n % P.snapshot_every == 0 && (P.planes === nothing || P.callback !== nothing) && ssbp_frame(P, n)
         ssbp_save(P.ckp, P.state, it, P.nt, P.checkpoint_every, backend, P.ckmeta)
-        (P.verbose || P.par !== nothing) && (it % max(1, P.nt ÷ 10) == 0 || it == P.nt) && ssbp_progress(P, it)
+        (P.verbose || P.par !== nothing || P.pml !== nothing) && (it % P.every == 0 || it == P.nt) && ssbp_progress(P, it)
     end
     return nothing
 end
@@ -858,8 +889,11 @@ function ssbp_frame(P, n)
 end
 function ssbp_progress(P, it)
     vmax = cv_max(P.par, Float64(value(maximum(V -> maximum(abs, ss_owned(V, P.ownr)), P.vel))))    # (MPI: all processes take part)
-    isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it")
-    P.verbose && @printf("  step %6d/%d  t = %8.4f s  max|v| = %.3e m/s\n", it, P.nt, P.tbeg + it * P.dt, vmax)
+    isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it" *
+                            (P.pml === nothing ? "" : " (the PML, absorber = :$(P.pml.absorber), is experimental: use absorber = :cerjan)"))
+    P.pml === nothing || ss_pml_guard(P.pml, P, it)
+    P.verbose && (it % max(1, P.nt ÷ 10) == 0 || it == P.nt) &&
+        @printf("  step %6d/%d  t = %8.4f s  max|v| = %.3e m/s\n", it, P.nt, P.tbeg + it * P.dt, vmax)
     return nothing
 end
 "The seismograms (and the wavefield) at the end of the time steps."
@@ -1012,7 +1046,7 @@ kernels, `momentum!(dt, damp)` (v += dt M⁻¹(-𝔅ᵀ W σ)), `stress!(vc, dt)
 """
 function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
-    absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
+    ss_absorber_check(absorber)
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
     S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm, tilted)
@@ -1083,6 +1117,9 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     own = part.own                                                        # (MPI: the stages on the own nodes ± their level)
     momentum!(dtT, damp, sp=nothing) = ssbp_momentum_on!(backend, F, G, dtT, damp, nd, own, sp)
     stress!(vc, dtT, sp=nothing) = ssbp_stress_on!(backend, F, G, vc, dtT, nd, own, sp)
+    # (the updates on other launch ranges `R`: the PML, `ssbp_pml`, with its memory variables per part)
+    ranges(R) = ((dtT, damp, sp=nothing) -> ssbp_momentum_on!(backend, F, G, dtT, damp, nd, R, sp),
+                 (vc, dtT, sp=nothing) -> ssbp_stress_on!(backend, F, G, vc, dtT, nd, R, sp))
     tc, tv = (true, true), (false, false)
     # (snapshot planes, `:ps`: the divergence in the cells, the rotation at the vertices)
     divrot = (; k=(tc, tv), on! = ssbp_divrot_on!, G=G.metric)
@@ -1090,10 +1127,15 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
               snames=(:xx, :zz, :xz), ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
     # (`host`: what the gradients need of the setup, `ssbp_coefficients_adjoint`)
-    return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, iMx, iMz, Jc, Wv,
+    return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, ranges,
+                          pmlmem=(s=(:exx, :ezz, :gx, :gz), m=(:vxx, :vxz, :vzx, :vzz)), iMx, iMz, Jc, Wv,
                           host=(; S2, Wx, Wz, absorber),
                           nd, divrot, nodemed, dev, loc, z), ss_layout(part))
 end
+
+"The absorbers of the staggered SBP solvers."
+ss_absorber_check(absorber) = absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||
+    error("sbp = :staggered: absorber = :impedance, :pml, :mpml (PML, experimental), :cerjan (with a sponge) or :none")
 
 "The fields of the operators from the part `p` of this process (`ss_part`): MPI, offsets, global sizes, own nodes and ranges."
 ss_layout(p) = (; p.par, p.off, p.gsz, p.ownr, p.own)

@@ -875,8 +875,8 @@ cv_max(par, x) = par === nothing ? x : MPI.Allreduce(x, max, par.comm)
 2D P-SV or SH (`wave`) on a deformed (terrain-following) `CartData` (see [`curvilinear_mesh`](@ref)); called by `simulate` for such a
 model. Keywords as in `simulate`, and: `dt = nothing` (from the spectral radius of the operator: 90 % of the leapfrog
 limit), `tmax` (duration) instead of `nt`, `absorber = :impedance` (or `:pml`: also a PML of `na = 20` nodes at the sides
-and the bottom, `:mpml`: the multiaxial PML with `mpml_ratio = 0.1`, `:cerjan`: a sponge of `na` nodes, or `:none`: free
-sides and bottom), `sbp = :collocated` (the upwind SBP operators of order 7 with SAT terms) or `:staggered` (staggered SBP 2/1
+and the bottom, `:mpml`: the multiaxial PML with `mpml_ratio = 0.1` (with `sbp = :staggered` both experimental: an
+instability stops the run with an error), `:cerjan`: a sponge of `na` nodes, or `:none`: free sides and bottom), `sbp = :collocated` (the upwind SBP operators of order 7 with SAT terms) or `:staggered` (staggered SBP 2/1
 operators in energy form, as MechanicsSBP: P-SV and SH in 2D, and 3D, each also with a `TeleseismicWave`; checkpoints; MPI; see curvilinear_staggered.jl), `jump = 0.05` (relative jump of vp or vs that makes a grid row an interface, see `find_blocks`),
 `nproc` MPI processes along x (2D) or `(npx, npy)` (3D): start julia with `mpiexec`; the columns are not split.
 """
@@ -890,7 +890,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     sbp in (:collocated, :staggered) || error("curvilinear grids: sbp = :collocated or :staggered, got :$sbp")
     if sbp === :staggered
         return simulate_ssbp(model; dims=2, wave, nproc, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
-                             density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump, driver)
+                             density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump, driver, mpml_ratio)
     end
     wave in (:psv, :sh) || error("curvilinear grids: wave = :psv or :sh")
     sh = wave === :sh                                         # SH: vy (V1), σxy (S1), σyz (S2)

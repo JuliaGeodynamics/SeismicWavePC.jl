@@ -50,7 +50,8 @@ gradients for full-waveform inversion. It started as a Julia port of [OpenSWPC](
   attenuation, VTI and TTI anisotropy, point sources, teleseismic waves (all types, injected along a box), stations,
   wavefield snapshots, snapshot planes (netCDF) and checkpoints, on CPUs and GPUs, and MPI (bit for bit as one
   process with the same `dt`; GPUs with MPI not yet tested), Born modelling and misfit gradients (one process; also
-  with teleseismic waves). Not yet: the PML (absorbing impedance boundaries or a sponge instead).
+  with teleseismic waves). Absorbing impedance boundaries, a sponge, or an experimental PML / M-PML (`absorber = :pml`,
+  `:mpml`: 0.1–0.3 % reflections against 10–20 % of the sponge; unstable cases stop with an error; no misfit gradients).
 - **Fast everywhere:** Julia threads (faster than OpenSWPC), GPUs from NVIDIA, AMD and Apple, and MPI for several GPUs or nodes.
 - **Any GMG model:** geology tools, geographic data, thermal models
   ([MagmaThermoKinematics.jl](https://github.com/boriskaus/MagmaThermoKinematics.jl)), phase diagrams

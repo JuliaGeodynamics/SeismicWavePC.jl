@@ -239,8 +239,8 @@ wavefield_allocated(W) = (SeismicWavePC.ssbp_wavefield!(W); @allocated SeismicWa
 end
 
 # The time steps of the staggered SBP solver (`ssbp_steps!`, behind the function barrier of `ssbp_setup`) allocate nothing:
-# sources, stations, sponge, teleseismic wave (P-SV, SH, 3D), frames to a callback (models of < 4096 nodes: one task per loop, no threads
-# to start), and JET finds no runtime dispatch in them
+# sources, stations, sponge, PML (with its guard), teleseismic wave (P-SV, SH, 3D), frames to a callback (models of < 4096
+# nodes: one task per loop, no threads to start), and JET finds no runtime dispatch in them
 ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
 adjoint_step_allocated(A, F, E, H, H2, Y, dt) = @allocated (A.strains!(E, F); A.grad!(H, H2, E, dt); A.cst!(Y, H, H2))
 divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.nd)
@@ -398,6 +398,10 @@ end
              "Q" => (med(hill; q=true), (; sources=pts, stations=st)),
              "TTI Q" => (med(hill; q=true, tti=true), (; sources=pts, stations=st)),
              "cerjan" => (med(hill), (; sources=pts, stations=st, absorber=:cerjan, na=8)),
+             # (the PML: its layers as regions of the kernels, its guard every nt ÷ 50 steps)
+             "PML TTI Q" => (med(hill; q=true, tti=true), (; sources=pts, stations=st, absorber=:pml, na=6)),
+             "M-PML SH TTI Q" => (med(hill; q=true, tti=true), (; sources=sh, stations=st, wave=:sh, absorber=:mpml, na=6)),
+             "M-PML 3D Q" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3, absorber=:mpml, na=4)),
              "wave" => (med(flat), (; sources=wave, stations=st)),
              "wave TTI Q body" => (med(flat; q=true, tti=true, body=true), (; sources=wave, stations=st)),
              "SH TTI Q" => (med(hill; q=true, tti=true), (; sources=sh, stations=st, wave=:sh)),
@@ -435,6 +439,7 @@ end
     nb = (; snapshot_every=0, callback=nothing, T=SW.Tan{Float32})
     for (name, (m, k)) in ("Born TTI Q" => (med(hill; q=true, tti=true), (; sources=pts, stations=st)),
                            "Born SH TTI Q" => (med(hill; q=true, tti=true), (; sources=sh, stations=st, wave=:sh)),
+                           "Born PML TTI Q" => (med(hill; q=true, tti=true), (; sources=pts, stations=st, absorber=:pml, na=6)),
                            "Born 3D Q" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3)))
         P = SW.ssbp_setup(m; base..., k..., nb..., δm=δof(m), tilted=true)
         SW.ssbp_steps!(P, 1:5)

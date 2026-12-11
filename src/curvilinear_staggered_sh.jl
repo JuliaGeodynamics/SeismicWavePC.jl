@@ -16,23 +16,26 @@ end
 @inline Base.@propagate_inbounds sssh_eyz(F, G, i, k) = G.Cyz[i, k] * ss_gz(F.Vy, i, k)
 
 "The SH stress update (no tilt): σxy with C66, σyz with C44 (generalized Zener body if `vc !== nothing`)."
-@inline Base.@propagate_inbounds function sssh_stress!(F, G, vc, dt, i, k)
+@inline Base.@propagate_inbounds sssh_stress!(F, G, vc, dt, i, k) = sssh_stress_pml!(F, G, vc, dt, nothing, i, k)
+"The same with the strain rates stretched in a region `L` of the PML (curvilinear_staggered_pml.jl; `nothing`: not)."
+@inline Base.@propagate_inbounds function sssh_stress_pml!(F, G, vc, dt, L, i, k)
     nx, nz = size(F.Vy)
     I = CartesianIndex(i, k)
     if i < nx
-        F.Sxy[I] += ss_rate(memory(F, Val(:R12)), I, false, G.m66[I] * sssh_exy(F, G, i, k), false, orzero(G.tsxy, I), vc, dt) * dt
+        F.Sxy[I] += ss_rate(memory(F, Val(:R12)), I, false, G.m66[I] * sssh_exy(F, G, L, i, k), false, orzero(G.tsxy, I), vc, dt) * dt
     end
     if k < nz
-        F.Syz[I] += ss_rate(memory(F, Val(:R23)), I, false, G.m44[I] * sssh_eyz(F, G, i, k), false, orzero(G.tsyz, I), vc, dt) * dt
+        F.Syz[I] += ss_rate(memory(F, Val(:R23)), I, false, G.m44[I] * sssh_eyz(F, G, L, i, k), false, orzero(G.tsyz, I), vc, dt) * dt
     end
     return nothing
 end
 
 "TTI: the strain rates exy, eyz into `Exy`, `Eyz`."
-@inline Base.@propagate_inbounds function sssh_strain!(F, G, i, k)
+@inline Base.@propagate_inbounds sssh_strain!(F, G, i, k) = sssh_strain_pml!(F, G, nothing, i, k)
+@inline Base.@propagate_inbounds function sssh_strain_pml!(F, G, L, i, k)
     nx, nz = size(F.Vy)
-    i < nx && (F.Exy[i, k] = sssh_exy(F, G, i, k))
-    k < nz && (F.Eyz[i, k] = sssh_eyz(F, G, i, k))
+    i < nx && (F.Exy[i, k] = sssh_exy(F, G, L, i, k))
+    k < nz && (F.Eyz[i, k] = sssh_eyz(F, G, L, i, k))
     return nothing
 end
 "TTI, cells: the rotated stiffness of the averaged strains; the cross terms (all but the diagonal) × J/2."
@@ -87,10 +90,12 @@ end
     return nothing
 end
 "The momentum update M v̇y = -𝔅ᵀ W σ with the impedance damping implicit (trapezoidal); `damp = false`: none."
-@inline Base.@propagate_inbounds function sssh_momentum!(F, G, dt, damp, i, k)
+@inline Base.@propagate_inbounds sssh_momentum!(F, G, dt, damp, i, k) = sssh_momentum_pml!(F, G, dt, damp, nothing, i, k)
+"The same with the x and z parts of -𝔅ᵀ W σ stretched in a region `L` of the PML (`nothing`: not)."
+@inline Base.@propagate_inbounds function sssh_momentum_pml!(F, G, dt, damp, L, i, k)
     nx, nz = size(F.Vy)
     T = eltype(F.Vy)
-    r = -(ss_dcvT(a -> @inbounds(G.AWxy[a, k] * F.Sxy[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(F.Qy[i, b]), k, nz, T))
+    r = ss_ry(F, G, L, i, k, T)
     b = damp ? ss_edge(G.ay, i, k, nx) * dt / 2 : zero(T)
     F.Vy[i, k] = ((1 - b) * F.Vy[i, k] + dt * G.iMy[i, k] * r) / (1 + b)
     return nothing
@@ -121,7 +126,7 @@ The staggered SBP 2/1 discretisation of 2D SH on a curvilinear model (`simulate_
 """
 function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
                            density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
-    absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
+    ss_absorber_check(absorber)
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
     S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm, tilted)
@@ -204,12 +209,14 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     own = part.own
     momentum!(dtT, damp, sp=nothing) = sssh_momentum_on!(backend, F, G, dtT, damp, nd, own)
     stress!(vc, dtT, sp=nothing) = sssh_stress_on!(backend, F, G, vc, dtT, nd, own)
+    ranges(R) = ((dtT, damp, sp=nothing) -> sssh_momentum_on!(backend, F, G, dtT, damp, nd, R),
+                 (vc, dtT, sp=nothing) -> sssh_stress_on!(backend, F, G, vc, dtT, nd, R))
     tyz, txy = (false, true), (true, false)
     return merge((; N=2, gax=(gxg,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
             ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
             host=(; S2, Wxy, Wyz, absorber),
-            momentum!, stress!, iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, xymean), ss_layout(part))
+            momentum!, stress!, ranges, pmlmem=(s=(:exy, :eyz), m=(:vyx, :vyz)), iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, xymean), ss_layout(part))
 end
 
 # (on the whole grid, `R = nothing`, or on the ranges `R` of `ssbp_launch!`: the source terms of a teleseismic wave)

@@ -30,8 +30,7 @@ box, for simulations only). The box must keep 4 cells from the absorbing layers.
 the nodes inside it (and the mesh row nearest to its bottom); the topography must be flat along its sides, and its bottom
 5 nodes away from block interfaces. With `sbp = :staggered` (2D P-SV: `:p` or `:sv`; 2D SH: `:sh`; 3D: `:p`, `:sv` or `:sh`) the model
 must be layered, elastic and solid on strips of ±5 nodes around the box boundary (inside the box anything goes: topography,
-TTI, fluid pockets), the box must keep 10 nodes (`:cerjan`: 10 + `na`) from the sides and the bottom, and absorbs with
-`:impedance` or `:cerjan` (no PML).
+TTI, fluid pockets), the box must keep 10 nodes (`:cerjan`, `:pml`, `:mpml`: 10 + `na`) from the sides and the bottom.
 
 Stations inside the box record the total field, those outside only the scattered field; a station within about a cell of the
 box boundary mixes both (`sbp = :staggered` warns).

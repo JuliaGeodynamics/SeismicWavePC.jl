@@ -89,37 +89,40 @@ end
 end
 
 "The stress update σ += dt C 𝔅 v (no tilt): normal stresses in the cells, the shear stresses on the edges (C55, C55, C66)."
-@inline Base.@propagate_inbounds function ssbp3_stress!(F, G, vc, dt, i, j, k)
+@inline Base.@propagate_inbounds ssbp3_stress!(F, G, vc, dt, i, j, k) = ssbp3_stress_pml!(F, G, vc, dt, nothing, i, j, k)
+"The same with the strain rates stretched in a region `L` of the PML (curvilinear_staggered_pml.jl; `nothing`: not)."
+@inline Base.@propagate_inbounds function ssbp3_stress_pml!(F, G, vc, dt, L, i, j, k)
     nx, ny, nz = size(F.Sxy, 1), size(F.Sxy, 2), size(F.Sxz, 3)
     I = CartesianIndex(i, j, k)
     if i < nx && j < ny && k < nz
-        exx, eyy, ezz = ss3_normal_strain(F, G, i, j, k)
+        exx, eyy, ezz = ss3_normal_strain(F, G, L, i, j, k)
         z = zero(exx)
         P, S = ss_vti3(G.wx[I], G.wz[I], G.s13[I], z, G.mu66[I], (exx, eyy, ezz, z, z, z))
         ss3_normal!(F, G, I, P, S, vc, dt)
     end
     if i < nx
-        F.Syz[I] += ss_rate(memory(F, Val(:R23)), I, false, G.mux[I] * ss3_eyz(F, G, i, j, k), false, orzero(G.tsx, I), vc, dt) * dt
+        F.Syz[I] += ss_rate(memory(F, Val(:R23)), I, false, G.mux[I] * ss3_eyz(F, G, L, i, j, k), false, orzero(G.tsx, I), vc, dt) * dt
     end
     if j < ny
-        F.Sxz[I] += ss_rate(memory(F, Val(:R13)), I, false, G.muy[I] * ss3_exz(F, G, i, j, k), false, orzero(G.tsy, I), vc, dt) * dt
+        F.Sxz[I] += ss_rate(memory(F, Val(:R13)), I, false, G.muy[I] * ss3_exz(F, G, L, i, j, k), false, orzero(G.tsy, I), vc, dt) * dt
     end
     if k < nz
-        F.Sxy[I] += ss_rate(memory(F, Val(:R12)), I, false, G.muz[I] * ss3_exy(F, G, i, j, k), false, orzero(G.tsz, I), vc, dt) * dt
+        F.Sxy[I] += ss_rate(memory(F, Val(:R12)), I, false, G.muz[I] * ss3_exy(F, G, L, i, j, k), false, orzero(G.tsz, I), vc, dt) * dt
     end
     return nothing
 end
 
 # TTI: the strain rates, then the cells (normal stresses, cross terms), then the edges
 "TTI: the strain rates into `Exx`, `Eyy`, `Ezz` (cells), `Eyz`, `Exz`, `Exy` (edges)."
-@inline Base.@propagate_inbounds function ssbp3_strain!(F, G, i, j, k)
+@inline Base.@propagate_inbounds ssbp3_strain!(F, G, i, j, k) = ssbp3_strain_pml!(F, G, nothing, i, j, k)
+@inline Base.@propagate_inbounds function ssbp3_strain_pml!(F, G, L, i, j, k)
     nx, ny, nz = size(F.Sxy, 1), size(F.Sxy, 2), size(F.Sxz, 3)
     if i < nx && j < ny && k < nz
-        F.Exx[i, j, k], F.Eyy[i, j, k], F.Ezz[i, j, k] = ss3_normal_strain(F, G, i, j, k)
+        F.Exx[i, j, k], F.Eyy[i, j, k], F.Ezz[i, j, k] = ss3_normal_strain(F, G, L, i, j, k)
     end
-    i < nx && (F.Eyz[i, j, k] = ss3_eyz(F, G, i, j, k))
-    j < ny && (F.Exz[i, j, k] = ss3_exz(F, G, i, j, k))
-    k < nz && (F.Exy[i, j, k] = ss3_exy(F, G, i, j, k))
+    i < nx && (F.Eyz[i, j, k] = ss3_eyz(F, G, L, i, j, k))
+    j < ny && (F.Exz[i, j, k] = ss3_exz(F, G, L, i, j, k))
+    k < nz && (F.Exy[i, j, k] = ss3_exy(F, G, L, i, j, k))
     return nothing
 end
 "TTI, cells: the normal stresses with the rotated stiffness of the full strain, and the cross terms of the shear stresses × J/4."
@@ -210,30 +213,48 @@ end
 end
 
 "The momentum update M v̇ = -𝔅ᵀ W σ with the impedance damping implicit (trapezoidal); `damp = false`: none."
-@inline Base.@propagate_inbounds function ssbp3_momentum!(F, G, dt, damp, i, j, k)
-    (; Vx, Vy, Vz, Sxx, Syy, Syz, Sxz, Sxy, Qx, Qy, Qz) = F
+@inline Base.@propagate_inbounds ssbp3_momentum!(F, G, dt, damp, i, j, k) = ssbp3_momentum_pml!(F, G, dt, damp, nothing, i, j, k)
+"The same with the x, y and z parts of -𝔅ᵀ W σ stretched in a region `L` of the PML (`nothing`: not)."
+@inline Base.@propagate_inbounds function ssbp3_momentum_pml!(F, G, dt, damp, L, i, j, k)
+    (; Vx, Vy, Vz, Sxy, Sxz) = F
     nx, ny, nz = size(Sxy, 1), size(Sxy, 2), size(Sxz, 3)
     T = eltype(Vx)
     I = CartesianIndex(i, j, k)
     if j < ny && k < nz
-        r = -(ss_dcvT(a -> @inbounds(G.AxWc[a, j, k] * Sxx[a, j, k]), i, nx, T) + ss_dvcT(a -> @inbounds(G.AyWz[i, a, k] * Sxy[i, a, k]), j, ny, T) +
-              ss_dvcT(b -> @inbounds(Qx[i, j, b]), k, nz, T))
+        r = ss3_rx(F, G, L, i, j, k, T)
         b = damp ? G.ax[I] * dt / 2 : zero(T)
         Vx[I] = ((1 - b) * Vx[I] + dt * G.iMx[I] * r) / (1 + b)
     end
     if i < nx && k < nz
-        r = -(ss_dcvT(a -> @inbounds(G.AyWc[i, a, k] * Syy[i, a, k]), j, ny, T) + ss_dvcT(a -> @inbounds(G.AxWz[a, j, k] * Sxy[a, j, k]), i, nx, T) +
-              ss_dvcT(b -> @inbounds(Qy[i, j, b]), k, nz, T))
+        r = ss3_ry(F, G, L, i, j, k, T)
         b = damp ? G.ay[I] * dt / 2 : zero(T)
         Vy[I] = ((1 - b) * Vy[I] + dt * G.iMy[I] * r) / (1 + b)
     end
     if i < nx && j < ny
-        r = -(ss_dvcT(a -> @inbounds(G.AxWy[a, j, k] * Sxz[a, j, k]), i, nx, T) + ss_dvcT(a -> @inbounds(G.AyWx[i, a, k] * Syz[i, a, k]), j, ny, T) +
-              ss_dcvT(b -> @inbounds(Qz[i, j, b]), k, nz, T))
+        r = ss3_rz(F, G, L, i, j, k, T)
         b = damp ? G.az[I] * dt / 2 : zero(T)
         Vz[I] = ((1 - b) * Vz[I] + dt * G.iMz[I] * r) / (1 + b)
     end
     return nothing
+end
+"-𝔅ᵀ W σ at the vx, vy, vz points (i, j, k) (`L`: a region of the PML, curvilinear_staggered_pml.jl)."
+@inline Base.@propagate_inbounds function ss3_rx(F, G, ::Nothing, i, j, k, ::Type{T}) where {T}
+    (; Sxx, Sxy, Sxz, Qx) = F
+    nx, ny, nz = size(Sxy, 1), size(Sxy, 2), size(Sxz, 3)
+    return -(ss_dcvT(a -> @inbounds(G.AxWc[a, j, k] * Sxx[a, j, k]), i, nx, T) + ss_dvcT(a -> @inbounds(G.AyWz[i, a, k] * Sxy[i, a, k]), j, ny, T) +
+             ss_dvcT(b -> @inbounds(Qx[i, j, b]), k, nz, T))
+end
+@inline Base.@propagate_inbounds function ss3_ry(F, G, ::Nothing, i, j, k, ::Type{T}) where {T}
+    (; Syy, Sxy, Sxz, Qy) = F
+    nx, ny, nz = size(Sxy, 1), size(Sxy, 2), size(Sxz, 3)
+    return -(ss_dcvT(a -> @inbounds(G.AyWc[i, a, k] * Syy[i, a, k]), j, ny, T) + ss_dvcT(a -> @inbounds(G.AxWz[a, j, k] * Sxy[a, j, k]), i, nx, T) +
+             ss_dvcT(b -> @inbounds(Qy[i, j, b]), k, nz, T))
+end
+@inline Base.@propagate_inbounds function ss3_rz(F, G, ::Nothing, i, j, k, ::Type{T}) where {T}
+    (; Syz, Sxy, Sxz, Qz) = F
+    nx, ny, nz = size(Sxy, 1), size(Sxy, 2), size(Sxz, 3)
+    return -(ss_dvcT(a -> @inbounds(G.AxWy[a, j, k] * Sxz[a, j, k]), i, nx, T) + ss_dvcT(a -> @inbounds(G.AyWx[i, a, k] * Syz[i, a, k]), j, ny, T) +
+             ss_dcvT(b -> @inbounds(Qz[i, j, b]), k, nz, T))
 end
 
 # ------------------------------------------------------------------ the operators
@@ -294,7 +315,7 @@ The staggered SBP 2/1 discretisation of a 3D curvilinear model (`simulate_ssbp`)
 """
 function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
                          density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
-    absorber in (:impedance, :cerjan, :none) || error("sbp = :staggered: absorber = :impedance, :cerjan or :none")
+    ss_absorber_check(absorber)
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
     if model isa CartData
@@ -509,10 +530,13 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     ownR = part.own
     momentum!(dtT, damp, sp=nothing) = ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, ownR)
     stress!(vc, dtT, sp=nothing) = ssbp3_stress_on!(backend, F, G, vc, dtT, nd, ownR)
+    ranges(R) = ((dtT, damp, sp=nothing) -> ssbp3_momentum_on!(backend, F, G, dtT, damp, nd, R),
+                 (vc, dtT, sp=nothing) -> ssbp3_stress_on!(backend, F, G, vc, dtT, nd, R))
     layout = (; N=3, gax=(gxg, gyg), velk=(tvx, tvy, tvz), strk=(tc, tc, tc, tx, ty, tz), fcol=(1, 2, 3), iM=(iMx, iMy, iMz),
               mcol=(1, 2, 3, 4, 5, 6), iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Jc, 1 ./ Wx, 1 ./ Wy, 1 ./ Wz), grec=(Grec.lam, Grec.mu), greck=(tc, tc),
               rec_strain=ss_strain_3d, vnames=(:x, :y, :z), snames=(:xx, :yy, :zz, :yz, :xz, :xy), ksponge=nothing)
-    return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!,
+    pmlmem = (s=(:exx, :eyy, :ezz, :eyzz, :eyzy, :exzz, :exzx, :exyy, :exyx), m=(:vxx, :vxy, :vxz, :vyx, :vyy, :vyz, :vzx, :vzy, :vzz))
+    return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!, ranges, pmlmem,
                           host=(; absorber, DN, UP, mat, dual, Jc, WVx, WVy, WVz, Wx, Wy, Wz, sz, rows, below, nodes, moduli, part, gx, gy, Zm, rng, dims),
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, divrot, nodemed, dev, loc, z), ss_layout(part))
 end

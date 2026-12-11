@@ -46,9 +46,9 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     # the box in nodes: columns with x in [xmin, xmax], the row nearest to zmin (`tf_background`)
     gnx, o = length(gax[1]), off[1]                     # (global nodes in x, the offset of the window)
     i1, i2 = something(findfirst(>=(1e3w.box[1] - 1e-6), gax[1]), gnx + 1), something(findlast(<=(1e3w.box[2] + 1e-6), gax[1]), 0)
-    margin = W + TFS_GAP + (absorber === :cerjan ? na : 0)
+    margin = W + TFS_GAP + (absorber in (:cerjan, :pml, :mpml) ? na : 0)
     (i1 > margin && i2 <= gnx - margin) ||
-        error("TeleseismicWave: the box must keep $margin nodes from the sides (sbp = :staggered: $W around its boundary, and the sponge)")
+        error("TeleseismicWave: the box must keep $margin nodes from the sides (sbp = :staggered: $W around its boundary, and the sponge or the PML)")
     i2 - i1 > 2W || error("TeleseismicWave: the box must be wider than $(2W + 1) nodes")
     columns(ix) = tfs_columns(model, ix, 1:1, 2, density_unit)
     # the background: the column at the outer edge of the left strip
@@ -120,7 +120,9 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     vk = sh ? (Sh.y,) : (Sh.x, Sh.z)
     tf_check_start(tabs, sh ? (:Vy,) : (:Vx, :Vz), reduce(vcat, [P.d[ins(P)] for P in vk]), reduce(vcat, [P.off[ins(P)] for P in vk]),
                    tbeg, dτ, peak0; par)
-    info = (; layers=bg.L, zs, kB, i1, i2, p=pv, tshift, τ0, zt=collect(zr))
+    # (the end of the incoming wave in the box and on the strips: the guard of the PML)
+    tend = tf_end(tabs, sh ? (:Vy,) : (:Vx, :Vz), reduce(vcat, [P.off for P in Sh]), dτ, peak0; par)
+    info = (; layers=bg.L, zs, kB, i1, i2, p=pv, tshift, τ0, zt=collect(zr), tend)
     # (MPI: the strips per level ℓ of the stages, `tfs_level`: their nodes within ℓ of the own ones, local indices; a process
     # without own nodes in the strips has no source terms)
     lev(l) = ownr === nothing ? (1:nx) : max(1, first(ownr[1]) - l):min(nx, last(ownr[1]) + l)
@@ -309,10 +311,10 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     # the box in nodes: columns with x in [xmin, xmax] and y in [ymin, ymax], the row nearest to zmin (`tf_background`)
     cols(g, a, b) = (something(findfirst(>=(1e3a - 1e-6), g), length(g) + 1), something(findlast(<=(1e3b + 1e-6), g), 0))
     (i1, i2), (j1, j2) = cols(gax[1], w.box[1], w.box[2]), cols(gax[2], w.box[3], w.box[4])
-    margin = W + TFS_GAP + (absorber === :cerjan ? na : 0)
+    margin = W + TFS_GAP + (absorber in (:cerjan, :pml, :mpml) ? na : 0)
     gnx, gny = length.(gax)
     (i1 > margin && i2 <= gnx - margin && j1 > margin && j2 <= gny - margin) ||
-        error("TeleseismicWave: the box must keep $margin nodes from the sides (sbp = :staggered: $W around its boundary, and the sponge)")
+        error("TeleseismicWave: the box must keep $margin nodes from the sides (sbp = :staggered: $W around its boundary, and the sponge or the PML)")
     (i2 - i1 > 2W && j2 - j1 > 2W) || error("TeleseismicWave: the box must be wider than $(2W + 1) nodes in x and y")
     # the background: the column at the outer corner of the regions
     ir, jr = i1 - W, j1 - W
@@ -369,7 +371,9 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
         push!(d0, tf_frac(zr, depth(t, il, jl, k))); push!(o0, ox[t[1]+1][il] + oy[t[2]+1][jl])
     end
     tf_check_start(tabs, (:Vx, :Vy, :Vz), d0, o0, tbeg, dτ, peak0; par)
-    info = (; layers=bg.L, zs, kB, i1, i2, j1, j2, p=pv, tshift, τ0, zt=collect(zr), R)
+    # (the end of the incoming wave on the window of this process: the guard of the PML)
+    tend = tf_end(tabs, (:Vx, :Vy, :Vz), [maximum(ox[1]) + maximum(oy[1])], dτ, peak0; par)
+    info = (; layers=bg.L, zs, kB, i1, i2, j1, j2, p=pv, tshift, τ0, zt=collect(zr), R, tend)
     # (MPI: the regions on the own nodes, local indices; none: no source terms on this process)
     Rl = Tuple((lo, hi) for (lo, hi) in ((max.(r[1] .- off, first.(own) .- off), min.(r[2] .- off, last.(own) .- off)) for r in R) if all(lo .<= hi))
     isempty(Rl) && return (; active=false, info)
@@ -517,3 +521,13 @@ tfs_level(::Union{typeof(ssbp_q!),typeof(ssbp_strain!),typeof(ssbp_tti_cells!),t
 Base.@propagate_inbounds tfs_on(f::F, Fs, args, w, I::Vararg{Int,N}) where {F,N} = f(tfs_fields(Fs, w), args..., I...)
 @inline tfs_fields(Fi::NamedTuple, w::Tuple) = map(W -> tfw_at(W, w), Fi)
 @inline tfs_fields(Fs::Tuple{S,S}, s::Integer) where {S} = s == 0 ? Fs[1] : Fs[2]
+
+"""
+The time after which the incoming wave of the tables `tabs` (the fields `names`) is below 1e-3 of its peak at all points of
+time offsets `off` (MPI: of all processes; the guard of the PML, `ss_pml_guard`).
+"""
+function tf_end(tabs, names, off, dτ, peak0; par=nothing)
+    peak = max(maximum(n -> maximum(abs, getfield(tabs, n)), names), peak0)
+    above(A) = something(findlast(j -> any(x -> abs(x) > 1e-3 * peak, view(A, j, :)), axes(A, 1)), 0)
+    return cv_max(par, maximum(off; init=-Inf) + (maximum(n -> above(getfield(tabs, n)), names) + 1) * dτ)
+end
