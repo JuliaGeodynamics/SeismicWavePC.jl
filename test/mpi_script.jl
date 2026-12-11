@@ -511,9 +511,14 @@ if runs("staggered")
                 :sh => [MomentTensorSource(-6.05, 0.0, -7.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0), ForceSource(4.5, 0.0, -3.0; fy=1e14, trise=1.0)])
     # (also Q without anisotropy, tilt nonzero on one process only: the TTI kernels on all)
     mq = addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs, Qp=f.Qp, Qs=f.Qs, tilt=ifelse.(X .> 7.0, 25.0, 0.0)))
-    for wave in (:psv, :sh), (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))), ("Q, tilt on one process", mq))
+    # (the PML and the M-PML: the side layers on the processes 1 and 4 only, the bottom one cut to all, the profile in z from
+    # the first column on process 1)
+    absorbers = Dict("isotropic, sponge" => :cerjan, "TTI Q, PML" => :pml, "Q, tilt on one process, M-PML" => :mpml)
+    for wave in (:psv, :sh), (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))), ("Q, tilt on one process", mq),
+                                            ("TTI Q, PML", m), ("Q, tilt on one process, M-PML", mq))
         local kw, s1, s2, e                     # (the names of the runs below, global)
-        kw = (; wave, dt=0.01, nt=300, sources=srcs[wave], stations=sts, T=Float64, wavefield=true, absorber=name == "isotropic, sponge" ? :cerjan : :impedance, na=10)
+        kw = (; wave, dt=0.01, nt=300, sources=srcs[wave], stations=sts, T=Float64, wavefield=true, absorber=get(absorbers, name, :impedance), na=10,
+              mpml_ratio=0.2)
         s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, kw...)
         s2 = poisoned(mk, (; kw..., nproc=4))
         e = alldiffs(s1, s2)
@@ -634,9 +639,10 @@ if runs("staggered3d")
     sts = [[Station("s$x$y", Float64(x), Float64(y), 0.0; surface=true) for x in -6:3:6 for y in (-4, 0, 5)];
            Station("d", 0.1, -0.2, -6.0); Station("b", 0.05, -0.05, -2.0); Station("c", -0.2, 0.2, 0.0; surface=true);
            Station("e", 1.0, -7.0 - 5e-10, -2.0)]     # (0.5 μm in front of the first node)
-    for (name, mk) in (("TTI Q", m), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs))))
+    for (name, mk, absorber) in (("TTI Q", m, :impedance), ("isotropic, sponge", addfield(mesh, (; rho=f.rho, vp=f.vp, vs=f.vs)), :cerjan),
+                                 ("TTI Q, M-PML", m, :mpml))
         local kw, s1, s2, e                     # (the names of the runs below, global)
-        kw = (; dims=3, dt=0.02, nt=125, sources=srcs, stations=sts, T=Float64, wavefield=true, absorber=name == "TTI Q" ? :impedance : :cerjan, na=6)
+        kw = (; dims=3, dt=0.02, nt=125, sources=srcs, stations=sts, T=Float64, wavefield=true, absorber, na=6)
         s1 = simulate(mk; grid=:curvilinear, sbp=:staggered, verbose=false, Base.structdiff(kw, (; dims=0))...)
         s2 = poisoned(mk, (; kw..., nproc=(2, 2)))
         e = alldiffs(s1, s2)

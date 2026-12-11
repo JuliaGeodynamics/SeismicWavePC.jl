@@ -171,7 +171,10 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   checks of the model along the box run on the own nodes. Every check of the setup that one process may fail alone (the
   mesh and the material of its window, the model along the box, a source or station outside the model, a missing
   checkpoint file) stops all of them with its message, and a restart needs the files of all processes at the same step.
-  There are no reductions in the time steps: with the same `dt` the results equal those of one process bit for bit
+  The PML: its layers are cut to the own nodes ± the level of each stage (memory variables only where a layer meets the
+  window), the profile in z is that of the first column (from the process that holds it), and its guard sums the energy
+  over all processes, so all stop together. There are no other reductions in the time steps (the guard's does not touch
+  the fields): with the same `dt` the results equal those of one process bit for bit
   (stations, wavefield, snapshot planes, checkpoints of one file per process). The automatic time step (power iteration)
   starts on several processes from numbers of the global indices, not from the random vector of one process: it differs
   from the serial one by up to ~0.1 % (between decompositions in the last digits: its sums run in another order), and
