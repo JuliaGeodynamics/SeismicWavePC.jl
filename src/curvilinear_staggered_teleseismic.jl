@@ -35,8 +35,9 @@ vx, vz, cells, vertices; SH: vy, σxy, σyz: index, position in the tables, time
 box and the strips in global node indices; a process fills the scratch fields on the strip points of its window, updates
 them on its own nodes (± the level of a stage, `tfs_level`) and adds them to its own unknowns (`active`: it has some).
 """
-function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T::Type{FT}) where {FT}
+function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
     (; nx, nz, gx, gax, Zm, rows, F, dev, par, off, ownr) = ops
+    FT = typeof(value(zero(T)))                         # (Born: the tables in plain numbers, the incoming field has no tangent)
     sh = !haskey(F, :Vx)
     sh && w.wave !== :sh && error("TeleseismicWave: SH simulations need wave = :sh")
     !sh && w.wave === :sh && error("TeleseismicWave: P-SV simulations need wave = :p or :sv")
@@ -211,14 +212,14 @@ end
 
 "The TF/SF source terms of the momentum update: the incoming stresses at the time `t` [s]. Both passes in each launch."
 function tfs_momentum!(backend, TS, t, dtT)
-    τ = tf_steps(t / TS.dτ, typeof(dtT))
+    τ = tf_steps(t / TS.dτ, typeof(value(dtT)))
     foreach_item!(backend, tfs_fill!, (TS.momentum.fill, τ), TS.momentum.nfill)
     TS.mom_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
     foreach_item!(backend, tfs_add!, (TS.momentum.add, TS.momentum.reset), TS.momentum.nadd)
 end
 "The TF/SF source terms of the stress update: the incoming velocities at the time `t` [s]."
 function tfs_stress!(backend, TS, t, dtT)
-    τ = tf_steps(t / TS.dτ, typeof(dtT))
+    τ = tf_steps(t / TS.dτ, typeof(value(dtT)))
     foreach_item!(backend, tfs_fill!, (TS.stress.fill, τ), TS.stress.nfill)
     TS.str_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
     foreach_item!(backend, tfs_add!, (TS.stress.add, TS.stress.reset), TS.stress.nadd)
@@ -294,9 +295,9 @@ The setup of a TeleseismicWave on the 3D staggered SBP grid (`ops`: `ssbp3_opera
 and the positions of their unknowns in the table columns, the time offsets per column and kind of unknown. MPI: the box and
 the regions in global node indices; a process takes the parts of the regions on its own nodes (`active`: it has some).
 """
-function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T::Type{FT},
-                           scratch=:strips) where {FT}
+function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T, scratch=:strips)
     (; nx, ny, nz, gx, gy, gax, Zm, rows, F, dev, z, par, off, ownr) = ops
+    FT = typeof(value(zero(T)))                         # (Born: the tables in plain numbers, the incoming field has no tangent)
     length(w.box) == 5 || error("TeleseismicWave: box needs 5 values in 3D")
     scratch in (:strips, :full) || error("TeleseismicWave: scratch = :strips or :full")
     par === nothing || scratch === :strips || error("TeleseismicWave: scratch = :full on one process (nproc = 1)")
@@ -466,14 +467,14 @@ end
 "The TF/SF source terms of the momentum update (3D): the incoming stresses at the time `t` [s]. Each step of it is one
 launch for all parts and both passes."
 function tfs3_momentum!(backend, TS, t, dtT)
-    τ = tf_steps(t / TS.dτ, typeof(dtT))
+    τ = tf_steps(t / TS.dτ, typeof(value(dtT)))
     tfs_launch!(backend, tfs3_fill!, (TS.momentum.fill, τ), TS.fillreg)
     ssbp3_momentum_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
     tfs_launch!(backend, tfs3_add!, (TS.momentum.add, TS.momentum.src), TS.addreg)
 end
 "The TF/SF source terms of the stress update (3D): the incoming velocities at the time `t` [s]."
 function tfs3_stress!(backend, TS, t, dtT)
-    τ = tf_steps(t / TS.dτ, typeof(dtT))
+    τ = tf_steps(t / TS.dτ, typeof(value(dtT)))
     tfs_launch!(backend, tfs3_fill!, (TS.stress.fill, τ), TS.fillreg)
     ssbp3_stress_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
     tfs_launch!(backend, tfs3_add!, (TS.stress.add, TS.stress.src), TS.addreg)

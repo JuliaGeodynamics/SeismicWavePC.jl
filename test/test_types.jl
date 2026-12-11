@@ -281,6 +281,10 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
             tilted ? ((SW.ssbp3_stiffgrad_tti!, (A.g, H, H2, E, G, dt)), (SW.ssbp3_const_tti_cells!, (Y, X, H, H2, G)), (SW.ssbp3_const_tti_edges!, (Y, X, H, H2, G))) :
                      ((SW.ssbp3_stiffgrad!, (A.g, H, H2, E, G, dt)), (SW.ssbp3_const!, (Y, H, H2, G)))
         end
+        # (the launches of one adjoint step: no allocations; before JET and code_llvm, whose inference of the kernels can hide
+        # what the launches alone infer, e.g. on Julia 1.10)
+        adjoint_step_allocated(A, O.F, E, H, H2, Y, dt)
+        @test adjoint_step_allocated(A, O.F, E, H, H2, Y, dt) == 0
         for (f, args) in ((strains, (E, O.F, metric)), kernels...)
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., I...))
             foreach(r -> println(sprint(show, r)), reports)
@@ -288,9 +292,41 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
             # (Float32: no Float64 arithmetic, which GPUs such as Metal cannot compile; e.g. τ = `false` without attenuation)
             T === Float32 && @test !occursin("double", sprint(io -> code_llvm(io, f, typeof.((args..., I...)); debuginfo=:none)))
         end
-        # (the launches of one adjoint step: no allocations)
-        adjoint_step_allocated(A, O.F, E, H, H2, Y, dt)
-        @test adjoint_step_allocated(A, O.F, E, H, H2, Y, dt) == 0
+    end
+end
+
+# The adjoint of the source terms of a teleseismic wave (gradients, 2D P-SV): the kernels with their new arguments (no
+# additions: the masks take them), and both host functions allocate nothing
+tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt) = @allocated SeismicWavePC.ss_tfs_stress_adjoint!(A, tf, η, H, E, st!, SeismicWavePC.KernelAbstractions.CPU(), 0.5, dt)
+tfs_momentum_adjoint_allocated(gM, λ, tf, iM, dt) = @allocated SeismicWavePC.ss_tfs_momentum_adjoint!(gM, λ, tf, iM, SeismicWavePC.KernelAbstractions.CPU(), 0.5, dt)
+@testset "type stability: the adjoint of the teleseismic source terms (staggered SBP, 2D P-SV)" begin
+    SW = SeismicWavePC
+    tm = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0]; dz=0.5, bottom=-15, sbp=:staggered)
+    ot = ones(size(tm.z.val))
+    mt = addfield(tm, (; rho=2600 .* ot, vp=5.5 .* ot, vs=3.2 .* ot))
+    for T in (Float32, Float64), tilted in (false, true)
+        O = SW.ssbp_operators(mt; T, tilted)
+        TS = SW.teleseismic_ssbp(TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0, t0=1.0), O, mt; absorber=:impedance,
+                                 na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
+        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), Val(:psv))
+        vel, str = (O.F.Vx, O.F.Vz), (O.F.Sxx, O.F.Szz, O.F.Sxz)
+        tf = SW.ss_tfs_adjoint(TS, vel, str, (:Vx, :Vz), O.loc)
+        for (f, args) in ((SW.tfs_add!, ((), TS.stress.reset, 3)), (SW.tfs_add!, ((), (map(Base.tail, TS.momentum.add)..., TS.momentum.reset...), 3)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+        F = O.F
+        st! = (E, V) -> A.strains!(E, merge(F, (; Vx=V[1], Vz=V[2])))
+        η, E, H = map(copy, str), map(copy, str), map(copy, str)
+        gM, λ, iM = map(copy, vel), map(copy, vel), map(O.loc, O.iM)
+        dt = T(0.05)
+        # (Julia 1.10: the call itself costs a fixed 4.4 kB, its argument types too deep for inference at the call site;
+        # nothing in it allocates, also not per node)
+        tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt)
+        @test tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt) <= (VERSION < v"1.11" ? 4400 : 0)
+        tfs_momentum_adjoint_allocated(gM, λ, tf, iM, dt)
+        @test tfs_momentum_adjoint_allocated(gM, λ, tf, iM, dt) == 0
     end
 end
 

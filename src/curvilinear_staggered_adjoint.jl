@@ -16,12 +16,12 @@ ss_sum2(V::AbstractArray{<:Tan}) = sum(abs2, value.(V))
 
 """
 The combinations that Born modelling and misfit gradients of the staggered SBP solvers do not support (yet): several MPI
-processes and teleseismic waves.
+processes; teleseismic waves in SH and 3D.
 """
-function ss_driver_checks(what; nproc, sources, kw...)
+function ss_driver_checks(what; nproc, sources, dims, wave=:psv, kw...)
     prod(nproc) == 1 || error("sbp = :staggered: $what on one process only (not yet with nproc = $nproc)")
-    any(s -> s isa TeleseismicWave, sources isa AbstractVector ? sources : [sources]) &&
-        error("sbp = :staggered: $what not yet with a TeleseismicWave")
+    any(s -> s isa TeleseismicWave, sources isa AbstractVector ? sources : [sources]) && (dims == 3 || wave === :sh) &&
+        error("sbp = :staggered: $what with a TeleseismicWave in 2D P-SV only (not yet in SH or 3D)")
     return nothing
 end
 
@@ -80,7 +80,7 @@ end
 # (all arguments `Tan` of the type of m[1], the others with tangent 0: one argument type, inferred also for many arguments;
 # τ without attenuation is `false` (`orzero`), which as `Tan` alone would be Tan{Float64}: Float64 in Float32 kernels)
 @inline ss_partial(f::F, m, ::Val{j}) where {F,j} =
-    (T = typeof(m[1]); tangent(f(ntuple(q -> Tan(T(m[q]), ifelse(q == j, one(T), zero(T))), Val(length(m)))...)))
+    (T = typeof(m[1]); tangent(f(ntuple(q -> Tan(convert(T, m[q]), ifelse(q == j, one(T), zero(T))), Val(length(m)))...)))
 "`A[I] += s ∂f/∂m_j` (`A === nothing`: nothing to do, e.g. τ without attenuation)."
 @inline ss_gacc!(::Nothing, I, s, f::F, m, v) where {F} = nothing
 @inline Base.@propagate_inbounds ss_gacc!(A, I, s, f::F, m, v) where {F} = (A[I] += s * ss_partial(f, m, v); nothing)
@@ -680,6 +680,8 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     CF, CM = O.dev(FT.(cF)), O.dev(FT.(cM))
     SF, SM = KernelAbstractions.zeros(backend, FT, length(cF)), KernelAbstractions.zeros(backend, FT, length(cM))
     c1, c2, d1, d2 = att ? vc : (nothing, nothing, nothing, nothing)
+    # the source terms of a teleseismic wave: their dependence on the coefficients along the box boundary
+    tf = P.TS === nothing ? nothing : ss_tfs_adjoint(P.TS, vel, str, vn, O.loc)
     # 3. backwards, segment by segment
     Pq = merge(P, (; verbose=false))                    # (the recomputed steps: no progress lines)
     for s0 in sort!(collect(keys(ckpt)); rev=true)
@@ -716,6 +718,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
             strains!(E, vnew)
             L === nothing || foreach((l, v) -> (l .+= v .^ 2), L, vnew)
             A.grad!(η, H2, E, dtT)
+            tf === nothing || ss_tfs_stress_adjoint!(A, tf, η, H1, E, strains!, backend, P.tbeg + (n + 0.5) * P.dt, dtT)
             foreach((h, e, iw) -> (h .= e .* iw), H1, η, iWd)
             att && foreach((h, iw) -> (h .*= iw), H2, iWd)
             A.cst!(Y, H1, H2)
@@ -724,6 +727,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
             itw > 0 && nst > 0 && run_once!(backend, ssbp_residual!, (λ, P.St, Rres, itw, FT(0.5)))
             # forces, the sponge, the momentum update
             UF.m > 0 && run_once!(backend, ssbp_source_sens!, (SF, Wfb.out[1], λ, UF, CF, window_step!(Wfb, it), dtT, dtT))
+            tf === nothing || ss_tfs_momentum_adjoint!(gM, λ, tf, iMd, backend, P.tbeg + n * P.dt, dtT)
             gv === nothing || foreach((X, g) -> (X .*= g), λ, gv)
             for c in 1:nV
                 l, P_, Q_, iM = λ[c], Pf[c], Qf[c], iMd[c]
@@ -750,6 +754,67 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     end
     grad = ss_model_gradient(O, A.coefficients(O, gh), model, kw[:density_unit], L)
     return J, grad, ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM, shift)
+end
+
+# The source terms of a teleseismic wave (curvilinear_staggered_teleseismic.jl) are the solver's updates of the incoming field
+# on strips around the box, added to the fields: s_v = dt M⁻¹ r(σ_inc) after the momentum update (r with unit masses: the
+# geometry only), s_σ = dt 𝒞_Y(e_inc) after the stress update (the strips are elastic). They do not depend on the state, so
+# the adjoint recursion is unchanged; they add the terms of their coefficients along the box boundary: ⟨λ, s_v⟩ / M⁻¹ to the
+# gradient of 1/M and dt ∂/∂m ⟨η, 𝒞_Y(m; e_inc)⟩ to that of the stiffness (both passes, as the forward run: the incoming field
+# outside the box for the unknowns inside, the field inside for those outside, subtracted). The tables of the incoming field
+# (from the layered background of the column at the outer edge of the left strip) are constants, as in Born modelling.
+
+"""
+The adjoint of the TF/SF source terms (2D; `TS`: `teleseismic_ssbp`): per velocity and stress array (`vel`, `str`) the masks
+of its points that take the terms of the pass with the incoming field outside the box (1: inside) and of the other pass (-1:
+outside), the velocities of the scratch fields of both passes (`vn`: their names).
+"""
+function ss_tfs_adjoint(TS, vel, str, vn, loc)
+    masks(fields, adds) = map(fields) do X
+        M0, M1 = zeros(size(X)), zeros(size(X))
+        for g in adds, B in g[1]
+            B === X || continue
+            i, k, χ = Array(g[4].i), Array(g[4].k), Array(g[4].χ)
+            for n in eachindex(i)
+                χ[n] == 1 ? (M0[i[n], k[n]] = 1) : (M1[i[n], k[n]] = -1)
+            end
+        end
+        return (loc(M0), loc(M1))
+    end
+    F0, F1 = TS.sets.Fs
+    return (; TS, mv=masks(vel, TS.momentum.add), ms=masks(str, TS.stress.add), v0=map(k -> getfield(F0, k), vn),
+            v1=map(k -> getfield(F1, k), vn))
+end
+"""
+The gradient of the stiffness from the TF/SF terms of the stress update at the time `t`: dt ∂/∂m ⟨η, 𝒞_Y(m; e)⟩ per pass, e
+the strains of its incoming velocities, η masked to its points (`H`, `E`: scratch).
+"""
+function ss_tfs_stress_adjoint!(A, tf, η, H, E, strains!::S, backend, t, dtT) where {S}
+    (; TS) = tf
+    foreach_item!(backend, tfs_fill!, (TS.stress.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.stress.nfill)
+    ss_tfs_stress_pass!(A, η, H, E, strains!, tf.v0, map(first, tf.ms), dtT)
+    ss_tfs_stress_pass!(A, η, H, E, strains!, tf.v1, map(last, tf.ms), dtT)
+    foreach_item!(backend, tfs_add!, ((), TS.stress.reset), TS.stress.nfill)
+    return nothing
+end
+"One pass of `ss_tfs_stress_adjoint!`: the strains of its velocities `V`, η masked (`M`), the stiffness gradient."
+function ss_tfs_stress_pass!(A, η, H, E, strains!::S, V, M, dtT) where {S}
+    strains!(E, V)
+    foreach((h, e, m) -> (h .= e .* m; nothing), H, η, M)
+    A.grad!(H, nothing, E, dtT)
+    return nothing
+end
+"""
+The gradient of 1/M from the TF/SF terms of the momentum update at the time `t`: λ s_v / M⁻¹ (the terms of both passes from
+the scratch fields, masked to their points), then the scratch fields reset.
+"""
+function ss_tfs_momentum_adjoint!(gM, λ, tf, iM, backend, t, dtT)
+    (; TS) = tf
+    foreach_item!(backend, tfs_fill!, (TS.momentum.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.momentum.nfill)
+    TS.mom_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
+    foreach((g, l, a, b, m, im) -> (@. g += l * (m[1] * a + m[2] * b) / im; nothing), gM, λ, tf.v0, tf.v1, tf.mv, iM)
+    foreach_item!(backend, tfs_add!, ((), (map(Base.tail, TS.momentum.add)..., TS.momentum.reset...)), TS.momentum.nadd)
+    return nothing
 end
 
 """
