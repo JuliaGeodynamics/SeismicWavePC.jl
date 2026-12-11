@@ -635,7 +635,7 @@ end
 function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, nproc=1, dt, nt, tmax, sources, stations, stf, tbeg,
                     absorber, na, fq_min, fq_max, fq_ref, record_every, density_unit, snapshot_every, snapshot_dir, callback,
                     snapshots, checkpoint, checkpoint_every, restart, backend, T::Type{FT}, verbose, wavefield, jump, δm=nothing,
-                    tilted=false) where {FT}
+                    tilted=false, adjoint=false) where {FT}
     srcs = sources isa AbstractVector ? sources : [sources]
     all(s -> s isa Union{MomentTensorSource,ForceSource,TeleseismicWave}, srcs) ||
         error("sbp = :staggered: MomentTensorSource, ForceSource and TeleseismicWave")
@@ -801,8 +801,9 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
             record_every, snapshot_every, snapshot_dir, callback, movie, WF, planes, ckp, state, ckmeta, checkpoint_every, verbose, wall,
             par, X, exv, exs, ownr, F, ckfields=O.ckfields,
-            # (gradients: the operators, the source tables and amplitudes)
-            ops=O, srcs=(; all=sources isa AbstractVector ? sources : [sources], forces, moments, source_table, device_table, amp_f, amp_m, stf, inside),
+            # (gradients, `adjoint`: the operators, the source tables and amplitudes; else not kept, they hold the host arrays of the setup)
+            ops=adjoint ? O : nothing,
+            srcs=adjoint ? (; all=sources isa AbstractVector ? sources : [sources], forces, moments, source_table, device_table, amp_f, amp_m, stf, inside) : nothing,
             # (the result)
             nrec, nv, ns, stations, ownst, vnames=O.vnames, snames=O.snames, wavefield)
 end

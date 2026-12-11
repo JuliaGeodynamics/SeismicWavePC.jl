@@ -26,11 +26,27 @@ function ss_driver_checks(what; nproc, sources, kw...)
 end
 
 """
+The tilt derivative at nodes with tilt exactly 0 (Born, gradients; staggered SBP): a vertex whose cells have no tilt takes
+C55 of the VTI form (`ssbp_setup`), else the mean of the rotated C55 of its cells. These differ where the VTI form takes a
+harmonic mean (interface rows): `simulate` jumps there at tilt = 0, and its one-sided limits differ from the derivative of
+the VTI form that Born and the gradient give. Warn (once) when that applies.
+"""
+function ss_tilt_note(model, what)
+    tilt = get(model.fields, :tilt, nothing)
+    (tilt === nothing || !any(iszero, tilt)) && return nothing
+    @warn "sbp = :staggered: $what at nodes with tilt = 0 is the derivative of the VTI form of the scheme, which `simulate` " *
+          "leaves for the coupled form as soon as a tilt there is not 0 (C55 at interface rows changes: a jump of up to ~1% " *
+          "in the seismograms). Start from a small tilt (e.g. 1e-6°) where you differentiate or invert for it." maxlog = 1
+    return nothing
+end
+
+"""
 Born modelling with the staggered SBP solvers: the simulation with `Tan` numbers (`born`), the node fields carrying the
 perturbation (`ss_tangents`); the seismograms of the background and the Born seismograms (the tangents).
 """
 function drive_ssbp(d::BornDriver, model; kw...)
     ss_driver_checks("Born modelling"; kw...)
+    haskey(d.δm.fields, :tilt) && ss_tilt_note(model, "the Born tilt perturbation")
     P = ssbp_setup(model; kw..., δm=d.δm, tilted=true, snapshot_every=0)          # (no frames: the run differs from `simulate`)
     ssbp_steps!(P, P.it0:P.nt)
     KernelAbstractions.synchronize(P.backend)
@@ -580,16 +596,24 @@ backwards (see above), the gradient with respect to the model fields and the sou
 """
 function drive_ssbp(d::CurvilinearGradient, model; kw...)
     ss_driver_checks("misfit gradients"; kw...)
-    P = ssbp_setup(model; kw..., tilted=true, snapshot_every=0)                     # (no frames: the forward run is done twice)
+    ss_tilt_note(model, "the tilt gradient")
+    P = ssbp_setup(model; kw..., tilted=true, snapshot_every=0, adjoint=true)       # (no frames: the forward run is done twice)
     O = P.ops
     (; backend, nt, vel, str, F, record_every, dtT, vc, nst) = P
     FT = eltype(vel[1])
     nV, nS = length(vel), length(str)
     A = ss_adjoint_ops(O, backend, O.N == 3 ? Val(3) : haskey(F, :Vy) ? Val(:sh) : Val(:psv))
     z(X) = (B = similar(X); fill!(B, 0); B)
-    # 1. forward, with checkpoints (host) every K steps; the misfit and its residual
-    K = something(d.checkpoint_steps, max(1, ceil(Int, sqrt(nt))))
+    # 1. forward, with checkpoints (host) every K steps; the misfit and its residual. K balances the memory of the
+    # checkpoints (host: nt/K states) and of the steps of a segment (device: per step v and r(σ), 2 velocity sets)
     state = map(k -> getfield(F, k), O.ckfields)
+    nstate, nvel = sum(length, state), sum(length, vel)
+    K = clamp(something(d.checkpoint_steps, ceil(Int, sqrt(nt * nstate / 2nvel))), 1, nt)
+    if kw[:verbose]
+        gb(n) = n * sizeof(FT) / 2^30
+        @printf("  misfit gradient: checkpoints every %d steps, %.3g GB on the host, %.3g GB on the device for the segments\n",
+                K, gb(cld(nt, K) * nstate), gb((2K + 1) * nvel))
+    end
     ckpt = Dict{Int,Any}()
     for it in 1:nt
         (it - 1) % K == 0 && (ckpt[it] = map(Array, state))
@@ -629,7 +653,9 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     rY, w = map(z, vel), map(z, vel)
     gM, ga = map(z, vel), map(z, vel)
     L = d.illumination ? map(z, vel) : nothing
-    store = [(; vold=map(z, vel), vnew=map(z, vel), rs=map(z, vel)) for _ in 1:min(K, nt)]
+    # (per step of a segment v before it and r(σ); v after the step is v before the next one, or `vlast`)
+    store = [(; vold=map(z, vel), rs=map(z, vel)) for _ in 1:K]
+    vlast = map(z, vel)
     # the sources: unit tables (amplitude 1/M or 1/W × weight; every point with a weight), their components
     (; forces, moments, source_table, device_table, amp_f, amp_m) = P.srcs
     unitF(dd) = source_table(forces, O.velk, (s, q, L) -> O.iM[q][L]; d=dd)
@@ -655,6 +681,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     SF, SM = KernelAbstractions.zeros(backend, FT, length(cF)), KernelAbstractions.zeros(backend, FT, length(cM))
     c1, c2, d1, d2 = att ? vc : (nothing, nothing, nothing, nothing)
     # 3. backwards, segment by segment
+    Pq = merge(P, (; verbose=false))                    # (the recomputed steps: no progress lines)
     for s0 in sort!(collect(keys(ckpt)); rev=true)
         s1 = min(s0 + K - 1, nt)
         foreach(copyto!, state, ckpt[s0])
@@ -662,13 +689,14 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
             q = store[it-s0+1]
             foreach(copyto!, q.vold, vel)
             rop!(q.rs, str)
-            ssbp_steps!(P, it:it)
-            foreach(copyto!, q.vnew, vel)
+            ssbp_steps!(Pq, it:it)
         end
+        foreach(copyto!, vlast, vel)
         for it in s1:-1:s0
             n = it - 1
             itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
             q = store[it-s0+1]
+            vnew = it == s1 ? vlast : store[it-s0+2].vold
             # moment tensors (after the sponge), the sponge, the memory variables
             UM.m > 0 && run_once!(backend, ssbp_source_sens!, (SM, Wmb.out[1], η, UM, CM, window_step!(Wmb, it), one(FT), -dtT))
             gs === nothing || foreach((X, g) -> (X .*= g), η, gs)
@@ -685,8 +713,8 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
                 end
             end
             # the stress update: the gradient of the stiffness, λ -= dt r(𝒞(W⁻¹ η))
-            strains!(E, q.vnew)
-            L === nothing || foreach((l, v) -> (l .+= v .^ 2), L, q.vnew)
+            strains!(E, vnew)
+            L === nothing || foreach((l, v) -> (l .+= v .^ 2), L, vnew)
             A.grad!(η, H2, E, dtT)
             foreach((h, e, iw) -> (h .= e .* iw), H1, η, iWd)
             att && foreach((h, iw) -> (h .*= iw), H2, iWd)

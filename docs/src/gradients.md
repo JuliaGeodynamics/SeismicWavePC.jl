@@ -86,7 +86,10 @@ background, scattered = born(model, δm; dt, nt, sources, stations)
 - **Staggered SBP operators** on curvilinear grids (`sbp = :staggered`): `misfit_gradient` in 2D P-SV and SH and 3D on
   one process (not yet with MPI or a teleseismic wave), exact to rounding errors (also with the Cerjan sponge) for all fields (VTI,
   TTI, Q) and the source gradients; the location of a source exactly on a node is where the gradient jumps (its mean is
-  returned); for a source on the free surface or the sides of the mesh the one-sided derivative into the model. Born modelling: the operators are built from node fields that
+  returned); for a source on the free surface or the sides of the mesh the one-sided derivative into the model. At nodes with
+  tilt exactly 0 the tilt gradient (and Born) is the derivative of the VTI form of the scheme, while `simulate` with any
+  nonzero tilt there uses the coupled form, which changes C55 at interface rows: a jump of up to ~1 % of the seismograms
+  (a warning says so); start tilt inversions from a small nonzero tilt (e.g. 10⁻⁶°). Born modelling: the operators are built from node fields that
   carry the perturbation, so every coefficient (averages, harmonic means at interfaces, the moduli of VTI and TTI,
   attenuation, the impedance) gets its exact derivative; 2D P-SV and SH and 3D, on one process (not yet with MPI or a
   teleseismic wave). Pass `dt`: the automatic time step depends on the model, so finite differences of `simulate` against

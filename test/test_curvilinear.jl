@@ -1936,7 +1936,12 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test keys(g.fields) == (:rho, :vp, :vs, :epsilon, :delta, :gamma, :Qp, :Qs)
         Jof(m; k...) = L2Misfit()(simulate(m; kw..., k..., stations=sts, verbose=false).v, obs.v, obs.t)[1]
         @test Jof(m) ≈ J rtol = 1e-12
-        J2, g2, _ = misfit_gradient(m, obs; kw..., illumination=true)                 # (the default checkpoints)
+        J2, g2, _ = mktemp() do f, io                     # (the default checkpoints; verbose: their memory)
+            r = redirect_stdout(() -> misfit_gradient(m, obs; kw..., illumination=true, verbose=true), io)
+            close(io)
+            @test occursin(r"checkpoints every \d+ steps, .* GB on the host", read(f, String))
+            r
+        end
         @test J2 == J
         @test all(k -> g2.fields[k] ≈ g.fields[k], keys(g.fields))
         @test minimum(g2.fields.illumination) >= 0 && maximum(g2.fields.illumination) > 0

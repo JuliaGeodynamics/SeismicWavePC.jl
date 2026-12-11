@@ -46,7 +46,7 @@ a source or a vector of sources) the misfits and model gradients of all shots ar
 
 The wavefields are saved every `checkpoint_steps` steps (default: balances the memory of the checkpoints, kept in host
 memory, and of the velocity fields of the steps in between, kept on the device), and the steps in between are recomputed in
-the reverse pass. With `nproc` (MPI, as in `simulate`) every process gets all results. Plane waves enter as a fixed initial
+the reverse pass (`sbp = :staggered`: `verbose = true` prints both memories and the progress of the forward run). With `nproc` (MPI, as in `simulate`) every process gets all results. Plane waves enter as a fixed initial
 wavefield (their dependence on the medium is not differentiated).
 """
 function misfit_gradient(model::CartData, observed::Seismograms; method=:adjoint, checkpoint_steps=nothing, misfit=L2Misfit(),
@@ -58,7 +58,9 @@ function misfit_gradient(model::CartData, observed::Seismograms; method=:adjoint
     illumination && method === :ad && error("illumination = true needs method = :adjoint")
     if is_curvilinear(model) || get(kwargs, :grid, :auto) === :curvilinear       # curvilinear grids: the SBP adjoint
         method === :adjoint || error("curvilinear grids: method = :adjoint")
-        res = simulate(model; kwargs..., grid=:curvilinear, stations=observed.stations, verbose=false,
+        # (sbp = :staggered: `verbose` prints the memory of the checkpoints and the progress of the forward run)
+        verbose = get(kwargs, :sbp, :collocated) === :staggered && get(kwargs, :verbose, false)
+        res = simulate(model; kwargs..., grid=:curvilinear, stations=observed.stations, verbose,
                        driver=CurvilinearGradient(observed, misfit, K, illumination))
         mute === nothing || mute_gradient!(res[2], mute, kwargs[:sources], observed.stations)
         return res

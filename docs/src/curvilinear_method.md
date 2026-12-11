@@ -117,14 +117,18 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   ([`born`](@ref), one process): the operators are generic in the type of the node fields, which carry the perturbation as
   tangents, so every coefficient (the means on the grids, the harmonic means of C55 at interface rows, the moduli of VTI and
   TTI, τ, 1/M, the impedance) gets its exact derivative; the discrete switches (interface rows, the VTI form of TTI
-  vertices) follow the background, and the time step is computed from it. Misfit gradients
+  vertices) follow the background, and the time step is computed from it. The switch to the VTI form makes `simulate`
+  jump at tilt = 0 where a vertex at an interface row changes from the harmonic to the arithmetic mean of C55: there the
+  tilt derivative of Born and of the gradient is that of the VTI form, not of `simulate` (a 1 km bump of tilt 10⁻⁸° across
+  an interface moves the seismograms by 0.2 % of their peak, any nonzero tilt in the whole model by 1 %; nothing inside a
+  homogeneous layer). Born and `misfit_gradient` warn; start a tilt inversion from a small nonzero tilt. Misfit gradients
   ([`misfit_gradient`](@ref), 2D P-SV and SH and 3D, one process): the exact discrete adjoint of the time loop. The scheme is the gradient
   of a stored energy (also with TTI), so the transpose of the stress update is the constitutive part of the stress kernels
   applied to W⁻¹ × the adjoint stresses, and the transpose of the strains is the momentum operator with unit masses: no
   transposed stencils. The gradient with respect to the stored coefficients (cell moduli, C55 and τ of the vertices or the
   rotated moduli of TTI, 1/M, the impedance; in 3D also C̄ and the shear moduli of the cross terms of TTI per component) goes back to the node fields through the transposes of the averages and the
   partial derivatives of the harmonic means and of the moduli (by tangents). Sources: forces, moment tensors, location (central
-  differences of the interpolation weights), timing. Exact (to rounding errors, against `born`) also with the sponge. Not
+  differences of the interpolation weights, one-sided on the boundaries of the model), timing. Exact (to rounding errors, against `born`) also with the sponge. Not
   (yet) supported: the PML, gradients and Born modelling with MPI or a teleseismic wave.
 - **MPI** (`nproc` processes along x, `(npx, npy)` in 3D, as the collocated solver; also with a `DistributedModel`). A
   process owns the nodes of its part of the columns and every unknown whose indices along x (and y) are among them (the
