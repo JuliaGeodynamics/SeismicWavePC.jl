@@ -618,9 +618,18 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
         ssbp_steps!(P, it:it)
     end
     KernelAbstractions.synchronize(backend)
-    J, adj = d.misfit(ssbp_seismograms(P, nothing).v, d.observed.v, d.observed.t)
+    traces = ssbp_seismograms(P, nothing).v
+    J, adj = d.misfit(traces, d.observed.v, d.observed.t)
     isfinite(J) || error("misfit_gradient: the misfit is not finite (an unstable time step for this model?)")
-    Rres = O.dev(FT.(adj))
+    # Scales (powers of two, exact): the adjoint runs with the residuals × sR and takes the forward field × sF, both of a
+    # largest value near 1, and the host divides the results by them. The gradient is a sum of products of both fields
+    # with the coefficients, e.g. ~1e-29 per node in SI with a teleseismic wave of the default amplitude (1e-6 m): most
+    # terms would be Float32 subnormals, which GPUs flush to zero
+    vmax = max(maximum(abs, traces; init=0.0), maximum(V -> Float64(maximum(abs, V)), vel),
+               maximum(c -> maximum(h -> Float64(maximum(abs, h[c])), values(ckpt)), 1:nV))
+    sR, sF = ss_pow2(maximum(abs, adj; init=0.0)), ss_pow2(vmax)
+    sFT = FT(sF)
+    Rres = O.dev(FT.(adj .* sR))
     # 2. the adjoint fields and the operators: r(σ) = -𝔅ᵀ W σ (the momentum kernels with unit masses on scratch fields),
     # the strains 𝔅 v, W and 1/W of the stresses, 1/M, P and Q of the impedance, the sponge factors
     name(X) = only(k for k in keys(F) if getfield(F, k) === X)              # (the names of the fields, in their order)
@@ -679,7 +688,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     SF, SM = KernelAbstractions.zeros(backend, FT, length(cF)), KernelAbstractions.zeros(backend, FT, length(cM))
     c1, c2, d1, d2 = att ? vc : (nothing, nothing, nothing, nothing)
     # the source terms of a teleseismic wave: their dependence on the coefficients along the box boundary
-    tf = P.TS === nothing ? nothing : O.N == 3 ? ss_tfs3_adjoint(P.TS, vn, sn, O) : ss_tfs_adjoint(P.TS, vel, str, vn, O, A, Wd, sn)
+    tf = P.TS === nothing ? nothing : O.N == 3 ? ss_tfs3_adjoint(P.TS, vn, sn, O, sFT) : ss_tfs_adjoint(P.TS, vel, str, vn, O, A, Wd, sn, sFT)
     # 3. backwards, segment by segment
     Pq = merge(P, (; verbose=false))                    # (the recomputed steps: no progress lines)
     for s0 in sort!(collect(keys(ckpt)); rev=true)
@@ -687,11 +696,12 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
         foreach(copyto!, state, ckpt[s0])
         for it in s0:s1
             q = store[it-s0+1]
-            foreach(copyto!, q.vold, vel)
+            foreach((o, v) -> (o .= sFT .* v), q.vold, vel)
             rop!(q.rs, str)
+            foreach(r -> (r .*= sFT), q.rs)
             ssbp_steps!(Pq, it:it)
         end
-        foreach(copyto!, vlast, vel)
+        foreach((o, v) -> (o .= sFT .* v), vlast, vel)
         for it in s1:-1:s0
             n = it - 1
             itw = n % record_every == 0 ? n ÷ record_every + 1 : 0
@@ -743,14 +753,15 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     KernelAbstractions.synchronize(backend)
     flush!(Wfb); flush!(Wmb)
     # 4. the gradient with respect to the stored coefficients (host), the forces' 1/M, then the model
-    host(X) = X === nothing ? nothing : X isa Tuple ? map(host, X) : Float64.(Array(X))
+    host(X) = X === nothing ? nothing : X isa Tuple ? map(host, X) : Float64.(Array(X)) ./ (sR * sF)
     gh = merge(map(host, A.g), (; iM=map(host, gM), a=map(host, ga)))
-    AF, AM = Float64.(Array(SF)), Float64.(Array(SM))
+    AF, AM = Float64.(Array(SF)) ./ sR, Float64.(Array(SM)) ./ sR
+    gmF ./= sR; gmM ./= sR
     for m in eachindex(tF.n)
         q, Lm = tF.q[m], tF.L[m]
         gh.iM[q][Lm] += AF[m] * tF.a[m] / O.iM[q][Lm] * cF[m]
     end
-    grad = ss_model_gradient(O, A.coefficients(O, gh), model, kw[:density_unit], L)
+    grad = ss_model_gradient(O, A.coefficients(O, gh), model, kw[:density_unit], L === nothing ? nothing : map(l -> Float64.(Array(l)) ./ sF^2, L))
     return J, grad, ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM, shift)
 end
 
@@ -770,7 +781,7 @@ of its points that take the terms of the pass with the incoming field outside th
 outside), the velocities of the scratch fields of both passes (`vn`, `sn`: the names of the fields). SH, `c`: the points
 whose incoming σxy scales with C̄66 (a mask), C̄66 and its gradient in `A.g`, W of σxy (`Wd`), scratch fields.
 """
-function ss_tfs_adjoint(TS, vel, str, vn, O, A, Wd, sn)
+function ss_tfs_adjoint(TS, vel, str, vn, O, A, Wd, sn, sF)
     loc = O.loc
     masks(fields, adds) = map(fields) do X
         M0, M1 = zeros(size(X)), zeros(size(X))
@@ -795,7 +806,7 @@ function ss_tfs_adjoint(TS, vel, str, vn, O, A, Wd, sn)
         (; mask=loc(mask), c66, g=tti ? A.g.Cxy : A.g.m66, W=Wd[ixy], ixy, s=(F0.Sxy, F1.Sxy), w=map(similar, vel), E=map(similar, str))
     end
     return (; TS, mv=masks(vel, TS.momentum.add), ms=masks(str, TS.stress.add), v0=map(k -> getfield(F0, k), vn),
-            v1=map(k -> getfield(F1, k), vn), c)
+            v1=map(k -> getfield(F1, k), vn), c, sF)
 end
 """
 The gradient of the stiffness from the TF/SF terms of the stress update at the time `t`: dt ∂/∂m ⟨η, 𝒞_Y(m; e)⟩ per pass, e
@@ -804,22 +815,23 @@ the strains of its incoming velocities, η masked to its points (`H`, `E`: scrat
 function ss_tfs_stress_adjoint!(A, tf, η, H, E, strains!::S, backend, t, dtT) where {S}
     (; TS) = tf
     foreach_item!(backend, tfs_fill!, (TS.stress.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.stress.nfill)
-    ss_tfs_stress_pass!(A, η, H, E, strains!, tf.v0, map(first, tf.ms), dtT)
-    ss_tfs_stress_pass!(A, η, H, E, strains!, tf.v1, map(last, tf.ms), dtT)
+    ss_tfs_stress_pass!(A, η, H, E, strains!, tf.v0, map(first, tf.ms), dtT, tf.sF)
+    ss_tfs_stress_pass!(A, η, H, E, strains!, tf.v1, map(last, tf.ms), dtT, tf.sF)
     foreach_item!(backend, tfs_add!, ((), TS.stress.reset), TS.stress.nfill)
     return nothing
 end
-function ss_tfs_stress_adjoint!(A, tf::NamedTuple{(:TS, :d3, :cv, :cs, :v0, :v1)}, η, H, E, strains!::S, backend, t, dtT) where {S}
+function ss_tfs_stress_adjoint!(A, tf::NamedTuple{(:TS, :d3, :cv, :cs, :v0, :v1, :sF)}, η, H, E, strains!::S, backend, t, dtT) where {S}
     (; TS) = tf
     tfs_launch!(backend, tfs3_fill!, (TS.stress.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.fillreg)
-    ss_tfs3_stress_pass!(A, η, H, E, strains!, tf.v0, tf.cs, Int8(1), dtT)
-    ss_tfs3_stress_pass!(A, η, H, E, strains!, tf.v1, tf.cs, Int8(2), dtT)
+    ss_tfs3_stress_pass!(A, η, H, E, strains!, tf.v0, tf.cs, Int8(1), dtT, tf.sF)
+    ss_tfs3_stress_pass!(A, η, H, E, strains!, tf.v1, tf.cs, Int8(2), dtT, tf.sF)
     tfs_launch!(backend, tfs3_add!, ((), TS.stress.src), TS.addreg)
     return nothing
 end
-"One pass of the 3D `ss_tfs_stress_adjoint!`: η where the code `C` is `c` (1: added, 2: subtracted)."
-function ss_tfs3_stress_pass!(A, η, H, E, strains!::S, V, C, c, dtT) where {S}
+"One pass of the 3D `ss_tfs_stress_adjoint!`: η where the code `C` is `c` (1: added, 2: subtracted); the strains × `sF`."
+function ss_tfs3_stress_pass!(A, η, H, E, strains!::S, V, C, c, dtT, sF) where {S}
     strains!(E, V)
+    foreach(e -> (e .*= sF), E)
     foreach((h, e, m) -> (@. h = ifelse(m == c, ifelse(c == 1, e, -e), zero(e)); nothing), H, η, C)
     A.grad!(H, nothing, E, dtT)
     return nothing
@@ -830,7 +842,7 @@ per pass): per velocity and stress array (`vn`, `sn`: names) a code of its point
 incoming field outside the box are added (inside it), 2 where those of the other pass are subtracted (outside), 0 elsewhere
 (from the regions and the box of each kind of unknown, as `tfs3_add!`); the velocities and stresses of both passes.
 """
-function ss_tfs3_adjoint(TS, vn, sn, O)
+function ss_tfs3_adjoint(TS, vn, sn, O, sF)
     Rs = TS.addreg[1][3][3]
     kind = (; Vx=:vx, Vy=:vy, Vz=:vz, Sxx=:c, Syy=:c, Szz=:c, Syz=:x, Sxz=:y, Sxy=:z)
     function codes(k)
@@ -847,11 +859,12 @@ function ss_tfs3_adjoint(TS, vn, sn, O)
     L = TS.info.nodes_windows ÷ 2                      # (`scratch = :full`: one window per pass, the second L further)
     pass(W, s) = tfw_at(W, (W.lo, W.ext, W.off + Int32(s * L)))
     v(s) = map(k -> pass(getfield(TS.Fi, k), s), vn)
-    return (; TS, d3=true, cv=map(codes, vn), cs=map(codes, sn), v0=v(0), v1=v(1))
+    return (; TS, d3=true, cv=map(codes, vn), cs=map(codes, sn), v0=v(0), v1=v(1), sF)
 end
-"One pass of `ss_tfs_stress_adjoint!`: the strains of its velocities `V`, η masked (`M`), the stiffness gradient."
-function ss_tfs_stress_pass!(A, η, H, E, strains!::S, V, M, dtT) where {S}
+"One pass of `ss_tfs_stress_adjoint!`: the strains of its velocities `V` (× `sF`), η masked (`M`), the stiffness gradient."
+function ss_tfs_stress_pass!(A, η, H, E, strains!::S, V, M, dtT, sF) where {S}
     strains!(E, V)
+    foreach(e -> (e .*= sF), E)
     foreach((h, e, m) -> (h .= e .* m; nothing), H, η, M)
     A.grad!(H, nothing, E, dtT)
     return nothing
@@ -865,28 +878,29 @@ function ss_tfs_momentum_adjoint!(gM, λ, tf, iM, strains!::S, backend, t, dtT) 
     (; TS) = tf
     foreach_item!(backend, tfs_fill!, (TS.momentum.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.momentum.nfill)
     TS.mom_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
-    foreach((g, l, a, b, m, im) -> (@. g += l * (m[1] * a + m[2] * b) / im; nothing), gM, λ, tf.v0, tf.v1, tf.mv, iM)
+    sF = tf.sF
+    foreach((g, l, a, b, m, im) -> (@. g += l * (m[1] * (sF * a) + m[2] * (sF * b)) / im; nothing), gM, λ, tf.v0, tf.v1, tf.mv, iM)
     if tf.c !== nothing
-        ss_tfs_c66_adjoint!(tf.c, λ, map(first, tf.mv), iM, tf.c.s[1], strains!, dtT)
-        ss_tfs_c66_adjoint!(tf.c, λ, map(last, tf.mv), iM, tf.c.s[2], strains!, dtT)
+        ss_tfs_c66_adjoint!(tf.c, λ, map(first, tf.mv), iM, tf.c.s[1], strains!, dtT, sF)
+        ss_tfs_c66_adjoint!(tf.c, λ, map(last, tf.mv), iM, tf.c.s[2], strains!, dtT, sF)
     end
     foreach_item!(backend, tfs_add!, ((), (map(Base.tail, TS.momentum.add)..., TS.momentum.reset...)), TS.momentum.nadd)
     return nothing
 end
-function ss_tfs_momentum_adjoint!(gM, λ, tf::NamedTuple{(:TS, :d3, :cv, :cs, :v0, :v1)}, iM, strains!::S, backend, t, dtT) where {S}
+function ss_tfs_momentum_adjoint!(gM, λ, tf::NamedTuple{(:TS, :d3, :cv, :cs, :v0, :v1, :sF)}, iM, strains!::S, backend, t, dtT) where {S}
     (; TS) = tf
     tfs_launch!(backend, tfs3_fill!, (TS.momentum.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.fillreg)
     ssbp3_momentum_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
-    ssbp_launch!(backend, ss_tfs3_gradm!, (gM, λ, tf.v0, tf.v1, tf.cv, iM), TS.nd, nothing, false)
+    ssbp_launch!(backend, ss_tfs3_gradm!, (gM, λ, tf.v0, tf.v1, tf.cv, iM, tf.sF), TS.nd, nothing, false)
     tfs_launch!(backend, tfs3_add!, ((), (TS.momentum.src..., map(g -> g[2][1], TS.momentum.add)...)), TS.addreg)
     return nothing
 end
-"3D: λ s_v / M⁻¹ into the gradient of 1/M at the node `(i, j, k)` (the velocities of both passes where their code says)."
-Base.@propagate_inbounds function ss_tfs3_gradm!(gM, λ, v0, v1, C, iM, i, j, k)
+"3D: λ s_v / M⁻¹ into the gradient of 1/M at the node `(i, j, k)` (the velocities of both passes where their code says, × `sF`)."
+Base.@propagate_inbounds function ss_tfs3_gradm!(gM, λ, v0, v1, C, iM, sF, i, j, k)
     map(gM, λ, v0, v1, C, iM) do g, l, a, b, c, im
         (i <= size(g, 1) && j <= size(g, 2) && k <= size(g, 3)) || return nothing
         @inbounds m = c[i, j, k]
-        @inbounds m == 0 || (g[i, j, k] += l[i, j, k] * ifelse(m == 1, a[i, j, k], -b[i, j, k]) / im[i, j, k])
+        @inbounds m == 0 || (g[i, j, k] += l[i, j, k] * (sF * ifelse(m == 1, a[i, j, k], -b[i, j, k])) / im[i, j, k])
         return nothing
     end
     return nothing
@@ -895,12 +909,12 @@ end
 SH, one pass: -dt ⟨W 𝔅 M⁻¹ λ, σ_inc / C̄66⟩ (λ masked to the points of the pass, `M`; `S`: its incoming σxy) into the gradient
 of C̄66 at the points of `c.mask`.
 """
-function ss_tfs_c66_adjoint!(c, λ, M, iM, S, strains!::F, dtT) where {F}
+function ss_tfs_c66_adjoint!(c, λ, M, iM, S, strains!::F, dtT, sF) where {F}
     (; mask, c66, g, W, ixy, w, E) = c
     foreach((w, l, m, im) -> (@. w = l * m * im; nothing), w, λ, M, iM)
     strains!(E, w)
     Exy = E[ixy]
-    @. g -= dtT * W * Exy * S * mask / c66
+    @. g -= dtT * W * Exy * (sF * S) * mask / c66
     return nothing
 end
 
@@ -1260,6 +1274,8 @@ end
 
 "The shift of the sources [km] for the central differences of the location gradients."
 const SS_DLOC = 1e-6
+"The power of two that takes `x` (≥ 0) into [1, 2) (1 for 0, Inf, NaN): an exact scale."
+ss_pow2(x) = x > 0 && isfinite(x) ? exp2(-exponent(x)) : 1.0
 "The source table `t` with the entries of the tables `others` that it lacks, of amplitude 0 (`source_table`)."
 function ss_union_table(t, others)
     have = Set(zip(t.q, t.L, t.n))

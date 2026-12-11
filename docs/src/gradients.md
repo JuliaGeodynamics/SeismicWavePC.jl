@@ -93,8 +93,9 @@ background, scattered = born(model, δm; dt, nt, sources, stations)
   carry the perturbation, so every coefficient (averages, harmonic means at interfaces, the moduli of VTI and TTI,
   attenuation, the impedance) gets its exact derivative; 2D P-SV and SH and 3D, on one process (not yet with MPI; also with a
   teleseismic wave). With a teleseismic wave both take the coefficients of its source terms on the strips around the box; the incoming field, from the tables of the layered model at the outer edge of the left strip (3D: the outer corner of the regions), is held fixed (as a source): exact for perturbations away from that column, inside the box and on the strips (where the model must stay layered). In 3D the gradient keeps the scratch fields of the source terms on the
-  whole grid: about 2.5 times the memory of the wavefield arrays more. Float32 on GPUs: GPUs flush subnormal numbers
-  to zero, and with the default amplitude of a teleseismic wave (10⁻⁶ m) parts of the 3D TTI gradient fall below
-  10⁻³⁸ (Metal: errors of 10-30 % in ρ, vs, ε, γ, Q against the CPU); the gradient is linear in the amplitude, so take
-  `amplitude = 1` (Metal then agrees with the CPU to 6·10⁻⁴, as Float32 with Float64). Pass `dt`: the automatic time step depends on the model, so finite differences of `simulate` against
+  whole grid: about 2.5 times the memory of the wavefield arrays more. Float32 at any amplitude of the sources: the
+  adjoint runs with the residuals and the forward wavefield scaled by powers of two (exact) to a largest value near 1, and
+  the gradient is scaled back on the host in Float64. Unscaled, its products would be Float32 subnormal numbers (in SI
+  ~10⁻²⁹ per node with a teleseismic wave of the default amplitude, 10⁻⁶ m), which GPUs flush to zero; so Metal agrees
+  with the CPU to ~4·10⁻⁴ (3D TTI with Q, as Float32 with Float64), also at 10⁻¹² m. Pass `dt`: the automatic time step depends on the model, so finite differences of `simulate` against
   `born` need the same `dt`.

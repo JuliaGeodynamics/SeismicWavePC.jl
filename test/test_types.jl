@@ -313,7 +313,7 @@ tfs_momentum_adjoint_allocated(gM, λ, tf, iM, st!, dt) = @allocated SeismicWave
         F = O.F
         vn, sn = sh ? ((:Vy,), (:Syz, :Sxy)) : ((:Vx, :Vz), (:Sxx, :Szz, :Sxz))
         vel, str = map(k -> getfield(F, k), vn), map(k -> getfield(F, k), sn)
-        tf = SW.ss_tfs_adjoint(TS, vel, str, vn, O, A, map(X -> O.loc(1 ./ X), O.iW), sn)
+        tf = SW.ss_tfs_adjoint(TS, vel, str, vn, O, A, map(X -> O.loc(1 ./ X), O.iW), sn, T(4))
         for (f, args) in ((SW.tfs_add!, ((), TS.stress.reset, 3)), (SW.tfs_add!, ((), (map(Base.tail, TS.momentum.add)..., TS.momentum.reset...), 3)))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
             foreach(r -> println(sprint(show, r)), reports)
@@ -347,9 +347,9 @@ end
         F = O.F
         vn, sn = (:Vx, :Vy, :Vz), (:Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
         vel, str = map(k -> getfield(F, k), vn), map(k -> getfield(F, k), sn)
-        tf = SW.ss_tfs3_adjoint(TS, vn, sn, O)
+        tf = SW.ss_tfs3_adjoint(TS, vn, sn, O, T(4))
         gM, λ, iM = map(copy, vel), map(copy, vel), map(O.loc, O.iM)
-        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SW.ss_tfs3_gradm!(gM, λ, tf.v0, tf.v1, tf.cv, iM, 3, 4, 5))
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SW.ss_tfs3_gradm!(gM, λ, tf.v0, tf.v1, tf.cv, iM, tf.sF, 3, 4, 5))
         foreach(r -> println(sprint(show, r)), reports)
         @test isempty(reports)
         st! = (E, V) -> A.strains!(E, merge(F, (; Vx=V[1], Vy=V[2], Vz=V[3])))

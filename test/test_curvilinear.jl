@@ -2225,6 +2225,61 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         _, g32, _ = misfit_gradient(m, obs; kw..., T=Float32)
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
     end
+    cvpart(4) && @testset "staggered SBP 2/1: misfit gradients at small amplitudes (Float32: the scaled adjoint)" begin
+        # The gradient is quadratic in the amplitude of the sources. The adjoint runs with the residuals and the forward field
+        # scaled by powers of two (exact), so that Float32 keeps this to rounding also where the products of both would be
+        # subnormal numbers (GPUs flush them to zero; the CPU loses digits): 3D TTI with Q and a TeleseismicWave of the
+        # default amplitude (1e-6 m) × 2^-40 against amplitude 1e-6 and against Float64; 2D P-SV with a moment tensor of
+        # 1e15 × 2^-60 N m against 1e15 N m (also the source gradients)
+        mesh = curvilinear_mesh(range(-10.5, 10.5, length=43), range(-10.5, 10.5, length=43), [(x, y) -> 0.0, (x, y) -> -1.5]; dz=0.5, bottom=-12, sbp=:staggered)
+        X, Y, Z = mesh.x.val, mesh.y.val, mesh.z.val
+        low = Z .< -1.5 - 1e-9
+        cb(c, R) = @. max(0, 1 - ((X - c[1])^2 + (Y - c[2])^2 + (Z - c[3])^2) / R^2)^2
+        body = cb((0.3, -0.2, -2.0), 1.2)
+        lay = (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0), vs=ifelse.(low, 3.4, 2.3))
+        base = merge(lay, (; vp=lay.vp .* (1 .- 0.05 .* body), vs=lay.vs .* (1 .- 0.05 .* body), Qs=@.(ifelse(body > 0.05, 40.0, Inf)),
+                           epsilon=0.15 .* body, delta=0.05 .* body, gamma=0.1 .* body, tilt=30 .* body, azimuth=20 .* body))
+        sts = [Station("s$x$y", Float64(x) + 0.1, Float64(y) - 0.1, 0.0; surface=true) for x in -2:2:2 for y in (-2, 2)]
+        m, mo = addfield(mesh, base), addfield(mesh, merge(base, (; vs=base.vs .* (1 .- 0.04 .* cb((0.5, 0.3, -1.5), 1.5)))))
+        a = 2.0^-40
+        function grad3(amp, T)
+            w = TeleseismicWave(:p; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -6.5), backazimuth=240.0, t0=1.0, trise=1.0, amplitude=amp)
+            kw = (; grid=:curvilinear, sbp=:staggered, tmax=2.5, dt=0.03, sources=w, check_resolution=false)
+            return misfit_gradient(m, simulate(mo; kw..., T=Float64, stations=sts, verbose=false); kw..., T)
+        end
+        J1, g1, _ = grad3(1e-6, Float32)
+        Ja, ga, _ = grad3(1e-6 * a, Float32)
+        J64, g64, _ = grad3(1e-6 * a, Float64)
+        @test Ja / a^2 ≈ J1 rtol = 1e-6
+        for f in keys(g1.fields)
+            norm(g1.fields[f]) > 0 || continue
+            @test norm(ga.fields[f] ./ a^2 .- g1.fields[f]) <= 1e-6 * norm(g1.fields[f])
+            @test norm(ga.fields[f] .- g64.fields[f]) < 3e-3 * norm(g64.fields[f])
+        end
+        # 2D P-SV, TTI and Q, a weak moment tensor
+        m2 = curvilinear_mesh(range(-8, 8, length=65), [x -> 0.2 * exp(-x^2 / 8), x -> -3.0]; dz=0.25, bottom=-10, sbp=:staggered)
+        X2, Z2 = m2.x.val, m2.z.val
+        b2 = @. max(0, 1 - ((X2 - 0.3)^2 + (Z2 + 3.4)^2) / 1.5^2)^2
+        lo2 = Z2 .< -3.0 - 1e-9
+        base2 = (; rho=ifelse.(lo2, 2800.0, 2400.0), vp=ifelse.(lo2, 6.0, 4.0) .* (1 .- 0.05 .* b2), vs=ifelse.(lo2, 3.4, 2.3) .* (1 .- 0.05 .* b2),
+                 Qs=@.(ifelse(b2 > 0.05, 40.0, Inf)), epsilon=0.15 .* b2, delta=0.05 .* b2, tilt=30 .* b2)
+        st2 = [Station("s$x", Float64(x) + 0.1, 0.0, 0.0; surface=true) for x in -4:2:4]
+        function grad2(M0, T)
+            src = MomentTensorSource(-1.0, 0.0, -4.0, M0, (1.0, 0.0, -0.5, 0.0, 0.7, 0.0); t0=0.8, trise=0.6)
+            kw = (; grid=:curvilinear, sbp=:staggered, tmax=3.0, dt=0.02, sources=src, check_resolution=false)
+            obs = simulate(addfield(m2, merge(base2, (; vs=base2.vs .* (1 .- 0.04 .* b2)))); kw..., T=Float64, stations=st2, verbose=false)
+            return misfit_gradient(addfield(m2, base2), obs; kw..., T)
+        end
+        a = 2.0^-60
+        J1, g1, s1 = grad2(1e15, Float32)
+        Ja, ga, sa = grad2(1e15 * a, Float32)
+        @test Ja / a^2 ≈ J1 rtol = 1e-6
+        for f in keys(g1.fields)
+            @test norm(ga.fields[f] ./ a^2 .- g1.fields[f]) <= 1e-6 * norm(g1.fields[f])
+        end
+        @test collect(sa[1].M) ./ a ≈ collect(s1[1].M) rtol = 1e-6
+        @test [sa[1].x, sa[1].z] ./ a^2 ≈ [s1[1].x, s1[1].z] rtol = 1e-6
+    end
     cvpart(4) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (3D)" begin
         # a P wave into a box around a TTI body with Q in two flat layers; the gradient's forward run takes the scratch fields
         # on the whole grid (`scratch = :full`): its J is that of `simulate`. The dot test against Born with perturbations
