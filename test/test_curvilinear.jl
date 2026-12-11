@@ -1894,8 +1894,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         base3 = (; rho=ifelse.(low3, 2900.0, 2600.0), vp=ifelse.(low3, 6.5, 5.5), vs=ifelse.(low3, 3.75, 3.2), Qp=150 .* o3, Qs=80 .* o3,
                  epsilon=0.1 .* o3, delta=0.05 .* o3, gamma=0.08 .* o3, tilt=30 .+ 10 .* sin.(X3 ./ 3), azimuth=40 .+ 20 .* cos.(Y3 ./ 3))
         bump3(c, s) = @. exp(-((X3 - c[1])^2 + (Y3 - c[2])^2 + (Z3 - c[3])^2) / s)
-        δ3 = (; rho=50 .* bump3((0.5, 0, -2), 4), vp=0.1 .* bump3((-1, 1, -3), 3), vs=0.08 .* bump3((2, -1, 0.2), 3), Qs=10 .* bump3((0, 0, -2), 4),
-              gamma=0.05 .* bump3((1, 1, -1), 4), delta=0.05 .* bump3((-1, 0, -2), 4), tilt=6 .* bump3((0.5, 0, -2), 4), azimuth=10 .* bump3((-1, 1, -3), 4))
+        δ3 = (; rho=50 .* bump3((0.5, 0, -2), 4), vp=0.1 .* bump3((-1, 1, -3), 3), vs=0.08 .* bump3((2, -1, 0.2), 3), Qp=20 .* bump3((0, 1, -1), 4),
+              Qs=10 .* bump3((0, 0, -2), 4), epsilon=0.05 .* bump3((1, 0, -2), 4), gamma=0.05 .* bump3((1, 1, -1), 4), delta=0.05 .* bump3((-1, 0, -2), 4),
+              tilt=6 .* bump3((0.5, 0, -2), 4), azimuth=10 .* bump3((-1, 1, -3), 4))
         sts3 = [Station("s$x$y", Float64(x) + 0.1, Float64(y) - 0.1, 0.0; surface=true) for x in -3:3:3 for y in (-2, 2)]
         kw3 = (; grid=:curvilinear, sbp=:staggered, tmax=1.5, T=Float64, stations=sts3,
                sources=[DoubleCoupleSource(-1.0, 0.5, -4.0; Mw=4.0, strike=30, dip=60, rake=70, trise=0.8), ForceSource(1.0, -0.5, -2.0; fz=1e14, fy=4e13, trise=0.8)])
@@ -1971,6 +1972,47 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         b0, δd = born(mt, addfield(mesh, δt); kt..., stations=sts)
         _, adj = L2Misfit()(b0.v, obs.v, obs.t)
         @test sum(adj .* δd.v) ≈ sum(k -> sum(gt.fields[k] .* δt[k]), keys(δt)) rtol = 1e-10
+        # a force on the free surface, flat and sloping: the location gradient one-sided where a shift leaves the model (up;
+        # downslope), central elsewhere. A small elastic model (no Q) with VTI and a fluid pocket, no absorber, every second step
+        # recorded: rho and epsilon against finite differences, `WaveformProblem`; an unstable time step raises the error that
+        # `WaveformProblem` turns into Φ = Inf
+        for slope in (0.0, 0.15)
+            ms_ = curvilinear_mesh(range(-4, 4, length=21), [x -> slope * x]; dz=0.4, bottom=-4, sbp=:staggered)
+            Xs, Zs = ms_.x.val, ms_.z.val
+            os, fl = ones(size(Xs)), @. (Xs + 1.5)^2 + (Zs + 2.2)^2 < 0.6
+            bs = (; rho=2600 .* os, vp=5.5 .* os, vs=ifelse.(fl, 0.0, 3.2), epsilon=ifelse.(fl, 0.0, 0.1), delta=ifelse.(fl, 0.0, 0.05))
+            bmp(c, w) = @. exp(-((Xs - c[1])^2 + (Zs - c[2])^2) / w) * !fl           # (zero in the fluid)
+            xs, zs = Xs[13, 1, end], Zs[13, 1, end]                                  # (on a node of the top)
+            Fs(; x=xs, z=zs) = ForceSource(x, 0.0, z; fz=1e14, fx=4e13, trise=0.8)
+            sts_ = [Station("a", -3.0, 0.0, 0.0; surface=true), Station("b", 2.6, 0.0, 0.0; surface=true), Station("c", 0.0, 0.0, -2.5)]
+            ms = addfield(ms_, bs)
+            ks = (; grid=:curvilinear, sbp=:staggered, tmax=2.0, T=Float64, absorber=:none, record_every=2)
+            ks = merge(ks, (; dt=simulate(ms; ks..., record_every=1, sources=[Fs()], stations=sts_, tmax=0.1, verbose=false).t[2]))
+            obs_s = simulate(addfield(ms_, merge(bs, (; vs=bs.vs .* (1 .- 0.05 .* bmp((1, -1.5), 1))))); ks..., sources=[Fs()], stations=sts_, verbose=false)
+            Js(m_; src=Fs()) = L2Misfit()(simulate(m_; ks..., sources=[src], stations=sts_, verbose=false).v, obs_s.v, obs_s.t)[1]
+            Jss, gs, sgs = misfit_gradient(ms, obs_s; ks..., sources=[Fs()])
+            @test Jss ≈ Js(ms) rtol = 1e-12
+            for (f, d) in ((:rho, 40 .* bmp((1, -1.2), 1)), (:epsilon, 0.03 .* bmp((1, -2), 1)))
+                fd = (Js(addfield(ms_, merge(bs, (; f => bs[f] .+ 1e-3 .* d)))) - Js(addfield(ms_, merge(bs, (; f => bs[f] .- 1e-3 .* d))))) / 2e-3
+                @test sum(gs.fields[f] .* d) ≈ fd rtol = 1e-6
+            end
+            e = 1e-4
+            os1(f, s) = s * (-3f(0.0) + 4f(s * e) - f(2s * e)) / 2e                   # (one-sided, second order)
+            @test sgs[1].z ≈ os1(q -> Js(ms; src=Fs(z=zs + q)), -1) rtol = 1e-5
+            # (on the node the weights have a kink: flat, the mean of the derivatives on both sides; sloping, the one upslope)
+            Jx(q) = Js(ms; src=Fs(x=xs + q))
+            @test sgs[1].x ≈ (slope == 0 ? (os1(Jx, 1) + os1(Jx, -1)) / 2 : os1(Jx, 1)) rtol = 1e-5
+            if slope == 0
+                prob = WaveformProblem(ModelParameters(ms, :vs; basis=[bmp((1, -1.2), 1)]), obs_s; sources=[Fs()], ks...)
+                Φ, gθ = objective_and_gradient(prob, [0.0])
+                @test Φ ≈ objective(WaveformProblem(ModelParameters(ms, :vs; basis=[bmp((1, -1.2), 1)]), obs_s; sources=[Fs()], ks...), [0.0]) rtol = 1e-12
+                @test gθ[1] ≈ (objective(prob, [1e-5]) - objective(prob, [-1e-5])) / 2e-5 rtol = 1e-6
+                ou = simulate(ms; ks..., dt=10ks.dt, tmax=nothing, nt=300, sources=[Fs()], stations=sts_, verbose=false)
+                @test_throws "unstable time step" misfit_gradient(ms, ou; ks..., dt=10ks.dt, tmax=nothing, nt=300, sources=[Fs()])
+                @test objective(WaveformProblem(ModelParameters(ms, :vs; basis=[bmp((1, -1.2), 1)]), ou; sources=[Fs()], ks..., dt=10ks.dt,
+                                                tmax=nothing, nt=300), [0.0]) == Inf
+            end
+        end
         # Float32; the errors of what is not supported (yet)
         _, g32, _ = misfit_gradient(m, obs; kw..., T=Float32)
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
@@ -2005,9 +2047,10 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             _, δd = born(m, addfield(mesh, NamedTuple{(k,)}((δ[k],))); kw..., stations=sts)
             @test sum(adj .* δd.v) ≈ sum(g.fields[k] .* δ[k]) rtol = 1e-10
         end
-        d = 0.02 .* base.vs .* bump((2, 0.2), 3)
-        @test sum(g.fields.vs .* d) ≈ (Jof(addfield(mesh, merge(base, (; vs=base.vs .+ 1e-3 .* d)))) -
-                                       Jof(addfield(mesh, merge(base, (; vs=base.vs .- 1e-3 .* d))))) / 2e-3 rtol = 1e-6
+        for (f, d) in ((:vs, 0.02 .* base.vs .* bump((2, 0.2), 3)), (:rho, 50 .* bump((0.5, -2), 4)), (:gamma, 0.04 .* bump((0, -3), 4)))
+            @test sum(g.fields[f] .* d) ≈ (Jof(addfield(mesh, merge(base, (; f => base[f] .+ 1e-3 .* d)))) -
+                                           Jof(addfield(mesh, merge(base, (; f => base[f] .- 1e-3 .* d))))) / 2e-3 rtol = 1e-6
+        end
         ms, fs = srcs
         fdx(f) = (e = 1e-4; (Jof(m; sources=f(e)) - Jof(m; sources=f(-e))) / 2e)
         MT(; x=ms.x, z=ms.z, M=ms.M) = MomentTensorSource(x, 0.0, z, ms.M0, M; trise=ms.trise)
@@ -2047,6 +2090,11 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         J3, g3, sg3 = misfit_gradient(m3, obs3; kw3...)
         @test keys(g3.fields) == (:rho, :vp, :vs, :epsilon, :delta, :gamma, :Qp, :Qs)
         @test Jof3(m3) ≈ J3 rtol = 1e-12
+        for f in (:rho, :epsilon)
+            d = δ3[f]
+            @test sum(g3.fields[f] .* d) ≈ (Jof3(addfield(mesh3, merge(base3, (; f => base3[f] .+ 1e-3 .* d)))) -
+                                            Jof3(addfield(mesh3, merge(base3, (; f => base3[f] .- 1e-3 .* d))))) / 2e-3 rtol = 1e-6
+        end
         b0, δd = born(m3, addfield(mesh3, δ3); kw3..., stations=sts3)
         _, adj = L2Misfit()(b0.v, obs3.v, obs3.t)
         @test sum(adj .* δd.v) ≈ sum(k -> sum(g3.fields[k] .* δ3[k]), keys(δ3)) rtol = 1e-10

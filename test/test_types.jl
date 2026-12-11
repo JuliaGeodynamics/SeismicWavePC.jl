@@ -1,6 +1,6 @@
 # Type stability: JET must not find runtime dispatch in SeismicWavePC, except at the boundaries with
 # GeophysicalModelGenerator (whose CartData stores coordinates and fields untyped) and in Printf output.
-using Test, JET, NCDatasets
+using Test, JET, NCDatasets, InteractiveUtils
 
 @testset "type stability (JET)" begin
     model = test_model(:psv)
@@ -248,16 +248,17 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
     SW = SeismicWavePC
     mesh = curvilinear_mesh(range(-5, 5, length=21), [x -> 0.3exp(-x^2)]; dz=0.5, bottom=-5, sbp=:staggered)
     mesh3 = curvilinear_mesh(range(-2, 2, length=9), range(-2, 2, length=7), [(x, y) -> 0.2exp(-x^2 - y^2)]; dz=0.5, bottom=-3, sbp=:staggered)
-    el(m) = (o = ones(size(m.z.val)); (; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o, epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.0 .* o))
-    tt(m) = (o = ones(size(m.z.val)); merge(el(m), (; Qp=100 .* o, Qs=50 .* o, tilt=10 .* o), m === mesh3 ? (; azimuth=20 .* o) : (;)))
+    # (with and without attenuation, with and without tilt)
+    model(m, q, t) = (o = ones(size(m.z.val)); merge((; rho=2600 .* o, vp=5.5 .* o, vs=3.2 .* o, epsilon=0.1 .* o, delta=0.05 .* o, gamma=0.0 .* o),
+                      q ? (; Qp=100 .* o, Qs=50 .* o) : (;), t ? (; tilt=10 .* o) : (;), t && m === mesh3 ? (; azimuth=20 .* o) : (;)))
     # per solver: the operators, the stresses, the kernels of the strains, of the stiffness gradient and of the constitutive
     # part (tilted: cells, then the stress points; `X`: the cross terms of the cells)
     solvers = (; psv=(mesh, SW.ssbp_operators, F -> (F.Sxx, F.Szz, F.Sxz), SW.ssbp_strains!, Val(:psv), (3, 4)),
                sh=(mesh, SW.ssbp_sh_operators, F -> (F.Syz, F.Sxy), SW.sssh_strains!, Val(:sh), (3, 4)),
                d3=(mesh3, SW.ssbp3_operators, F -> (F.Sxx, F.Syy, F.Szz, F.Syz, F.Sxz, F.Sxy), SW.ssbp3_strains!, Val(3), (3, 4, 3)))
-    for T in (Float32, Float64), kind in keys(solvers), tilted in (false, true)
+    for T in (Float32, Float64), kind in keys(solvers), (q, tilted) in ((false, false), (false, true), (true, false), (true, true))
         msh, ops, stresses, strains, v, I = solvers[kind]
-        O = ops(addfield(msh, tilted ? tt(msh) : el(msh)); T, tilted)
+        O = ops(addfield(msh, model(msh, q, tilted)); T, tilted)
         A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), v)
         str() = map(copy, stresses(O.F))
         E, H, Y = str(), str(), str()
@@ -284,6 +285,8 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., I...))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
+            # (Float32: no Float64 arithmetic, which GPUs such as Metal cannot compile; e.g. τ = `false` without attenuation)
+            T === Float32 && @test !occursin("double", sprint(io -> code_llvm(io, f, typeof.((args..., I...)); debuginfo=:none)))
         end
         # (the launches of one adjoint step: no allocations)
         adjoint_step_allocated(A, O.F, E, H, H2, Y, dt)

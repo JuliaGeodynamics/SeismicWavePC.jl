@@ -44,6 +44,7 @@ FFTW = "1"
 ForwardDiff = "0.10, 1"
 GeophysicalModelGenerator = "0.8, 0.9, 0.10"
 ImplicitGlobalGrid = "0.17, 0.18"
+InteractiveUtils = "1"
 JET = "0.9, 0.10, 0.11, 0.12, 0.13"
 KernelAbstractions = "0.9, 0.10"
 LinearAlgebra = "1"
@@ -65,10 +66,11 @@ ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 DelimitedFiles = "8bb1440f-4735-579b-a4ab-409b98df4dab"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
+InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 NCDatasets = "85f8d34a-cbdd-5861-8df4-14fed0d494ab"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["ChainRulesCore", "DelimitedFiles", "Enzyme", "ForwardDiff", "JET", "LogDensityProblems", "NCDatasets", "Test"]
+test = ["ChainRulesCore", "DelimitedFiles", "Enzyme", "ForwardDiff", "InteractiveUtils", "JET", "LogDensityProblems", "NCDatasets", "Test"]

@@ -683,34 +683,44 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         return i0, (x - g[i0]) / (g[i0+1] - g[i0])
     end
     horizontal(s) = N == 3 ? (axcol(gax[1], 1e3s.x, "x"), axcol(gax[2], 1e3s.y, "y")) : (axcol(gax[1], 1e3s.x, "x"),)
-    function locate(s)
-        h = horizontal(s)
-        z = 1e3s.z
-        col = if N == 3
+    function column(h)
+        if N == 3
             ((i0, a), (j0, b)) = h
             i, j = i0 - off[1], j0 - off[2]
-            [(1 - a) * (1 - b) * Zm[i, j, k] + a * (1 - b) * Zm[i+1, j, k] + (1 - a) * b * Zm[i, j+1, k] + a * b * Zm[i+1, j+1, k] for k in 1:sz[N]]
+            return [(1 - a) * (1 - b) * Zm[i, j, k] + a * (1 - b) * Zm[i+1, j, k] + (1 - a) * b * Zm[i, j+1, k] + a * b * Zm[i+1, j+1, k] for k in 1:sz[N]]
         else
             ((i0, a),) = h
             i = i0 - off[1]
-            [(1 - a) * Zm[i, k] + a * Zm[i+1, k] for k in 1:sz[N]]
+            return [(1 - a) * Zm[i, k] + a * Zm[i+1, k] for k in 1:sz[N]]
         end
+    end
+    function locate(s)
+        h = horizontal(s)
+        z = 1e3s.z
+        col = column(h)
         col[1] - 1e-6 <= z <= col[end] + 1e-6 || error("the point ($(s.x), $(s.y), $(s.z)) km is outside the model")
         k0 = clamp(searchsortedlast(col, z), 1, sz[N] - 1)
         return (map(sum, h)..., k0 + (z - col[k0]) / (col[k0+1] - col[k0]))
     end
     # (MPI: the horizontal position of a point within the own nodes, or within one node of them: its entries may be own)
     # (a point up to 1 μm beyond the first or last node, which `axcol` accepts: at that node)
+    # (the location gradients: is a point, a source shifted by a little, in the model, one process?)
+    function inside(s)
+        all(((g, x),) -> g[1] - 1e-6 <= x <= g[end] + 1e-6, zip(gax, N == 3 ? (1e3s.x, 1e3s.y) : (1e3s.x,))) || return false
+        col = column(horizontal(s))
+        return col[1] - 1e-6 <= 1e3s.z <= col[end] + 1e-6
+    end
     within(h, m) = all(d -> first(ownr[d]) + off[d] - m <= clamp(sum(h[d]), 1, gsz[d]) < last(ownr[d]) + off[d] + 1 + m, 1:N-1)
     weights(t, p) = ss_weights_at(O, sz, t, p)
     forces = ForceSource[s for s in srcs if s isa ForceSource]                       # (typed: the source windows)
     moments = MomentTensorSource[s for s in srcs if s isa MomentTensorSource]
     "the source entries: field q, linear index, amplitude (weight × 1/mass or 1/W × the source component), source (MPI: the own ones)"
-    # (on the host; `d`: the sources shifted by d [km], the gradients with respect to their location)
+    # (on the host; `d`: the sources shifted by d [km], or the source n by d(n): the gradients with respect to their location)
     function source_table(list, kinds, amp; d=(0.0, 0.0, 0.0))
         tab = (q=Int32[], L=Int32[], a=eltype(O.iM[1])[], n=Int32[])          # (Born: a carries the tangent of 1/M)
         for (n, s) in enumerate(list)
-            sd = (; x=s.x + d[1], y=s.y + d[2], z=s.z + d[3])
+            dn = d isa Tuple ? d : d(n)
+            sd = (; x=s.x + dn[1], y=s.y + dn[2], z=s.z + dn[3])
             ownr === nothing || within(horizontal(sd), 1) || continue
             p = locate(sd)
             for q in eachindex(kinds), (L, w, I) in weights(kinds[q], p)
@@ -792,7 +802,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
             record_every, snapshot_every, snapshot_dir, callback, movie, WF, planes, ckp, state, ckmeta, checkpoint_every, verbose, wall,
             par, X, exv, exs, ownr, F, ckfields=O.ckfields,
             # (gradients: the operators, the source tables and amplitudes)
-            ops=O, srcs=(; all=sources isa AbstractVector ? sources : [sources], forces, moments, source_table, device_table, amp_f, amp_m, stf),
+            ops=O, srcs=(; all=sources isa AbstractVector ? sources : [sources], forces, moments, source_table, device_table, amp_f, amp_m, stf, inside),
             # (the result)
             nrec, nv, ns, stations, ownst, vnames=O.vnames, snames=O.snames, wavefield)
 end

@@ -173,6 +173,7 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
         step!(it, true)
     end
     J, adj = d.misfit(all_traces()[:, 1:nV, :], d.observed.v, d.observed.t)
+    isfinite(J) || error("misfit_gradient: the misfit is not finite (an unstable time step for this model?)")
     # the residuals go to the nodes of this process of every station whose stencil reaches them (a station near a
     # subdomain boundary feeds both sides; the forward run reads the neighbour's nodes from the halo instead)
     sa = c.st_all

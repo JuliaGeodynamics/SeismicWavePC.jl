@@ -193,6 +193,7 @@ function objective_value(prob::WaveformProblem, θ::Vector{Float64})
     catch e
         unstable(e) ? Inf : rethrow()
     end
+    isfinite(J) || return Inf                                      # (solvers that do not check the stability: NaN)
     return J - first(logprior(prob.prior, θ))
 end
 

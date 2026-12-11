@@ -31,7 +31,7 @@ perturbation (`ss_tangents`); the seismograms of the background and the Born sei
 """
 function drive_ssbp(d::BornDriver, model; kw...)
     ss_driver_checks("Born modelling"; kw...)
-    P = ssbp_setup(model; kw..., δm=d.δm, tilted=true)
+    P = ssbp_setup(model; kw..., δm=d.δm, tilted=true, snapshot_every=0)          # (no frames: the run differs from `simulate`)
     ssbp_steps!(P, P.it0:P.nt)
     KernelAbstractions.synchronize(P.backend)
     return ssbp_seismograms(P, nothing, value), ssbp_seismograms(P, nothing, tangent)
@@ -61,8 +61,10 @@ end
 @inline ss_acc!(::Nothing, I, v) = nothing
 @inline Base.@propagate_inbounds ss_acc!(A, I, v) = (A[I] += v; nothing)
 "∂f/∂m_j at `m` (a tuple), by a tangent in the argument j."
-# (all arguments `Tan`, the others with tangent 0: one argument type, inferred also for many arguments)
-@inline ss_partial(f::F, m, ::Val{j}) where {F,j} = tangent(f(ntuple(q -> Tan(m[q], ifelse(q == j, one(m[q]), zero(m[q]))), Val(length(m)))...))
+# (all arguments `Tan` of the type of m[1], the others with tangent 0: one argument type, inferred also for many arguments;
+# τ without attenuation is `false` (`orzero`), which as `Tan` alone would be Tan{Float64}: Float64 in Float32 kernels)
+@inline ss_partial(f::F, m, ::Val{j}) where {F,j} =
+    (T = typeof(m[1]); tangent(f(ntuple(q -> Tan(T(m[q]), ifelse(q == j, one(T), zero(T))), Val(length(m)))...)))
 "`A[I] += s ∂f/∂m_j` (`A === nothing`: nothing to do, e.g. τ without attenuation)."
 @inline ss_gacc!(::Nothing, I, s, f::F, m, v) where {F} = nothing
 @inline Base.@propagate_inbounds ss_gacc!(A, I, s, f::F, m, v) where {F} = (A[I] += s * ss_partial(f, m, v); nothing)
@@ -123,9 +125,11 @@ end
     I = CartesianIndex(i, k)
     tp, ts = orzero(G.tp, I), orzero(G.ts, I)
     sn, cs = sincos(G.tilt[I])
-    g1, g2 = ss_cellmean(E1[3], i, k), ss_cellmean(E2 === nothing ? nothing : E2[3], i, k)
+    z = zero(eltype(X))                          # (no attenuation: E2 zero, of the type of the fields; `false` would give Float64)
+    g1, g2 = ss_cellmean(E1[3], i, k), E2 === nothing ? z : ss_cellmean(E2[3], i, k)
+    e21, e22 = E2 === nothing ? (z, z) : (E2[1][I], E2[2][I])
     P1, S1 = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], E1[1][I], E1[2][I], g1)
-    P2, S2 = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], e2at(E2, 1, I), e2at(E2, 2, I), g2)
+    P2, S2 = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], e21, e22, g2)
     Y[1][I] = P1[1] + S1[1] + tp * P2[1] + ts * S2[1]
     Y[2][I] = P1[2] + S1[2] + tp * P2[2] + ts * S2[2]
     kp, ks = G.Kp[I], G.Ks[I]
@@ -445,10 +449,12 @@ end
 @inline Base.@propagate_inbounds function ssbp3_const_tti_cells!(Y, X, E1, E2, G, i, j, k)
     I = CartesianIndex(i, j, k)
     tp, ts = orzero(G.tp, I), orzero(G.ts, I)
-    g1, g2 = ss3_cellshear(E1, i, j, k), ss3_cellshear(E2, i, j, k)
+    z = zero(eltype(X[1]))                       # (no attenuation: E2 zero, of the type of the fields; `false` would give Float64)
+    g1, g2 = ss3_cellshear(E1, i, j, k), E2 === nothing ? (z, z, z) : ss3_cellshear(E2, i, j, k)
+    n2 = E2 === nothing ? (z, z, z) : ss3_cellnormal(E2, I)
     θ, φ, wx, wz, s, mu, m6 = G.tilt[I], G.azim[I], G.wx[I], G.wz[I], G.s13[I], G.mu[I], G.mu66[I]
     P1, S1 = ss_tti3(θ, φ, wx, wz, s, mu, m6, (ss3_cellnormal(E1, I)..., g1...))
-    P2, S2 = ss_tti3(θ, φ, wx, wz, s, mu, m6, (ss3_cellnormal(E2, I)..., g2...))
+    P2, S2 = ss_tti3(θ, φ, wx, wz, s, mu, m6, (n2..., g2...))
     Y[1][I] = P1[1] + S1[1] + tp * P2[1] + ts * S2[1]
     Y[2][I] = P1[2] + S1[2] + tp * P2[2] + ts * S2[2]
     Y[3][I] = P1[3] + S1[3] + tp * P2[3] + ts * S2[3]
@@ -574,7 +580,7 @@ backwards (see above), the gradient with respect to the model fields and the sou
 """
 function drive_ssbp(d::CurvilinearGradient, model; kw...)
     ss_driver_checks("misfit gradients"; kw...)
-    P = ssbp_setup(model; kw..., tilted=true)
+    P = ssbp_setup(model; kw..., tilted=true, snapshot_every=0)                     # (no frames: the forward run is done twice)
     O = P.ops
     (; backend, nt, vel, str, F, record_every, dtT, vc, nst) = P
     FT = eltype(vel[1])
@@ -591,6 +597,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     end
     KernelAbstractions.synchronize(backend)
     J, adj = d.misfit(ssbp_seismograms(P, nothing).v, d.observed.v, d.observed.t)
+    isfinite(J) || error("misfit_gradient: the misfit is not finite (an unstable time step for this model?)")
     Rres = O.dev(FT.(adj))
     # 2. the adjoint fields and the operators: r(σ) = -𝔅ᵀ W σ (the momentum kernels with unit masses on scratch fields),
     # the strains 𝔅 v, W and 1/W of the stresses, 1/M, P and Q of the impedance, the sponge factors
@@ -628,9 +635,14 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     unitF(dd) = source_table(forces, O.velk, (s, q, L) -> O.iM[q][L]; d=dd)
     unitM(dd) = source_table(moments, O.strk, (s, q, L) -> O.iW[q][L]; d=dd)
     # (with the entries of the sources shifted by ± SS_DLOC along each axis, of amplitude 0 here: a source on a node has
-    # neighbours whose weights start to grow when it moves, the location gradients)
-    shifts = [ntuple(b -> b == a ? s * SS_DLOC : 0.0, 3) for a in (O.N == 3 ? (1, 2, 3) : (1, 3)) for s in (1, -1)]
-    tF, tM = ss_union_table(unitF((0.0, 0.0, 0.0)), map(unitF, shifts)), ss_union_table(unitM((0.0, 0.0, 0.0)), map(unitM, shifts))
+    # neighbours whose weights start to grow when it moves, the location gradients. A shift that leaves the model, e.g. up
+    # from a source on the free surface, is not made: one-sided differences there)
+    inside = P.srcs.inside
+    shift(list, a, s) = n -> (d = ntuple(b -> b == a ? s * SS_DLOC : 0.0, 3); src = list[n];
+                              inside((; x=src.x + d[1], y=src.y + d[2], z=src.z + d[3])) ? d : (0.0, 0.0, 0.0))
+    axs = O.N == 3 ? (1, 2, 3) : (1, 3)
+    tF = ss_union_table(unitF((0.0, 0.0, 0.0)), [unitF(shift(forces, a, s)) for a in axs for s in (1, -1)])
+    tM = ss_union_table(unitM((0.0, 0.0, 0.0)), [unitM(shift(moments, a, s)) for a in axs for s in (1, -1)])
     cF = [forces[tF.n[m]].F[O.fcol[tF.q[m]]] for m in eachindex(tF.n)]
     cM = [moments[tM.n[m]].M0 * moments[tM.n[m]].M[O.mcol[tM.q[m]]] for m in eachindex(tM.n)]
     nF, nM = length(forces), length(moments)
@@ -709,7 +721,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
         gh.iM[q][Lm] += AF[m] * tF.a[m] / O.iM[q][Lm] * cF[m]
     end
     grad = ss_model_gradient(O, A.coefficients(O, gh), model, kw[:density_unit], L)
-    return J, grad, ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM)
+    return J, grad, ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM, shift)
 end
 
 """
@@ -731,7 +743,7 @@ function ss_model_gradient(O, gn, model, density_unit, L)
         for (l, t) in zip(L, O.velk)
             lh = Array(l)
             for I in CartesianIndices(nodes)
-                nodes[I] += (O.N == 3 ? ss_node3 : ss_node2)(lh, t, Tuple(I))
+                nodes[I] += max((O.N == 3 ? ss_node3 : ss_node2)(lh, t, Tuple(I)), 0.0)    # (Σv² ≥ 0: not the extrapolation at the ends)
             end
         end
         fields = merge(fields, (; illumination=shape(nodes)))
@@ -1083,26 +1095,33 @@ end
 
 """
 The source gradients of `misfit_gradient` (staggered SBP): per unit-table entry the sensitivities `AF`, `AM` (∫ s(t) λ dt and
-∫ s η), per step `gmF`, `gmM` (∂J/∂ force or moment rate); the location from central differences of the unit tables
-(`unitF(d)`, `unitM(d)`: shifted by d [km]); timing from the source time function (as `curvilinear_source_gradients`).
+∫ s η), per step `gmF`, `gmM` (∂J/∂ force or moment rate); the location from differences of the unit tables (`unitF(d)`,
+`unitM(d)`: the source n shifted by d(n) [km]; `shift(list, a, ±1)`: by ± SS_DLOC along the axis a, or not where that leaves
+the model: central differences, one-sided at the boundaries of the model); timing from the source time function (as
+`curvilinear_source_gradients`).
 """
-function ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM)
+function ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unitM, shift::S) where {S}
     (; forces, moments, stf) = P.srcs
     N = O.N
-    h = SS_DLOC
     key(t, m) = (t.q[m], t.L[m], t.n[m])
     # ∂J/∂(unit amplitude of entry m) × the source component: forces dt-integrated λ, moments -η
     wf = AF .* cF
     wm = -AM .* cM
     axes_ = N == 3 ? (1, 2, 3) : (1, 3)
     dloc = map(axes_) do a
-        dd(s) = ntuple(b -> b == a ? s * h : 0.0, 3)
-        dw(t, tp, tm, w, ns) = (G = zeros(ns);
-            cp = Dict(key(tp, m) => tp.a[m] for m in eachindex(tp.a)); cm = Dict(key(tm, m) => tm.a[m] for m in eachindex(tm.a));
+        function dw(t, list, unit, w)
+            G = zeros(length(list))
+            sp, sm = shift(list, a, 1), shift(list, a, -1)
+            tp, tm = unit(sp), unit(sm)
+            span = [sp(n)[a] - sm(n)[a] for n in eachindex(list)]                  # (0: the source can move neither way)
+            cp = Dict(key(tp, m) => tp.a[m] for m in eachindex(tp.a)); cm = Dict(key(tm, m) => tm.a[m] for m in eachindex(tm.a))
             for m in eachindex(t.a)
-                G[t.n[m]] += w[m] * (get(cp, key(t, m), 0.0) - get(cm, key(t, m), 0.0)) / 2h
-            end; G)
-        (dw(tF, unitF(dd(1)), unitF(dd(-1)), wf, length(forces)), dw(tM, unitM(dd(1)), unitM(dd(-1)), wm, length(moments)))
+                n = t.n[m]
+                span[n] == 0 || (G[n] += w[m] * (get(cp, key(t, m), 0.0) - get(cm, key(t, m), 0.0)) / span[n])
+            end
+            return G
+        end
+        (dw(tF, forces, unitF, wf), dw(tM, moments, unitM, wm))
     end
     xyz(l, q) = N == 3 ? (dloc[1][q][l], dloc[2][q][l], dloc[3][q][l]) : (dloc[1][q][l], 0.0, dloc[2][q][l])
     tf = [P.tbeg + (n - 1) * P.dt for n in 1:P.nt]
