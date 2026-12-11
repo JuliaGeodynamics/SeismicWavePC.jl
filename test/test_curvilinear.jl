@@ -5,7 +5,8 @@ using SeismicWavePC, GeophysicalModelGenerator, LinearAlgebra, NCDatasets, Test
 const SW = SeismicWavePC
 isdefined(@__MODULE__, :rayleigh_modes) || include("rayleigh_modes.jl")
 
-# CI runs the testsets in three parts, as parallel jobs (runtests.jl: "curvilinear:1", "curvilinear:2", "curvilinear:3" = the staggered SBP solvers; default: all)
+# CI runs the testsets in four parts, as parallel jobs (runtests.jl: "curvilinear:1", "curvilinear:2", "curvilinear:3" = the
+# staggered SBP solvers, "curvilinear:4" = their Born modelling and misfit gradients; default: all)
 cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || string(k) in Main.TEST_PARTS[]
 
 @testset verbose = true "curvilinear" begin
@@ -1845,7 +1846,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test norm([R[i, j] for (i, j) in J] - fd) < 0.08norm(fd)
         end
     end
-    cvpart(3) && @testset "staggered SBP 2/1: Born modelling against finite differences (2D P-SV, SH, 3D)" begin
+    cvpart(4) && @testset "staggered SBP 2/1: Born modelling against finite differences (2D P-SV, SH, 3D)" begin
         # a hill, a curved interface (interface rows with different spacings above and below), Q, VTI, TTI; the background
         # equals `simulate` bit for bit, the Born seismograms the central differences (the time step given: it depends on
         # the model)
@@ -1911,7 +1912,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test maximum(abs, δ32.v .- δ64.v) < 1e-3 * maximum(abs, δ64.v)
         @test_throws "on one process only" born(addfield(mesh, base), addfield(mesh, δ); kw..., sources=psv, nproc=2)
     end
-    cvpart(3) && @testset "staggered SBP 2/1: misfit gradient (2D P-SV) against Born and finite differences" begin
+    cvpart(4) && @testset "staggered SBP 2/1: misfit gradient (2D P-SV) against Born and finite differences" begin
         # the model of the Born test (a hill, a curved interface with different spacings above and below, Q, VTI); the
         # gradient of every field against Born (the dot test ⟨J δm, r⟩ = ⟨δm, Jᵀ r⟩), two against finite differences
         hill(x) = 1.2 * exp(-x^2 / 12)
@@ -2021,7 +2022,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
         @test_throws "on one process only" misfit_gradient(m, obs; kw..., nproc=2)
     end
-    cvpart(3) && @testset "staggered SBP 2/1: misfit gradients (SH, 3D) against Born and finite differences" begin
+    cvpart(4) && @testset "staggered SBP 2/1: misfit gradients (SH, 3D) against Born and finite differences" begin
         # SH: the model of the P-SV test; every field against Born, vs and the sources against finite differences
         hill(x) = 1.2 * exp(-x^2 / 12)
         mh(x) = -4.0 + 0.6 * sin(2π * x / 10)
@@ -2114,7 +2115,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         _, adj = L2Misfit()(b0.v, obs3.v, obs3.t)
         @test sum(adj .* δd.v) ≈ sum(k -> sum(gt3.fields[k] .* δt3[k]), keys(δt3)) rtol = 1e-10
     end
-    cvpart(3) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (2D P-SV)" begin
+    cvpart(4) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (2D P-SV)" begin
         # a P wave from below into a box around a body (Q, VTI, a tilt) in two flat layers, Cerjan sponge. The source terms
         # depend on the coefficients along the box boundary (the incoming field from the tables: fixed): Born against
         # central differences inside the box and on the strips (small steps: the model must stay layered there), the
@@ -2172,7 +2173,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
         @test_throws "on one process only" misfit_gradient(m, obs; kw..., nproc=2)
     end
-    cvpart(3) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (SH)" begin
+    cvpart(4) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (SH)" begin
         # the model of the P-SV test with γ, an SH wave; on the strips also at the interface row, where the incoming σxy
         # scales with C̄66 of the scheme (its derivative in Born and the gradient)
         mesh = curvilinear_mesh(range(-10, 10, length=81), [x -> 0.0, x -> -3.0]; dz=0.25, bottom=-12, sbp=:staggered)
@@ -2224,7 +2225,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         _, g32, _ = misfit_gradient(m, obs; kw..., T=Float32)
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
     end
-    cvpart(3) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (3D)" begin
+    cvpart(4) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (3D)" begin
         # a P wave into a box around a TTI body with Q in two flat layers; the gradient's forward run takes the scratch fields
         # on the whole grid (`scratch = :full`): its J is that of `simulate`. The dot test against Born with perturbations
         # inside the box and on the regions around it at once; Born against central differences for some
