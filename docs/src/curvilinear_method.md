@@ -64,15 +64,22 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   the highest source frequency, `fq_max` without sources); `:mpml` the multiaxial PML
   (the damping of each direction plus `mpml_ratio` (0.1) times that of the others). The stretching follows the physical
   axes, not ξ and η: with vertical columns ∂x = ∂ξ + (∂η/∂x) ∂η is stretched as a whole with the profile of x, and
-  ∂z = (∂η/∂z) ∂η with that of z (the depth of the rows of the first column). Each strain rate and each part of −𝔅ᵀ W σ
+  ∂z = (∂η/∂z) ∂η with that of z at the height of each point above the lowest node of the bottom (so a function of z
+  also where the rows are inclined; the layer reaches up to the lowest node of the row `na + 1`). Each strain rate and each part of −𝔅ᵀ W σ
   keeps a memory variable in the layers only, and the stretched strain rates go through the constitutive code as they
   are (attenuation, VTI, TTI, fluids). Outside the layers the kernels are those of the other absorbers (bit for bit the
   same results with them), and the time step is unchanged. Born modelling works with it (the memory variables are linear
   and the profiles do not depend on the model); misfit gradients do not (an error). In the layers the scheme is no longer
-  in energy form, so there is no proof of stability: what is known is measured. Reflections (flat model, 100 m, `na = 20`,
-  against a model 4 times as wide and deep; the maximum relative error over stations at the surface, at depth and near the
-  bottom corner; 10 s): P-SV 0.11 % (PML) and 6.4 % (M-PML, mostly at grazing incidence; 1.5 % elsewhere), against 19.8 %
-  (sponge) and 26.6 % (impedance); SH 0.27 %, 3.3 %, 9.7 % and 18.7 %. Stability (100 s in 2D, 60 s in 3D, at 100–200 m;
+  in energy form, so there is no proof of stability: what is known is measured. Reflections (100 m, `na = 20`, against a
+  model 4 times as wide and deep; the maximum relative error over stations at the surface, at depth and near the bottom
+  corner): on a flat model (10 s) P-SV 0.11 % (PML) and 6.4 % (M-PML, mostly at grazing incidence; 1.5 % elsewhere),
+  against 19.8 % (sponge) and 26.6 % (impedance); SH 0.27 %, 3.3 %, 9.7 % and 18.7 %. With rows following a 0.8 km hill
+  down to a flat bottom (as `curvilinear_mesh`; 8 s, a smaller model): P-SV 0.52 % (PML), 5.7 % (M-PML), 19 % (sponge);
+  SH 0.53 %, 2.5 %, 7.9 % (0.22 % and 0.45 % flat). The bottom layer is matched only to a flat bottom (a warning
+  otherwise): with the rows and the bottom following the hill P-SV 4.8 %, 5.9 %, 23 %, SH 1.8 %, 2.6 %, 10 %, and with the
+  deep rows depressed 1.4 %, 5.2 %, 22 %, SH 1.1 %, 2.8 %, 12 %. Topography within `na` nodes of the sides costs the PML its
+  advantage, as in any PML (the medium is not invariant along the stretched axis): a 0.8 km hill in a side layer P-SV
+  22 %, 25 %, 29 %, SH 11 %, 12 %, 13 %; a uniform surface slope of 0.1 2.2 %, 4.9 %, 17 %. Stability (100 s in 2D, 60 s in 3D, at 100–200 m;
   growth of the late over the early peak velocities): stable with attenuation, VTI, TTI (tilt 30–80°), topography into the
   layers, a fluid layer reaching them, and a dipping interface; the M-PML (ratio 0.1–0.3) also with strong TTI (ε = 0.4,
   δ = −0.2, tilt 40°) and under a soft surface layer (vs 0.35 over 3.35 km/s), where the classical PML grows
@@ -173,7 +180,8 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   mesh and the material of its window, the model along the box, a source or station outside the model, a missing
   checkpoint file) stops all of them with its message, and a restart needs the files of all processes at the same step.
   The PML: its layers are cut to the own nodes ± the level of each stage (memory variables only where a layer meets the
-  window), the profile in z is that of the first column (from the process that holds it), and its guard sums the energy
+  window), the profile in z takes the lowest nodes of the bottom and of the row `na + 1` of the whole mesh (a minimum over
+  all processes), and its guard sums the energy
   over all processes, so all stop together. There are no other reductions in the time steps (the guard's does not touch
   the fields): with the same `dt` the results equal those of one process bit for bit
   (stations, wavefield, snapshot planes, checkpoints of one file per process). The automatic time step (power iteration)

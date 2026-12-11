@@ -1,8 +1,8 @@
 # PML of the staggered SBP solvers (`absorber = :pml` or `:mpml`, curvilinear_staggered.jl; experimental): a CFS-PML with
 # auxiliary differential equations (ADE, as the collocated solver: `cfs_profile`, `pml_stretch`) in layers of `na` nodes at
 # the sides and the bottom, on top of the impedance terms of the outer boundary. Every physical derivative is stretched along
-# its axis: ∂x = A ∂ξ + B ∂η (the columns are vertical) with the profile of x, ∂z = C ∂η with that of z (the rows of the first
-# column, as the collocated solver), 3D also ∂y; so the parts are those of the derivatives in x, y and z, not of ξ and η. The
+# its axis: ∂x = A ∂ξ + B ∂η (the columns are vertical) with the profile of x, ∂z = C ∂η with that of z (at the height of
+# each point, `ss_zp`: a function of z also where the rows are inclined), 3D also ∂y; so the parts are those of the derivatives in x, y and z, not of ξ and η. The
 # strain rates (exx: x; ezz: z; γ: its two derivatives) and the momentum terms -𝔅ᵀ W σ (per velocity the transposes of the
 # strain parts in x, y, z) each get a memory variable per part. The stretched strain rates feed the constitutive code as they
 # are (attenuation, VTI, TTI, fluids). Multiaxial (`:mpml`, M-PML): the damping of a part is d + p Σ d of the other axes
@@ -26,6 +26,28 @@ end
 @inline Base.@propagate_inbounds ss_stretch(m, J, g, dpar, L, x) = pml_stretch(m, J, ss_ade(g, dpar, L.p, L.dt), x, L.dt)
 "The index of the point (i, …) in the memory arrays of the region `L`."
 @inline ss_mem(L, I::Vararg{Int,N}) where {N} = CartesianIndex(ntuple(d -> I[d] - L.lo[d], Val(N)))
+"""
+The profile (d, α, 1/κ) of z at a point of the grid: (i, k) and in 3D (i, j, k) plus half the shifts `si`, `sj`, `sk` (1: the
+point lies between two nodes along that axis), from its height (the mean of its nodes) above the lowest node of the bottom
+(`L.zh`, km; `ssbp_pml`). So the stretching in z is a function of z alone, whatever the rows (inclined, following
+topography); above the rows of `L.zh` nothing is damped.
+"""
+@inline Base.@propagate_inbounds function ss_zp(L, i, k, si, sk)
+    Z = L.zh
+    k + sk > size(Z, 2) && return ss_zprofile(L, L.zt)
+    return ss_zprofile(L, (Z[i, k] + Z[i+si, k] + Z[i, k+sk] + Z[i+si, k+sk]) / 4)
+end
+@inline Base.@propagate_inbounds function ss_zp(L, i, j, k, si, sj, sk)
+    Z = L.zh
+    k + sk > size(Z, 3) && return ss_zprofile(L, L.zt)
+    return ss_zprofile(L, (Z[i, j, k] + Z[i+si, j, k] + Z[i, j+sj, k] + Z[i+si, j+sj, k] + Z[i, j, k+sk] + Z[i+si, j, k+sk] +
+                           Z[i, j+sj, k+sk] + Z[i+si, j+sj, k+sk]) / 8)
+end
+"`cfs_profile` of the bottom layer at the height `z` (km) above the lowest node: s = 1 at that node, 0 from the top `L.zt` up."
+@inline function ss_zprofile(L, z)
+    s = clamp((L.zt - z) * L.zit, zero(z), one(z))
+    return (L.zd * s^2, L.za * (1 - s), inv(1 + 6 * s^3))
+end
 
 # ------------------------------------------------------------------ 2D P-SV (curvilinear_staggered.jl)
 
@@ -34,7 +56,7 @@ end
 @inline Base.@propagate_inbounds function ss_normal_strain(F, G, L, i, k)
     exx, ezz = ss_normal_strain(F, G, i, k)
     J = ss_mem(L, i, k)
-    gx, gz = L.pxc[i], L.pzc[k]
+    gx, gz = L.pxc[i], ss_zp(L, i, k, 1, 1)
     return ss_stretch(L.exx, J, gx, gz[1], L, exx), ss_stretch(L.ezz, J, gz, gx[1], L, ezz)
 end
 @inline Base.@propagate_inbounds ss_shear_strain(F, G, ::Nothing, i, k) = ss_shear_strain(F, G, i, k)
@@ -42,7 +64,7 @@ end
 @inline Base.@propagate_inbounds function ss_shear_strain(F, G, L, i, k)
     a, b, c = ss_shear_terms(F, G, i, k)
     J = ss_mem(L, i, k)
-    gx, gz = L.px[i], L.pz[k]
+    gx, gz = L.px[i], ss_zp(L, i, k, 0, 0)
     return ss_stretch(L.gz, J, gz, gx[1], L, a) + ss_stretch(L.gx, J, gx, gz[1], L, b + c)
 end
 "The load of σxx on ∂η vx at the vertex (i, k) (the part of `Qx` from the x-derivative of exx)."
@@ -61,7 +83,7 @@ end
     X = ss_dcvT(a -> @inbounds(G.AWc[a, k] * Sxx[a, k]), i, nx, T) + ss_dvcT(b -> @inbounds(ss_qxx(q.BWc, Sxx, i, b, nx, nz)), k, nz, T)
     Z = ss_dvcT(b -> @inbounds(q.CWv[i, b] * Sxz[i, b]), k, nz, T)
     J = ss_mem(L, i, k)
-    gx, gz = L.px[i], L.pzc[k]
+    gx, gz = L.px[i], ss_zp(L, i, k, 0, 1)
     return -(ss_stretch(L.vxx, J, gx, gz[1], L, X) + ss_stretch(L.vxz, J, gz, gx[1], L, Z))
 end
 "-𝔅ᵀ W σ at the vz point (i, k) stretched in `L`: the x part (∂ξ σxz and its B ∂η terms), the z part (C ∂η σzz)."
@@ -73,16 +95,16 @@ end
         ss_dcvT(b -> ss_pcvT(a -> ss_pcvT(c -> @inbounds(q.BWv[a, c] * Sxz[a, c]), b, nz), i, nx), k, nz, T)
     Z = ss_dcvT(b -> @inbounds(q.CWc[i, b] * Szz[i, b]), k, nz, T)
     J = ss_mem(L, i, k)
-    gx, gz = L.pxc[i], L.pz[k]
+    gx, gz = L.pxc[i], ss_zp(L, i, k, 1, 0)
     return -(ss_stretch(L.vzx, J, gx, gz[1], L, X) + ss_stretch(L.vzz, J, gz, gx[1], L, Z))
 end
 
 # ------------------------------------------------------------------ 2D SH (curvilinear_staggered_sh.jl)
 
 @inline Base.@propagate_inbounds sssh_exy(F, G, ::Nothing, i, k) = sssh_exy(F, G, i, k)
-@inline Base.@propagate_inbounds sssh_exy(F, G, L, i, k) = (g = L.pxc[i]; ss_stretch(L.exy, ss_mem(L, i, k), g, L.pz[k][1], L, sssh_exy(F, G, i, k)))
+@inline Base.@propagate_inbounds sssh_exy(F, G, L, i, k) = (g = L.pxc[i]; ss_stretch(L.exy, ss_mem(L, i, k), g, ss_zp(L, i, k, 1, 0)[1], L, sssh_exy(F, G, i, k)))
 @inline Base.@propagate_inbounds sssh_eyz(F, G, ::Nothing, i, k) = sssh_eyz(F, G, i, k)
-@inline Base.@propagate_inbounds sssh_eyz(F, G, L, i, k) = (g = L.pzc[k]; ss_stretch(L.eyz, ss_mem(L, i, k), g, L.px[i][1], L, sssh_eyz(F, G, i, k)))
+@inline Base.@propagate_inbounds sssh_eyz(F, G, L, i, k) = (g = ss_zp(L, i, k, 0, 1); ss_stretch(L.eyz, ss_mem(L, i, k), g, L.px[i][1], L, sssh_eyz(F, G, i, k)))
 "-𝔅ᵀ W σ at the vy point (i, k) (`nothing`: as `sssh_momentum!`; `L`: stretched, the x part ∂ξ σxy with its B ∂η terms, the z part C ∂η σyz)."
 @inline Base.@propagate_inbounds function ss_ry(F, G, ::Nothing, i, k, ::Type{T}) where {T}
     nx, nz = size(F.Vy)
@@ -95,7 +117,7 @@ end
     X = ss_dcvT(a -> @inbounds(G.AWxy[a, k] * Sxy[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(ss_qyx(q.BWxy, Sxy, i, b, nx, nz)), k, nz, T)
     Z = ss_dcvT(b -> @inbounds(q.CWyz[i, b] * Syz[i, b]), k, nz, T)
     J = ss_mem(L, i, k)
-    gx, gz = L.px[i], L.pz[k]
+    gx, gz = L.px[i], ss_zp(L, i, k, 0, 0)
     return -(ss_stretch(L.vyx, J, gx, gz[1], L, X) + ss_stretch(L.vyz, J, gz, gx[1], L, Z))
 end
 "The load of σxy on ∂η vy at the point (i, k) of kind (v, c) (the part of `Qy` from the x-derivative of exy)."
@@ -114,7 +136,7 @@ end
 @inline Base.@propagate_inbounds function ss3_normal_strain(F, G, L, i, j, k)
     exx, eyy, ezz = ss3_normal_strain(F, G, i, j, k)
     J = ss_mem(L, i, j, k)
-    gx, gy, gz = L.pxc[i], L.pyc[j], L.pzc[k]
+    gx, gy, gz = L.pxc[i], L.pyc[j], ss_zp(L, i, j, k, 1, 1, 1)
     return ss_stretch(L.exx, J, gx, gy[1] + gz[1], L, exx), ss_stretch(L.eyy, J, gy, gx[1] + gz[1], L, eyy),
            ss_stretch(L.ezz, J, gz, gx[1] + gy[1], L, ezz)
 end
@@ -125,19 +147,19 @@ end
 @inline Base.@propagate_inbounds function ss3_eyz(F, G, L, i, j, k)
     a, b, c = ss3_eyz_terms(F, G, i, j, k)                     # (∂z vy; ∂y vz)
     J = ss_mem(L, i, j, k)
-    gx, gy, gz = L.pxc[i], L.py[j], L.pz[k]
+    gx, gy, gz = L.pxc[i], L.py[j], ss_zp(L, i, j, k, 1, 0, 0)
     return ss_stretch(L.eyzz, J, gz, gx[1] + gy[1], L, a) + ss_stretch(L.eyzy, J, gy, gx[1] + gz[1], L, b + c)
 end
 @inline Base.@propagate_inbounds function ss3_exz(F, G, L, i, j, k)
     a, b, c = ss3_exz_terms(F, G, i, j, k)                     # (∂z vx; ∂x vz)
     J = ss_mem(L, i, j, k)
-    gx, gy, gz = L.px[i], L.pyc[j], L.pz[k]
+    gx, gy, gz = L.px[i], L.pyc[j], ss_zp(L, i, j, k, 0, 1, 0)
     return ss_stretch(L.exzz, J, gz, gx[1] + gy[1], L, a) + ss_stretch(L.exzx, J, gx, gy[1] + gz[1], L, b + c)
 end
 @inline Base.@propagate_inbounds function ss3_exy(F, G, L, i, j, k)
     a, b, c, d = ss3_exy_terms(F, G, i, j, k)                  # (∂y vx; ∂x vy)
     J = ss_mem(L, i, j, k)
-    gx, gy, gz = L.px[i], L.py[j], L.pzc[k]
+    gx, gy, gz = L.px[i], L.py[j], ss_zp(L, i, j, k, 0, 0, 1)
     return ss_stretch(L.exyy, J, gy, gx[1] + gz[1], L, a + b) + ss_stretch(L.exyx, J, gx, gy[1] + gz[1], L, c + d)
 end
 # The parts of the loads Q (`ssbp3_q!`) at the point (i, j, k) from the x- and y-derivatives of the normal and shear strains
@@ -174,7 +196,7 @@ end
     Y = ss_dvcT(a -> @inbounds(G.AyWz[i, a, k] * Sxy[i, a, k]), j, ny, T) + ss_dvcT(b -> @inbounds(ss3_qx(q, F, i, j, b, nx, ny, nz)[2]), k, nz, T)
     Z = ss_dvcT(b -> @inbounds(q.CWy[i, j, b] * Sxz[i, j, b]), k, nz, T)
     J = ss_mem(L, i, j, k)
-    gx, gy, gz = L.px[i], L.pyc[j], L.pzc[k]
+    gx, gy, gz = L.px[i], L.pyc[j], ss_zp(L, i, j, k, 0, 1, 1)
     return -(ss_stretch(L.vxx, J, gx, gy[1] + gz[1], L, X) + ss_stretch(L.vxy, J, gy, gx[1] + gz[1], L, Y) +
              ss_stretch(L.vxz, J, gz, gx[1] + gy[1], L, Z))
 end
@@ -187,7 +209,7 @@ end
     X = ss_dvcT(a -> @inbounds(G.AxWz[a, j, k] * Sxy[a, j, k]), i, nx, T) + ss_dvcT(b -> @inbounds(ss3_qy(q, F, i, j, b, nx, ny, nz)[2]), k, nz, T)
     Z = ss_dvcT(b -> @inbounds(q.CWx[i, j, b] * Syz[i, j, b]), k, nz, T)
     J = ss_mem(L, i, j, k)
-    gx, gy, gz = L.pxc[i], L.py[j], L.pzc[k]
+    gx, gy, gz = L.pxc[i], L.py[j], ss_zp(L, i, j, k, 1, 0, 1)
     return -(ss_stretch(L.vyx, J, gx, gy[1] + gz[1], L, X) + ss_stretch(L.vyy, J, gy, gx[1] + gz[1], L, Y) +
              ss_stretch(L.vyz, J, gz, gx[1] + gy[1], L, Z))
 end
@@ -202,7 +224,7 @@ end
         ss_dcvT(b -> ss_pcvT(a -> ss_pcvT(c -> @inbounds(q.ByWx[i, a, c] * Syz[i, a, c]), b, nz), j, ny), k, nz, T)
     Z = ss_dcvT(b -> @inbounds(q.CWc[i, j, b] * Szz[i, j, b]), k, nz, T)
     J = ss_mem(L, i, j, k)
-    gx, gy, gz = L.pxc[i], L.pyc[j], L.pz[k]
+    gx, gy, gz = L.pxc[i], L.pyc[j], ss_zp(L, i, j, k, 1, 1, 0)
     return -(ss_stretch(L.vzx, J, gx, gy[1] + gz[1], L, X) + ss_stretch(L.vzy, J, gy, gx[1] + gz[1], L, Y) +
              ss_stretch(L.vzz, J, gz, gx[1] + gy[1], L, Z))
 end
@@ -246,7 +268,8 @@ ssbp_launch!(backend, f::SS_PML_S, args, nd, R::SSPML, cells) = foreach_region!(
 The PML of the operators `O` (`absorber = :pml`: `ratio` = 0, `:mpml`: the M-PML ratio) in layers of `na` nodes at the sides
 and the bottom, for sources up to `fcut` Hz and the time step `dtT`: the launch ranges `R` (`SSPML`) and the memory variables
 `state` (checkpoints). The profiles (d, α, 1/κ) of `cfs_profile` per axis at the nodes and between them: x (and y) from the
-node coordinates, both ends; z from the heights of the rows of the first column above its bottom, the bottom only.
+node coordinates, both ends; z (the bottom only) at the height of each point above the lowest node of the bottom (`ss_zp`),
+with the layer up to the lowest node of the row na + 1.
 """
 function ssbp_pml(O, na, ratio, fcut, dtT)
     (; N, nd, off, gsz, gax, Zm, par, pmlmem) = O
@@ -260,17 +283,25 @@ function ssbp_pml(O, na, ratio, fcut, dtT)
         f(y) = y <= hl ? prof(y, hl, 1e9, true) : prof(y, hr, L, false)
         return f.(x), f.((x[1:end-1] .+ x[2:end]) ./ 2)
     end
-    # (z: the rows of the first column, the same on every process)
-    first_col = all(d -> off[d] == 0, 1:N-1)
-    zc = cv_sum(par, first_col ? vec(Zm[ntuple(_ -> 1, N - 1)..., :]) : zeros(gsz[N]))
-    zr = (zc .- zc[1]) ./ 1e3
-    zaxis = (prof.(zr, zr[na+1], 1e9, true), prof.((zr[1:end-1] .+ zr[2:end]) ./ 2, zr[na+1], 1e9, true))
+    # (z: the heights of the nodes of the rows 1:na+1 above the lowest node of the bottom, km; the top of the layer: the lowest
+    # node of the row na + 1. From the whole mesh: the same on every process)
+    cols = ntuple(_ -> Colon(), N - 1)
+    size(Zm) == nd || error("ssbp_pml: the node heights are not those of the window")
+    zmin = -cv_max(par, -minimum(Zm[cols..., 1]))
+    # (a curved bottom: the layer under its higher parts is cut short; decided from the whole mesh, told by rank 0)
+    dzb, drow = cv_max(par, maximum(Zm[cols..., 1])) - zmin, -cv_max(par, -minimum(Zm[cols..., 2] .- Zm[cols..., 1]))
+    dzb > 1e-3 * drow && (par === nothing || par.me == 0) &&
+        @warn @sprintf("absorber = :%s: the bottom of the mesh is not flat (its nodes span %.4g m): the bottom layer of the PML is matched only to a flat bottom, and its reflections rise to several percent (below 1 %% on a flat one). Make the deep rows flat (e.g. `curvilinear_mesh`)",
+                       ratio == 0 ? "pml" : "mpml", dzb)
+    ht =(-cv_max(par, -minimum(Zm[cols..., na+1])) - zmin) / 1e3
+    zprof = (; zh=O.dev(FT.((Zm[cols..., 1:na+1] .- zmin) ./ 1e3)), zt=FT(ht), zit=FT(1 / ht),
+             zd=FT(cfs_profile(0.0, ht, 1e9, na, fcut)[1]), za=FT(cfs_profile(ht, ht, 1e9, na, fcut)[2]))
     hax = ntuple(d -> axis((gax[d] .- gax[d][1]) ./ 1e3), N - 1)
     dev(v) = O.dev([FT.(t) for t in v])
     # (the window of this process: nodes off+1:off+nd, the points between nodes off+1:off+nd-1)
     win(a, d) = (dev(a[1][off[d]+1:off[d]+nd[d]]), dev(a[2][off[d]+1:off[d]+nd[d]-1]))
-    (px, pxc), (pz, pzc) = win(hax[1], 1), win(zaxis, N)
-    prof_ = N == 3 ? (; px, pxc, py=win(hax[2], 2)[1], pyc=win(hax[2], 2)[2], pz, pzc) : (; px, pxc, pz, pzc)
+    px, pxc = win(hax[1], 1)
+    prof_ = merge(N == 3 ? (; px, pxc, py=win(hax[2], 2)[1], pyc=win(hax[2], 2)[2]) : (; px, pxc), zprof)
     # the layers (global node ranges): x-sides over the whole y and depth; 3D: y-sides between them; the bottom between the
     # sides; the interior. A side layer from the node na + 1 inwards is undamped, but the point between the nodes na and
     # na + 1 (right: nx - na and nx - na + 1) is damped: the right layer starts at node nx - na

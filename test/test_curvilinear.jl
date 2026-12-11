@@ -1464,6 +1464,33 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test e[:pml] < lim.pml && e[:mpml] < lim.mpml
             @test 10e[:pml] < e[:cerjan] && 2e[:mpml] < e[:cerjan] < e[:impedance]
         end
+        # rows following a hill (0.8 km) down to a flat bottom at 6 km (as `curvilinear_mesh`): the bottom layer stretches z at
+        # the height of each point, not at the depth of its row. (Measured, 121 × 61 against 481 × 241, 8 s: P-SV PML 0.52 %,
+        # M-PML 5.7 %; SH 0.53 %, 2.5 %; with the profile of the rows of the first column 3.6 %, 7.3 %; 2.4 %, 4.5 %.) A curved
+        # bottom: a warning
+        function mkh(nx, nz; bottom=false)
+            x = range(-h * (nx - 1) / 2, h * (nx - 1) / 2, length=nx)
+            Z = [-h * (nz - k) + 0.8 * exp(-x[i]^2 / 2) * (bottom ? 1.0 : max(0.0, 1 - h * (nz - k) / 6)) for i in 1:nx, _ in 1:1, k in 1:nz]
+            X = [x[i] for i in 1:nx, _ in 1:1, k in 1:nz]
+            o = ones(size(X))
+            return CartData(X, zero(X), Z, (; rho=2600 .* o, vp=4.0 .* o, vs=2.3 .* o))
+        end
+        zh(x, d) = 0.8 * exp(-x^2 / 2) * max(0.0, 1 - d / 6) - d
+        sth = [[Station("s$x", Float64(x), 0.0, zh(x, 0.0)) for x in (-3.5, 0, 3.5)]; Station("d", 3.5, 0.0, zh(3.5, 3.5));
+               Station("g", -3.8, 0.0, zh(-3.8, 3.8)); Station("c", 0.0, 0.0, zh(0.0, 3.9))]
+        for (wave, src, lim) in ((:psv, MomentTensorSource(2.0, 0.0, zh(2.0, 2.0), 1e15, (1.0, 0.0, 0.6, 0.0, 0.7, 0.0); trise=0.5), (; pml=0.01, mpml=0.065)),
+                                 (:sh, ForceSource(2.0, 0.0, zh(2.0, 2.0); fy=1e15, trise=0.5), (; pml=0.01, mpml=0.035)))
+            r0 = simulate(mkh(121, 61); grid=:curvilinear, sbp=:staggered, wave, tmax=0.05, sources=src, T=Float64, verbose=false)
+            kw = (; grid=:curvilinear, sbp=:staggered, wave, dt=0.9(r0.t[2] - r0.t[1]), tmax=8.0, sources=src, stations=sth, T=Float64,
+                  verbose=false, check_resolution=false)
+            ref = simulate(mkh(481, 241); kw..., absorber=:impedance)
+            err(r) = maximum(n -> norm(r.v[:, :, n] .- ref.v[:, :, n]) / norm(ref.v[:, :, n]), eachindex(sth))
+            @test err(@test_logs simulate(mkh(121, 61); kw..., absorber=:pml)) < lim.pml
+            @test err(simulate(mkh(121, 61); kw..., absorber=:mpml)) < lim.mpml
+        end
+        @test_logs (:warn, r"bottom of the mesh is not flat") simulate(mkh(121, 61; bottom=true); grid=:curvilinear, sbp=:staggered,
+                                                                       tmax=0.1, sources=ForceSource(0.0, 0.0, -2.0; fz=1e15, trise=0.5), T=Float64, verbose=false,
+                                                                       check_resolution=false, absorber=:pml)
         # long-time stability: 100 s on a coarse mesh (h = 100 m, 10 × 3 km), growth = max |v| in the last 20 s / in the first
         # 20 s. TTI with attenuation and a hill inside the right layers, a fluid layer reaching the layers, strong TTI, and a
         # soft surface layer (vs 0.35 over 3.35 km/s; issue #6). (Measured: ≤ 4e-4 but the soft layer, 0.14–0.19 (P-SV M-PML)
