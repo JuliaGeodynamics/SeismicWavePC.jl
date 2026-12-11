@@ -1237,6 +1237,13 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test all(errors(simulate(m; kw..., absorber=ab, sources=wave(:p, 20.0), T=Float64), wave(:p, 20.0)) .< (0.013, 0.004, 6e-4))
         end
         @test_throws "must keep 65 nodes from the sides" simulate(m; kw..., absorber=:pml, na=55, tmax=0.1, sources=wave(:p, 20.0), T=Float64)
+        # a scatterer in the box (vp and vs 20 % lower): outside the box its field, which the PML absorbs and the impedance
+        # absorber partly reflects. (Measured against a model 3 times as wide and deep, trise 1 s, 12 s, the maximum error
+        # at a station 12 km from the centre: PML 5e-4, M-PML 4.9e-3, sponge 2.7e-2, impedance 4.4e-2)
+        blob = @. max(0, 1 - ((X - 1)^2 + (Z + 5)^2) / 2.0^2)^2
+        msc = addfield(mesh, merge(base, (; vp=base.vp .* (1 .- 0.2 .* blob), vs=base.vs .* (1 .- 0.2 .* blob))))
+        rsc = Dict(ab => simulate(msc; kw..., absorber=ab, sources=wave(:p, 20.0), T=Float64).v[:, :, 2] for ab in (:pml, :impedance))
+        @test norm(rsc[:pml] - rsc[:impedance]) > 1e-3 * norm(rsc[:impedance])
         body = @. ((X - 1) / 3)^2 + ((Z + 6) / 2)^2 <= 1
         rq = simulate(addfield(mesh, merge(base, (; Qp=ifelse.(body, 1e9, Inf), Qs=ifelse.(body, 1e9, Inf)))); kw..., sources=wave(:p, 20.0), dt, T=Float64)
         @test norm(rq.v - r20.v) < 1e-8 * norm(r20.v)
@@ -1588,6 +1595,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         gk = (; grid=:curvilinear, sbp=:staggered, tmax=0.5, T=Float64, sources=k.sources)
         obs = simulate(models[:tq]; gk..., stations=k.stations, verbose=false)
         @test_throws "misfit gradients with absorber = :pml are not supported" misfit_gradient(models[:tq], obs; gk..., absorber=:pml)
+        @test_throws "misfit gradients with absorber = :mpml are not supported" misfit_gradient(models[:tq], obs; gk..., absorber=:mpml)
     end
     cvpart(3) && @testset "staggered SBP 2/1 in 3D (sbp = :staggered): energy, TTI, against the collocated solver" begin
         topo3(x, y) = 0.8 * exp(-(x^2 + (y - 0.5)^2) / (2 * 2.0^2))
@@ -2504,6 +2512,39 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             end
             @test collect(sa[1].M) ./ a ≈ collect(s1[1].M) rtol = 1e-6
             @test [sa[1].x, sa[1].z] ./ a^2 ≈ [s1[1].x, s1[1].z] rtol = 1e-6
+        end
+        # 2D SH (a TeleseismicWave: the C̄66 terms; a force with its source gradients), TTI and Q, the illumination; stations at
+        # 1 km depth and a strong scatterer, so that the residual is well above 1e-3 of the traces (Float32 rounds the traces:
+        # at a residual of 4e-4 of the traces Float32 and Float64 gradients differ by 8–15 %, at 0.14 by 2e-6)
+        msh = curvilinear_mesh(range(-12, 12, length=97), [x -> 0.0, x -> -3.0]; dz=0.25, bottom=-15, sbp=:staggered)
+        Xh, Zh = msh.x.val, msh.z.val
+        bh = @. max(0, 1 - ((Xh - 0.3)^2 + (Zh + 3.4)^2) / 1.5^2)^2
+        loh = Zh .< -3.0 - 1e-9
+        baseh = (; rho=ifelse.(loh, 2800.0, 2400.0), vp=ifelse.(loh, 6.0, 4.0) .* (1 .- 0.05 .* bh), vs=ifelse.(loh, 3.4, 2.3) .* (1 .- 0.05 .* bh),
+                 Qs=@.(ifelse(bh > 0.05, 40.0, Inf)), epsilon=0.15 .* bh, delta=0.05 .* bh, gamma=0.1 .* bh, tilt=30 .* bh)
+        mh, moh = addfield(msh, baseh), addfield(msh, merge(baseh, (; vs=baseh.vs .* (1 .- 0.2 .* bh))))
+        sth = [Station("s$x", Float64(x) + 0.1, 0.0, -1.0) for x in -4:2:4]
+        ah = 2.0^-60
+        for (src, force) in ((amp -> TeleseismicWave(:sh; angle=20.0, box=(-6.0, 6.0, -8.0), t0=1.0, trise=1.0, amplitude=1e-6 * amp), false),
+                             (amp -> ForceSource(-1.0, 0.0, -6.0; fy=1e15 * amp, t0=0.3, trise=0.8), true))
+            kh(amp) = (; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=6.0, sources=src(amp), dt=0.02, check_resolution=false)
+            obsh(amp) = simulate(moh; kh(amp)..., T=Float64, stations=sth, verbose=false)
+            o1 = obsh(1.0)
+            @test norm(simulate(mh; kh(1.0)..., T=Float64, stations=sth, verbose=false).v - o1.v) > 0.01 * norm(o1.v)
+            J1, g1, s1 = misfit_gradient(mh, o1; kh(1.0)..., T=Float32, illumination=true)
+            Ja, ga, sa = misfit_gradient(mh, obsh(ah); kh(ah)..., T=Float32, illumination=true)
+            J64, g64, _ = misfit_gradient(mh, o1; kh(1.0)..., T=Float64, illumination=true)
+            @test Ja / ah^2 ≈ J1 rtol = 1e-5
+            @test J1 ≈ J64 rtol = 1e-3
+            for f in keys(g1.fields)
+                norm(g1.fields[f]) > 0 || continue
+                @test norm(ga.fields[f] ./ ah^2 .- g1.fields[f]) <= 1e-5 * norm(g1.fields[f])
+                @test norm(g1.fields[f] .- g64.fields[f]) <= 1e-3 * norm(g64.fields[f])
+            end
+            if force
+                @test collect(sa[1].F) ./ ah ≈ collect(s1[1].F) rtol = 1e-5
+                @test [sa[1].x, sa[1].z] ./ ah^2 ≈ [s1[1].x, s1[1].z] rtol = 1e-5
+            end
         end
     end
     cvpart(6) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (3D)" begin

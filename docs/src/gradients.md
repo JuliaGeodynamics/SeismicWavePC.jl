@@ -97,5 +97,7 @@ background, scattered = born(model, δm; dt, nt, sources, stations)
   adjoint runs with the residuals and the forward wavefield scaled by powers of two (exact) to a largest value near 1, and
   the gradient is scaled back on the host in Float64. Unscaled, its products would be Float32 subnormal numbers (in SI
   ~10⁻²⁹ per node with a teleseismic wave of the default amplitude, 10⁻⁶ m), which GPUs flush to zero; so Metal agrees
-  with the CPU to ~4·10⁻⁴ (3D TTI with Q, as Float32 with Float64), also at 10⁻¹² m. Pass `dt`: the automatic time step depends on the model, so finite differences of `simulate` against
+  with the CPU to ~4·10⁻⁴ (3D TTI with Q, as Float32 with Float64), also at 10⁻¹² m. Float32 rounds the forward traces
+  (~10⁻⁷ of their peak), so its gradients lose accuracy as the residual approaches 10⁻³ of the traces (2D SH, a weak
+  scatterer seen early: 8–15 % against Float64 at a residual of 4·10⁻⁴ of the traces, 2·10⁻⁶ at 0.14). Pass `dt`: the automatic time step depends on the model, so finite differences of `simulate` against
   `born` need the same `dt`.

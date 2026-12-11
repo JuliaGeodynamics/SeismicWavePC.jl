@@ -1,6 +1,8 @@
 # Type stability: JET must not find runtime dispatch in SeismicWavePC, except at the boundaries with
 # GeophysicalModelGenerator (whose CartData stores coordinates and fields untyped) and in Printf output.
 using Test, JET, NCDatasets, InteractiveUtils
+using LinearAlgebra: norm
+using Random: Xoshiro
 
 @testset "type stability (JET)" begin
     model = test_model(:psv)
@@ -238,9 +240,11 @@ wavefield_allocated(W) = (SeismicWavePC.ssbp_wavefield!(W); @allocated SeismicWa
     end
 end
 
-# The time steps of the staggered SBP solver (`ssbp_steps!`, behind the function barrier of `ssbp_setup`) allocate nothing:
-# sources, stations, sponge, PML (with its guard), teleseismic wave (P-SV, SH, 3D), frames to a callback (models of < 4096
-# nodes: one task per loop, no threads to start), and JET finds no runtime dispatch in them
+# The time steps of the staggered SBP solver (`ssbp_steps!`, behind the function barrier of `ssbp_setup`) allocate nothing
+# with one thread (or models of < 4096 nodes: one task per loop, no threads to start): sources, stations, sponge, PML (with
+# its guard), teleseismic wave (P-SV, SH, 3D), frames to a callback; and JET finds no runtime dispatch in them. (With threads
+# every launch allocates its tasks: 6.5 kB per step with 4 threads, 9.8 kB with the PML (more launches); on Metal 4.9 and
+# 17.6 kB.)
 ssbp_steps_allocated(P, its) = @allocated SeismicWavePC.ssbp_steps!(P, its)
 adjoint_step_allocated(A, F, E, H, H2, Y, dt) = @allocated (A.strains!(E, F); A.grad!(H, H2, E, dt); A.cst!(Y, H, H2))
 divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.nd)
@@ -451,5 +455,64 @@ end
         hot = filter(r -> !any(b -> occursin(b, sprint(show, r)), ("format(", "source_stf(", "amp_row(", "fill_row!(")), reports)
         foreach(r -> println(sprint(show, r)), hot)
         @test isempty(hot)
+    end
+end
+
+# The kernels of the PML regions (the x, y and z parts of every derivative, each stretched) without damping (d = 0, κ = 1:
+# the stretch is the identity) give one stress and one momentum update of the plain kernels to rounding: 2D P-SV, SH, 3D,
+# with TTI, attenuation, a fluid layer, topography and a curved interface into the layers. (The stresses are random of
+# order 1e10, the velocities of order 1, so that both updates change their fields measurably.)
+@testset "staggered SBP: the PML kernels without damping are the plain ones" begin
+    SW = SeismicWavePC
+    function split_errors(opsf, model, na)
+        O = opsf(model; absorber=:pml, na, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=SW.KernelAbstractions.CPU(),
+                 T=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false)
+        dt = 1e-3
+        pml = SW.ssbp_pml(O, na, 0.0, 2.0, dt)
+        # (no damping: the profiles of x and y, shared by all regions, (d, α, 1/κ) = (0, 3, 1); z: every point above the layer)
+        L = pml.R.m[1][2][3]
+        for k in (:px, :pxc, :py, :pyc)
+            haskey(L, k) && fill!(getfield(L, k), (0.0, 3.0, 1.0))
+        end
+        fill!(L.zh, 2 * L.zt)
+        mom!, str! = O.ranges(pml.R)
+        vc = O.attenuation ? SW.memory_coefficients(O.ts, dt, Float64) : nothing
+        names = [k for k in keys(O.F) if getfield(O.F, k) isa AbstractArray]
+        arrs = [getfield(O.F, k) for k in names]
+        rng = Xoshiro(1)
+        s0 = [randn(rng, size(A)) .* (startswith(string(k), "S") ? 1e10 : 1.0) for (k, A) in zip(names, arrs)]
+        function run(f)
+            foreach(copyto!, arrs, s0)
+            f()
+            return map(copy, arrs)
+        end
+        err, change = 0.0, Inf
+        for (plain, split, field) in ((() -> O.stress!(vc, dt), () -> str!(vc, dt), "S"), (() -> O.momentum!(dt, true), () -> mom!(dt, true), "V"))
+            a, b = run(plain), run(split)
+            err = max(err, maximum(norm(x - y) / max(norm(x), 1e-300) for (x, y) in zip(a, b)))
+            # (how much the update changes its fields: the test is sensitive to errors of the split parts)
+            change = min(change, maximum(norm(x - z) / norm(z) for (k, x, z) in zip(names, a, s0) if startswith(string(k), field)))
+        end
+        return err, change
+    end
+    mesh = curvilinear_mesh(range(-3, 3, length=41), [x -> 0.4 * sin(1.7x), x -> -1.5 + 0.2 * cos(2x)]; dz=0.15, bottom=-4, sbp=:staggered)
+    X, Z = mesh.x.val, mesh.z.val
+    o = ones(size(X))
+    low = Z .< -1.5 .+ 0.2 .* cos.(2 .* X) .- 1e-9
+    f2 = (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0), vs=ifelse.(low, 3.4, 2.3), Qp=120 .* o, Qs=60 .* o, epsilon=0.1 .* o,
+          delta=0.05 .* o, gamma=0.08 .* o, tilt=20 .+ 5 .* X)
+    mesh3 = curvilinear_mesh(range(-2, 2, length=25), range(-2, 2, length=23), [(x, y) -> 0.3 * sin(1.9x + 0.4) * cos(1.3y), (x, y) -> -1.2 + 0.15 * cos(2x + y)];
+                             dz=0.2, bottom=-3, sbp=:staggered)
+    X3, Y3, Z3 = mesh3.x.val, mesh3.y.val, mesh3.z.val
+    o3 = ones(size(X3))
+    low3 = Z3 .< -1.2 .+ 0.15 .* cos.(2 .* X3 .+ Y3) .- 1e-9
+    f3 = (; rho=ifelse.(low3, 2800.0, 2400.0), vp=ifelse.(low3, 6.0, 4.0), vs=ifelse.(low3, 3.4, 2.3), Qp=120 .* o3, Qs=60 .* o3, epsilon=0.1 .* o3,
+          delta=0.05 .* o3, gamma=0.08 .* o3, tilt=25 .+ 5 .* X3, azimuth=40 .+ 10 .* Y3)
+    for (opsf, m, na) in ((SW.ssbp_operators, addfield(mesh, f2), 6),                                                   # P-SV TTI Q
+                          (SW.ssbp_operators, addfield(mesh, (; rho=f2.rho, vp=f2.vp, vs=ifelse.(low, 3.4, 0.0))), 6),  # a fluid layer
+                          (SW.ssbp_sh_operators, addfield(mesh, f2), 6),                                                # SH TTI Q
+                          (SW.ssbp3_operators, addfield(mesh3, f3), 5))                                                 # 3D TTI Q
+        err, change = split_errors(opsf, m, na)
+        @test err < 1e-12 && change > 1e-9
     end
 end

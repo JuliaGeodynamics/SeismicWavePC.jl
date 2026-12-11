@@ -63,7 +63,7 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   bottom, with the profiles and auxiliary differential equations of the collocated solver (the frequency shift from
   the highest source frequency, `fq_max` without sources); `:mpml` the multiaxial PML
   (the damping of each direction plus `mpml_ratio` (0.1) times that of the others). The stretching follows the physical
-  axes, not ξ and η: with vertical columns ∂x = ∂ξ + (∂η/∂x) ∂η is stretched as a whole with the profile of x, and
+  axes, not ξ and η: with vertical columns ∂x = (∂ξ/∂x) ∂ξ + (∂η/∂x) ∂η is stretched as a whole with the profile of x, and
   ∂z = (∂η/∂z) ∂η with that of z at the height of each point above the lowest node of the bottom (so a function of z
   also where the rows are inclined; the layer reaches up to the lowest node of the row `na + 1`). Each strain rate and each part of −𝔅ᵀ W σ
   keeps a memory variable in the layers only, and the stretched strain rates go through the constitutive code as they
