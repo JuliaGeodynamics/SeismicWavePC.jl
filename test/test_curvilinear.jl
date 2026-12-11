@@ -5,10 +5,11 @@ using SeismicWavePC, GeophysicalModelGenerator, LinearAlgebra, NCDatasets, Test
 const SW = SeismicWavePC
 isdefined(@__MODULE__, :rayleigh_modes) || include("rayleigh_modes.jl")
 
-# CI runs the testsets in five parts, as parallel jobs (runtests.jl: "curvilinear:1", "curvilinear:2", "curvilinear:3" = the
-# staggered SBP solvers, "curvilinear:4" = their Born modelling and misfit gradients, "curvilinear:5" = the PMLs (the
-# multiaxial PML of the collocated solver, the PML and M-PML of the staggered one) and the gradients at small amplitudes;
-# default: all)
+# CI runs the testsets in six parts of about 10 min each (locally, 2 threads), as parallel jobs (runtests.jl: "curvilinear:1",
+# "curvilinear:2", "curvilinear:3" = the staggered SBP solvers, "curvilinear:4" = their Born modelling and misfit gradients
+# with point sources, "curvilinear:5" = the PMLs (the multiaxial PML of the collocated solver, the PML and M-PML of the
+# staggered one) and the gradients with a 2D P-SV teleseismic wave, "curvilinear:6" = those with SH and 3D teleseismic
+# waves and the gradients at small amplitudes; default: all)
 cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || string(k) in Main.TEST_PARTS[]
 
 @testset verbose = true "curvilinear" begin
@@ -824,7 +825,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test sum(g.fields[f] .* δ) ≈ fd rtol = 1e-5
         end
     end
-    cvpart(1) && @testset "teleseismic waves (TF/SF injection): exact background, gradient" begin
+    cvpart(2) && @testset "teleseismic waves (TF/SF injection): exact background, gradient" begin
         # a layer over a half-space: inside the box the total field is the background (exact, layered), outside nothing
         Lb = SW.Layers([0.0, 3000.0], [2400.0, 2800.0], [2400 * (4000.0^2 - 2 * 2300.0^2), 2800 * (6000.0^2 - 2 * 3400.0^2)],
                        [2400 * 2300.0^2, 2800 * 3400.0^2])
@@ -2260,7 +2261,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         _, adj = L2Misfit()(b0.v, obs3.v, obs3.t)
         @test sum(adj .* δd.v) ≈ sum(k -> sum(gt3.fields[k] .* δt3[k]), keys(δt3)) rtol = 1e-10
     end
-    cvpart(4) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (2D P-SV)" begin
+    cvpart(5) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (2D P-SV)" begin
         # a P wave from below into a box around a body (Q, VTI, a tilt) in two flat layers, Cerjan sponge. The source terms
         # depend on the coefficients along the box boundary (the incoming field from the tables: fixed): Born against
         # central differences inside the box and on the strips (small steps: the model must stay layered there), the
@@ -2318,7 +2319,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
         @test_throws "on one process only" misfit_gradient(m, obs; kw..., nproc=2)
     end
-    cvpart(4) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (SH)" begin
+    cvpart(6) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (SH)" begin
         # the model of the P-SV test with γ, an SH wave; on the strips also at the interface row, where the incoming σxy
         # scales with C̄66 of the scheme (its derivative in Born and the gradient)
         mesh = curvilinear_mesh(range(-10, 10, length=81), [x -> 0.0, x -> -3.0]; dz=0.25, bottom=-12, sbp=:staggered)
@@ -2370,7 +2371,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         _, g32, _ = misfit_gradient(m, obs; kw..., T=Float32)
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
     end
-    cvpart(5) && @testset "staggered SBP 2/1: misfit gradients at small amplitudes (Float32: the scaled adjoint)" begin
+    cvpart(6) && @testset "staggered SBP 2/1: misfit gradients at small amplitudes (Float32: the scaled adjoint)" begin
         # The gradient is quadratic in the amplitude of the sources. The adjoint runs with the residuals and the forward field
         # scaled by powers of two (exact), so that Float32 keeps this to rounding also where the products of both would be
         # subnormal numbers (GPUs flush them to zero; the CPU loses digits): 3D TTI with Q and a TeleseismicWave of the
@@ -2432,7 +2433,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test [sa[1].x, sa[1].z] ./ a^2 ≈ [s1[1].x, s1[1].z] rtol = 1e-6
         end
     end
-    cvpart(4) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (3D)" begin
+    cvpart(6) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (3D)" begin
         # a P wave into a box around a TTI body with Q in two flat layers; the gradient's forward run takes the scratch fields
         # on the whole grid (`scratch = :full`): its J is that of `simulate`. The dot test against Born with perturbations
         # inside the box and on the regions around it at once; Born against central differences for some

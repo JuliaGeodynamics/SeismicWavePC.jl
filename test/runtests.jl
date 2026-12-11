@@ -17,6 +17,7 @@ const GROUPS = Dict("mpi1" => ["mpi:forward,gradient,born"],
                     "curvilinear3" => ["curvilinear:3"],
                     "curvilinear4" => ["curvilinear:4"],
                     "curvilinear5" => ["curvilinear:5"],
+                    "curvilinear6" => ["curvilinear:6"],
                     "other" => ["born", "anisotropy", "distributed", "sources", "validation", "models"])
 const TEST_PARTS = Ref(String[])            # the parts of the file being run (empty: all; read by the test files)
 group = get(ENV, "SWPC_TEST_GROUP", "")
