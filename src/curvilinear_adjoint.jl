@@ -193,7 +193,18 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
         residual!, force_grad! = residual3_cv!, force3_grad_cv!
     end
     nst = length(sel)
-    Rres = dev(FT.(adj[:, :, sel]))
+    # Scales (powers of two, exact): the adjoint runs with the residuals × sR and takes the forward field × sF (the copies of
+    # the backward pass, the incoming field of a teleseismic wave, the forces in the gradient of 1/ρJ), both of a largest
+    # value near 1; the host divides the results by them. Unscaled, the products of both fields in the gradient are Float32
+    # subnormal numbers for weak sources (e.g. ~1e-30 per node for a moment of 1 N m), which GPUs flush to zero
+    vmax = maximum(abs, all_traces()[:, 1:nV, :]; init=0.0)
+    for h in values(ckpt), hb in h, V in hb[1:nV]
+        vmax = max(vmax, Float64(maximum(abs, V; init=zero(FT))))
+    end
+    vmax = cv_max(par, max(vmax, maximum(B -> maximum(V -> Float64(maximum(abs, V)), comps(B, vn)), blocks)))
+    sR, sF = ss_pow2(maximum(abs, adj; init=0.0)), ss_pow2(vmax)
+    sFT = FT(sF)
+    Rres = dev(FT.(adj[:, :, sel] .* sR))
     # 2. the adjoint fields, operator blocks and gradient accumulators
     # (host arrays: the columns of the window of this process, index - (ow, owy))
     weights(H) = N == 2 ? [Hξ[i+c.ow] * h for i in axes(H.kmap, 1), h in sbp_weights(H.nz, H.hη)] :
@@ -444,6 +455,10 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
                     q[b][3nV+k] .= q[b][nV+k] .- Finc[b][k]
                 end
             end
+            for b in 1:nb                                      # (the forward copies × sF)
+                foreach(A -> (A .*= sFT), q[b])
+                pml && foreach(A -> (A .*= sFT), pstore[it-s0+1][b])
+            end
         end
         for it in s1:-1:s0
             n = it - 1
@@ -452,7 +467,7 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
             # moment tensors (stress glut, after the stress update)
             nM > 0 && run_once!(backend, moment_sens_cv!, (AM, Wmb.out[1], Adj, MSb, window_step!(Wmb, it), dtT, Val(sn)))
             c.sponge && foreach(b -> foreach(S -> S .*= blocks[b].gs, comps(Adj[b], sn)), 1:nb)      # (the sponge is diagonal)
-            c.ntw > 0 && foreach_item!(backend, tf_grad_stress!, (Grad, Adj, slim(lite, (CV_METRIC..., :V1, :tilt, :azim)), Mv, c.TW, tf_time(c.clock, c.tbeg + (n + 0.5) * c.dt, FT), dtT, c.tfkind), c.ntw)
+            c.ntw > 0 && foreach_item!(backend, tf_grad_stress!, (Grad, Adj, slim(lite, (CV_METRIC..., :V1, :tilt, :azim)), Mv, c.TW, tf_time(c.clock, c.tbeg + (n + 0.5) * c.dt, FT), dtT * sFT, c.tfkind), c.ntw)
             # stress update: gradient (λ, μ, τ) and v̄ += dt Gᵀ (C₁ σ̄ - Cτ Q)
             for b in 1:nb, k in 1:nV
                 copyto!(Win[b][k], q[b][nV+k])
@@ -484,11 +499,11 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
             # momentum v^{n+1/2} = P v^{n-1/2} + Q dt (1/ρJ) A σⁿ (+ forces): gradient (1/ρJ, damping) and σ̄ += Aᵀ(...)
             if nF > 0
                 lf = window_step!(Wfb, it)
-                run_once!(backend, force_grad!, (Grad, Adj, FSb, lf, dtT))
+                run_once!(backend, force_grad!, (Grad, Adj, FSb, lf, dtT * sFT))
                 run_once!(backend, force_sens_cv!, (AF, Wfb.out[1], Adj, slim(blocks, (:iρJ,)), FSb, lf, dtT, Val(vn)))
             end
             c.sponge && foreach(b -> foreach(V -> V .*= blocks[b].gs, comps(Adj[b], vn)), 1:nb)
-            c.ntw > 0 && foreach_item!(backend, tf_grad_momentum!, (Grad, Adj, slim(lite, (CV_METRIC..., :V1)), c.TW, tf_time(c.clock, c.tbeg + n * c.dt, FT), dtT, c.tfkind), c.ntw)
+            c.ntw > 0 && foreach_item!(backend, tf_grad_momentum!, (Grad, Adj, slim(lite, (CV_METRIC..., :V1)), c.TW, tf_time(c.clock, c.tbeg + n * c.dt, FT), dtT * sFT, c.tfkind), c.ntw)
             for b in 1:nb
                 g, B = Grad[b], blocks[b]
                 for (k, ab) in enumerate(comps(B, an))
@@ -536,12 +551,13 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     gρ, gvp, gvs, gε, gδ, gγ, gqp, gqs, gL, gθ, gφ = (zeros(nx, ny, nzt) for _ in 1:11)
     f = model.fields
     for (b, H) in enumerate(hostblocks)
-        g = map(x -> x isa Tuple ? map(A -> Float64.(Array(A)), x) : x === nothing ? nothing : Float64.(Array(x)), Grad[b])     # (loop-local)
+        unscale(A) = Float64.(Array(A)) ./ (sR * sF)
+        g = map(x -> x isa Tuple ? map(unscale, x) : x === nothing ? nothing : unscale(x), Grad[b])     # (loop-local)
         hf = (; rho=H.ρ, vp=H.vp, vs=H.vs, ε=H.ε, δ=H.δ, γ=H.γ, taup=H.taup, taus=H.taus)
         own = N == 2 ? CartesianIndices((hx+1:hx+c.no, 1:H.nz)) : CartesianIndices((hx+1:hx+c.nox, hx+1:hx+c.noy, 1:H.nz))
         off = N == 2 ? CartesianIndex(ox, 0) : CartesianIndex(ox, oy, 0)                     # local -> global
         offw = N == 2 ? CartesianIndex(ox - c.ow, 0) : CartesianIndex(ox - c.ow, oy - c.owy, 0)   # local -> window
-        Lh = L === nothing ? nothing : Float64.(Array(L[b]))
+        Lh = L === nothing ? nothing : Float64.(Array(L[b])) ./ sF^2
         r0 = H.kmap[CartesianIndex(ntuple(_ -> 1, N - 1)..., 2)] - 2           # the mesh row of the block's node k: r0 + k
         for Il in own
             Ig, I = Il + off, Il + offw
@@ -577,7 +593,7 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     vti = merge(aniso ? (; epsilon=gε, delta=gδ, gamma=gγ) : (;), tilted_ ? (tilt3 ? (; tilt=gθ, azimuth=gφ) : (; tilt=gθ)) : (;))
     grad = CartData(model.x.val, model.y.val, model.z.val, merge((; rho=gρ .* rho_unit, vp=gvp .* 1e3, vs=gvs .* 1e3), vti, (; Qp=gqp, Qs=gqs), ill))
     flush!(Wfb); flush!(Wmb)
-    return J, grad, curvilinear_source_gradients(c, sh ? 1 : N, AF, gmF, AM, gmM)
+    return J, grad, curvilinear_source_gradients(c, sh ? 1 : N, Array(AF) ./ sR, gmF ./ sR, Array(AM) ./ sR, gmM ./ sR)
 end
 
 """

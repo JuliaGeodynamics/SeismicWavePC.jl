@@ -78,8 +78,11 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
   split. Results are identical to a run on one process. With `sbp = :staggered` too (bit for bit as one process with the same `dt`; GPUs with MPI not yet tested).
 - **Gradients and Born modelling:** [`misfit_gradient`](@ref) (2D and 3D, attenuation, MPI, GPUs) uses the exact
   discrete adjoint (`checkpoint_steps` as on the staggered grid); the gradient is per model node. Source gradients
-  (location, moment tensor, force, timing, source time function) as on the staggered grid. [`born`](@ref) works as on the staggered
-  grid (also with attenuation, on GPUs and with MPI).
+  (location, moment tensor, force, timing, source time function) as on the staggered grid. In Float32 the adjoint runs with
+  the residuals and the forward wavefield scaled by powers of two (exact) to a largest value near 1, and the gradient is
+  scaled back on the host in Float64: weak sources (e.g. 1 N m) no longer give Float32 subnormal products, which GPUs flush
+  to zero (Metal against the CPU: 3·10⁻⁶ to 2.5·10⁻³ from 10¹⁵ down to 10⁻⁶ N m, instead of errors of 100 %). [`born`](@ref)
+  works as on the staggered grid (also with attenuation, on GPUs and with MPI).
 - **Anisotropy (VTI)** as on the staggered grid (fields `epsilon`, `delta`, `gamma`; the symmetry axis stays vertical on the
   deformed mesh), also in gradients and Born modelling. **Tilted axes (TTI)** with the fields `tilt` and `azimuth` (see
   [Tilted symmetry axis (TTI)](@ref)), with gradients, Born modelling, PMLs and teleseismic waves.
