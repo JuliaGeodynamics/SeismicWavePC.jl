@@ -338,28 +338,36 @@ end
 
 # ------------------------------------------------------------------ the guard
 
-"Energies (Σ v²) after the last source term above this many times the reference stop a simulation with a PML."
+"Kinetic energies after the last source term above this many times the reference stop a simulation with a PML."
 const SS_PML_GROWTH = 100.0
 """
 The guard of the PML (no proof of stability; the tests measure where it is stable): after the last source term (`g.tact`)
-the energy cannot grow. The reference `g.E` is the largest kinetic energy (Σ v² over the own unknowns of all processes, at
-the checks of `ssbp_steps!`) up to the first check after `g.tact`, frozen from then on (`g.frozen`): a later energy above
+the energy cannot grow, and the kinetic energy (Σ M v², `ss_kinetic`) not above it. The reference `g.E` is the largest
+kinetic energy (over the own unknowns of all processes, at the checks of `ssbp_progress`, every `P.every` steps) up to the
+first check after `g.tact`, frozen from then on (`g.frozen`; both in the checkpoints): a later kinetic energy above
 `SS_PML_GROWTH` times it is an instability of the layers, an error. (A running maximum would follow a slow exponential
 growth.) A growth that reaches Inf or NaN earlier stops the simulation in `ssbp_progress`.
 """
 function ss_pml_guard(g, P, it)
-    e = cv_sum(P.par, sum(V -> Float64(ss_sum2(ss_owned(V, P.ownr))), P.vel))
+    e = cv_sum(P.par, sum(map((V, iM) -> Float64(ss_kinetic(ss_owned(V, P.ownr), ss_owned(iM, P.ownr))), P.vel, g.iM)))
     t = P.tbeg + it * P.dt
     if g.frozen[]
         e > SS_PML_GROWTH * g.E[] &&
-            error(@sprintf("curvilinear grid: the PML (absorber = :%s, experimental) became unstable: at t = %.4g s, after the last source term (%.4g s), the energy of the velocities is %.3g times its value then; use absorber = :cerjan",
-                           g.absorber, t, g.tact, e / g.E[]))
+            error(@sprintf("curvilinear grid: the PML (absorber = :%s, experimental) became unstable: at t = %.4g s, after the last source term (%.4g s), the kinetic energy is %.3g times its value then%s; use absorber = :cerjan",
+                           g.absorber, t, g.tact, e / g.E[], ss_dt_hint(P)))
     else
         g.E[] = max(g.E[], e)
         g.frozen[] = t > g.tact && g.E[] > 0
     end
     return nothing
 end
+"Σ v² M (twice the kinetic energy) of the velocities `V` with their inverse masses `iM` (Born, `Tan`: of the values)."
+ss_kinetic(V, iM) = sum(Broadcast.instantiate(Broadcast.broadcasted(ss_mv2, V, iM)))         # (lazy: no array; also on GPUs)
+@inline ss_mv2(v, iM) = abs2(value(v)) / value(iM)
+"The state of the guard `g` in a checkpoint (`nothing`: no PML), and back (`ss_guard_restore!`)."
+ss_guard_state(::Nothing) = nothing
+ss_guard_state(g) = (g.E[], g.frozen[])
+ss_guard_restore!(g, (E, frozen)) = (g.E[] = E; g.frozen[] = frozen; nothing)
 """
 The time after which no source term is above 1e-3 of the peak of its source: the point sources (their amplitudes per step,
 `amp_f(n)`, `amp_m(n)`), and the incoming wave of a teleseismic wave in its box (`TS.info.tend`).

@@ -590,12 +590,13 @@ ss_exchange!(ex, backend) = (KernelAbstractions.synchronize(backend); cv_exchang
 Checkpoints of the staggered SBP solvers: the state (the fields `names` of `F`: velocities, stresses, memory
 variables; and `extra`, e.g. the recording), the file `checkpoint.jls` and the first step (`restart`: from the file).
 `meta`: the time step and the start time, stored with the state and compared at a restart (the tables of a teleseismic wave depend on them).
+`guard`: the guard of the PML (`ss_pml_guard`; `nothing`: none), its reference restored with the state.
 """
-function ssbp_checkpoint(F, names, extra, checkpoint, restart, nt, verbose, meta)
+function ssbp_checkpoint(F, names, extra, checkpoint, restart, nt, verbose, meta, guard)
     ckp = checkpoint === nothing ? nothing : "$checkpoint.jls"
     restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")
     state = (map(k -> getfield(F, k), names)..., extra...)
-    it0 = restart ? load_state!(state, ckp, nt; meta) + 1 : 1
+    it0 = restart ? load_state!(state, ckp, nt; meta, aux=guard === nothing ? nothing : a -> ss_guard_restore!(guard, a)) + 1 : 1
     restart && verbose && @printf("  restart from step %d\n", it0 - 1)
     return ckp, state, it0
 end
@@ -609,11 +610,11 @@ function ss_same_step(par, it0)
     lo == hi || error("restart: the checkpoint files of the processes hold different steps ($(lo - 1) to $(hi - 1)); restart from files of one step, or start again")
     return nothing
 end
-"Write the checkpoint after step `it` (every `every` steps, not after the last)."
-function ssbp_save(ckp, state, it, nt, every, backend, meta)
+"Write the checkpoint after step `it` (every `every` steps, not after the last; `guard`: the reference of the guard of the PML too)."
+function ssbp_save(ckp, state, it, nt, every, backend, meta, guard)
     (ckp === nothing || every <= 0 || it % every != 0 || it >= nt) && return nothing
     KernelAbstractions.synchronize(backend)
-    save_state(ckp, it, nt, state; meta)
+    save_state(ckp, it, nt, state; meta, aux=ss_guard_state(guard))
 end
 
 """
@@ -772,7 +773,8 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     FS, MS = merge(ft, (; s=Wf.s)), merge(mt, (; s=Wm.s))
     # (the guard of the PML, `ss_pml_guard`: the end of the source terms)
     pmlg = pml === nothing ? nothing :
-           (; absorber, E=Ref(0.0), frozen=Ref(false), tact=ss_sources_end(amp_f, length(forces), amp_m, length(moments), nt, tbeg, Δt, TS))
+           (; absorber, E=Ref(0.0), frozen=Ref(false), tact=ss_sources_end(amp_f, length(forces), amp_m, length(moments), nt, tbeg, Δt, TS),
+            iM=Tuple(getfield(O.G.Gm, k) for k in keys(O.G.Gm) if startswith(string(k), "iM")))   # (1/M of the velocities, in their order)
     # stations (surface stations exactly on the top row): the tables of the velocities, stresses and recording moduli. MPI: a
     # station is recorded by the owner of the node below its position (its points: within one node of the own ones)
     ownst = [n for (n, s) in enumerate(stations) if ownr === nothing || within(horizontal(s), 0)]
@@ -826,11 +828,11 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     # (MPI: a checkpoint file per process)
     ckname = par === nothing || checkpoint === nothing ? checkpoint : "$(checkpoint)_rank$me"
     # (MPI: a missing or unreadable file of one process raises the error on all, and their steps must agree)
-    ckp, state, it0 = ss_collective(() -> ssbp_checkpoint(F, O.ckfields, (rec, acc, prev, pstate...), ckname, restart, nt, verbose, ckmeta), par)
+    ckp, state, it0 = ss_collective(() -> ssbp_checkpoint(F, O.ckfields, (rec, acc, prev, pstate...), ckname, restart, nt, verbose, ckmeta, pmlg), par)
     restart && ss_same_step(par, it0)
     # everything the time steps need (`ssbp_steps!`, behind this function barrier: concretely typed)
     # (MPI: a process without source terms of the teleseismic wave, `active`, skips them)
-    return (; backend, momentum! = mom!, stress! = str!, pml=pmlg, every=max(1, nt ÷ (pml === nothing ? 10 : 50)), vel, str, TS=TS === nothing || !TS.active ? nothing : TS, tfs_m!,
+    return (; backend, momentum! = mom!, stress! = str!, pml=pmlg, every=max(1, nt ÷ 50), dtgiven=dt !== nothing, vel, str, TS=TS === nothing || !TS.active ? nothing : TS, tfs_m!,
             tfs_s!, sponge, spm, sps, vc, dt=Δt, dtT,
             tbeg=Float64(tbeg), nt=Int(nt), it0, FS, Wf, MS, Wm, nst, St, rec, acc, prev, grec=O.grec, rec_strain=O.rec_strain,
             record_every, snapshot_every, snapshot_dir, callback, movie, WF, planes, ckp, state, ckmeta, checkpoint_every, verbose, wall,
@@ -868,8 +870,8 @@ function ssbp_steps!(P, its)
         ss_exchange!(P.exs, backend)
         P.planes === nothing || ssbp_planes!(P.planes, P, n)
         P.snapshot_every > 0 && n % P.snapshot_every == 0 && (P.planes === nothing || P.callback !== nothing) && ssbp_frame(P, n)
-        ssbp_save(P.ckp, P.state, it, P.nt, P.checkpoint_every, backend, P.ckmeta)
-        (P.verbose || P.par !== nothing || P.pml !== nothing) && (it % P.every == 0 || it == P.nt) && ssbp_progress(P, it)
+        ssbp_save(P.ckp, P.state, it, P.nt, P.checkpoint_every, backend, P.ckmeta, P.pml)
+        (it % P.every == 0 || it == P.nt) && ssbp_progress(P, it)
     end
     return nothing
 end
@@ -888,15 +890,24 @@ function ssbp_frame(P, n)
     end
     return nothing
 end
+"""
+The checks every `P.every` steps (about 50 per run, every absorber): the velocities are finite (an error otherwise), the guard
+of the PML (`ss_pml_guard`); `verbose`: a progress line every fifth check and at the end.
+"""
 function ssbp_progress(P, it)
     vmax = cv_max(P.par, Float64(value(maximum(V -> maximum(abs, ss_owned(V, P.ownr)), P.vel))))    # (MPI: all processes take part)
-    isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it" *
+    isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it" * ss_dt_hint(P) *
                             (P.pml === nothing ? "" : " (the PML, absorber = :$(P.pml.absorber), is experimental: use absorber = :cerjan)"))
     P.pml === nothing || ss_pml_guard(P.pml, P, it)
-    P.verbose && (it % max(1, P.nt ÷ 10) == 0 || it == P.nt) &&
+    P.verbose && (it % (5 * P.every) == 0 || it == P.nt) &&
         @printf("  step %6d/%d  t = %8.4f s  max|v| = %.3e m/s\n", it, P.nt, P.tbeg + it * P.dt, vmax)
     return nothing
 end
+"""
+The time step in the message of an instability, when it was given (`dt`): above the limit of the mesh every absorber blows
+up. ("unstable time step": an objective of an inversion takes the model as invalid, `unstable` in inversion.jl.)
+"""
+ss_dt_hint(P) = P.dtgiven ? @sprintf(" (an unstable time step? dt = %.4g s was given: above the stable one of the mesh every absorber blows up; leave dt to the solver or lower it)", P.dt) : ""
 "The seismograms (and the wavefield) at the end of the time steps."
 function ssbp_finish(P)
     KernelAbstractions.synchronize(P.backend)

@@ -85,8 +85,13 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   δ = −0.2, tilt 40°) and under a soft surface layer (vs 0.35 over 3.35 km/s), where the classical PML grows
   exponentially in P-SV (a factor 10¹⁰ in 100 s; 4·10⁵ with the strong TTI; in 3D under the soft layer too, slower; SH
   stays stable). A guard stops an unstable run: after the last source term (also the incoming teleseismic wave) the
-  energy of the velocities cannot grow, so a kinetic energy above 100 times that at the end of the sources (checked every
-  `nt ÷ 50` steps) is an error that suggests `absorber = :cerjan`. Use the M-PML under soft surface layers.
+  energy cannot grow, so a kinetic energy (Σ M v², weighted with the masses: waves running into small cells or light
+  material do not raise it) above 100 times its largest value up to the first check after the sources is an error that
+  suggests `absorber = :cerjan`. The checks run every `nt ÷ 50` steps (the reference is stored in the checkpoints, so a
+  restart stops at the same step). Use the M-PML under soft surface layers.
+- **Instabilities.** At the same checks every run (any absorber) stops with an error once the velocities are no longer
+  finite; with a `dt` given by the user the message says it may lie above the stable time step (the automatic one is 0.9
+  times the estimate of the power iteration). With `verbose = true` every fifth check prints a progress line.
 - **Materials.** One block: at an interface row the cells on either side take the material of their side, and the shear
   modulus at the interface nodes is the harmonic mean of both sides, weighted with the cell areas below and above (rows of
   different spacing across the interface, e.g. `dz` per layer). Fluids (vs = 0) need no special terms: oceans and also fluid pockets

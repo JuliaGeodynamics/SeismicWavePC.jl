@@ -476,18 +476,23 @@ function sinc_stations(stations, SI, g::Grid{N}, med, ipos, spec_v, spec_s, off,
     return own, St
 end
 
-"Write the simulation state (all arrays in `state`) after step `it` to `file`."
-function save_state(file, it, nt, state::Tuple; meta=nothing)
+"""
+Write the simulation state (all arrays in `state`) after step `it` to `file`; `meta`: values a restart must match, `aux`:
+values it restores (`load_state!`).
+"""
+function save_state(file, it, nt, state::Tuple; meta=nothing, aux=nothing)
     data = collect(map(a -> vec(Array(a)), state))
-    open(io -> serialize(io, meta === nothing ? (it, nt, data) : (it, nt, data, meta)), file * ".tmp", "w")
+    rec = aux !== nothing ? (it, nt, data, meta, aux) : meta === nothing ? (it, nt, data) : (it, nt, data, meta)
+    open(io -> serialize(io, rec), file * ".tmp", "w")
     mv(file * ".tmp", file; force=true)                  # never leave a half-written checkpoint
 end
 
 """
 Read a checkpoint into the arrays of `state` (which must match); returns its step. `meta`: further values that must match
-(stored by `save_state`), e.g. the time step and the start time.
+(stored by `save_state`), e.g. the time step and the start time; `aux`: a function given the further values stored with the
+state (`save_state`), if any.
 """
-function load_state!(state::Tuple, file, nt; meta=nothing)
+function load_state!(state::Tuple, file, nt; meta=nothing, aux=nothing)
     T = eltype(first(state))
     d = open(deserialize, file)::Tuple
     it, nt0, data = d[1]::Int, d[2]::Int, d[3]::Vector{Vector{T}}
@@ -496,6 +501,7 @@ function load_state!(state::Tuple, file, nt; meta=nothing)
     m = length(d) >= 4 ? d[4] : nothing
     m == meta || error("checkpoint $file does not belong to this simulation: written with $m, now $meta")
     ntuple(i -> copyto!(state[i], reshape(data[i], size(state[i]))), Val(length(state)))
+    aux === nothing || length(d) < 5 || aux(d[5])
     return it
 end
 

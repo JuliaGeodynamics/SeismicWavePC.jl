@@ -1526,6 +1526,44 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             @test_throws "became unstable" simulate(models[case]; skw(:psv)..., absorber=:pml)
         end
         @test_throws "use absorber = :cerjan" simulate(models[:soft]; skw(:psv)..., absorber=:pml)
+        # the guard measures the kinetic energy (Σ M v²): waves running into rows of 6 m under rows of 600 m (cell areas 100
+        # times smaller; Σ v² rises 8–9 times there after the source) do not stop a stable run. (Measured: the kinetic energy
+        # after the source stays within 1.1 times its value then)
+        zr = vcat(collect(range(-11.1, -1.5, length=17)), collect(range(-1.5, 0.0, length=251))[2:end])
+        Xr = [x for x in range(0, 10, length=101), _ in 1:1, _ in zr]
+        Zr = [z for _ in 1:101, _ in 1:1, z in zr]
+        mr = CartData(Xr, zero(Xr), Zr, (; rho=2600 .* one.(Xr), vp=4.0 .* one.(Xr), vs=2.3 .* one.(Xr)))
+        for ab in (:pml, :mpml)
+            r = simulate(mr; grid=:curvilinear, sbp=:staggered, tmax=8.0, T=Float64, verbose=false, check_resolution=false, absorber=ab, na=4,
+                         sources=MomentTensorSource(5.0, 0.0, -8.0, 1e15, (1.0, 0.0, -1.0, 0.0, 1.0, 0.0); trise=0.8),
+                         stations=[Station("a", 5.0, 0.0, 0.0; surface=true)])
+            @test all(isfinite, r.v) && maximum(abs, r.v) > 0
+        end
+        # a restart of the unstable run stops at the same step with the same message (the reference of the guard in the
+        # checkpoint); a given dt above the stable one: every absorber stops with an error that names it
+        msg(f) = try
+            f(); ""
+        catch e
+            sprint(showerror, e)
+        end
+        sk = (; skw(:psv)..., absorber=:pml)
+        m1 = msg(() -> simulate(models[:soft]; sk...))
+        f = joinpath(mktempdir(), "ck")
+        @test_throws "interrupted" simulate(models[:soft]; sk..., checkpoint=f, checkpoint_every=500, snapshot_every=100,
+                                            callback=(w, t) -> t > 22 && error("interrupted"))
+        @test occursin("became unstable", m1) && msg(() -> simulate(models[:soft]; sk..., checkpoint=f, checkpoint_every=500, restart=true)) == m1
+        dt0 = (r = simulate(models[:tq]; skw(:psv)..., tmax=0.05, record_every=1); r.t[2] - r.t[1])
+        for ab in (:impedance, :cerjan, :pml)
+            @test_throws "an unstable time step? dt = " simulate(models[:tq]; skw(:psv)..., tmax=20.0, dt=2dt0, absorber=ab)
+        end
+        # progress lines (verbose): every fifth of the about 50 checks and the last step, with any absorber
+        for ab in (:impedance, :pml)
+            out = joinpath(mktempdir(), "out.txt")
+            open(out, "w") do io
+                redirect_stdout(() -> simulate(models[:tq]; skw(:psv)..., tmax=nothing, nt=1234, dt=dt0, verbose=true, absorber=ab), io)
+            end
+            @test count(l -> startswith(l, "  step"), readlines(out)) == 11
+        end
         # Float32 (TTI, Q, the hill in the layers); snapshot planes (with and without them the same); an interrupted run
         # restarts bit for bit (the memory variables of the PML in the checkpoint)
         for (wave, ab) in ((:psv, :pml), (:sh, :mpml))
@@ -2190,7 +2228,9 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
                 Φ, gθ = objective_and_gradient(prob, [0.0])
                 @test Φ ≈ objective(WaveformProblem(ModelParameters(ms, :vs; basis=[bmp((1, -1.2), 1)]), obs_s; sources=[Fs()], ks...), [0.0]) rtol = 1e-12
                 @test gθ[1] ≈ (objective(prob, [1e-5]) - objective(prob, [-1e-5])) / 2e-5 rtol = 1e-6
-                ou = simulate(ms; ks..., dt=10ks.dt, tmax=nothing, nt=300, sources=[Fs()], stations=sts_, verbose=false)
+                # (simulate: the error of the checks of the time steps; the observations: a stable run with as many samples)
+                @test_throws "unstable time step" simulate(ms; ks..., dt=10ks.dt, tmax=nothing, nt=300, sources=[Fs()], stations=sts_, verbose=false)
+                ou = simulate(ms; ks..., tmax=nothing, nt=300, sources=[Fs()], stations=sts_, verbose=false)
                 @test_throws "unstable time step" misfit_gradient(ms, ou; ks..., dt=10ks.dt, tmax=nothing, nt=300, sources=[Fs()])
                 @test objective(WaveformProblem(ModelParameters(ms, :vs; basis=[bmp((1, -1.2), 1)]), ou; sources=[Fs()], ks..., dt=10ks.dt,
                                                 tmax=nothing, nt=300), [0.0]) == Inf
