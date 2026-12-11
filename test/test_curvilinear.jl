@@ -2113,7 +2113,7 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         b0, δd = born(mt3, addfield(mesh3, δt3); kt3..., stations=sts3)
         _, adj = L2Misfit()(b0.v, obs3.v, obs3.t)
         @test sum(adj .* δd.v) ≈ sum(k -> sum(gt3.fields[k] .* δt3[k]), keys(δt3)) rtol = 1e-10
-        @test_throws "2D P-SV only" misfit_gradient(m3, obs3; kw3..., sources=TeleseismicWave(:p; angle=20.0, box=(-2.0, 2.0, -2.0, 2.0, -3.0), trise=1.0))
+        @test_throws "2D only" misfit_gradient(m3, obs3; kw3..., sources=TeleseismicWave(:p; angle=20.0, box=(-2.0, 2.0, -2.0, 2.0, -3.0), trise=1.0))
     end
     cvpart(3) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (2D P-SV)" begin
         # a P wave from below into a box around a body (Q, VTI, a tilt) in two flat layers, Cerjan sponge. The source terms
@@ -2172,8 +2172,57 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
         _, g32, _ = misfit_gradient(m, obs; kw..., T=Float32)
         @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
         @test_throws "on one process only" misfit_gradient(m, obs; kw..., nproc=2)
-        wsh = TeleseismicWave(:sh; angle=20.0, box=(-4.0, 4.0, -8.0), backazimuth=270.0, t0=1.0, trise=1.0)
-        @test_throws "2D P-SV only" born(m, addfield(mesh, (; vs=body)); kw..., wave=:sh, sources=wsh, stations=sts)
-        @test_throws "2D P-SV only" misfit_gradient(m, obs; kw..., wave=:sh, sources=wsh)
+    end
+    cvpart(3) && @testset "staggered SBP 2/1: Born and misfit gradients with a TeleseismicWave (SH)" begin
+        # the model of the P-SV test with γ, an SH wave; on the strips also at the interface row, where the incoming σxy
+        # scales with C̄66 of the scheme (its derivative in Born and the gradient)
+        mesh = curvilinear_mesh(range(-10, 10, length=81), [x -> 0.0, x -> -3.0]; dz=0.25, bottom=-12, sbp=:staggered)
+        X, Z = mesh.x.val, mesh.z.val
+        low = Z .< -3.0 - 1e-9
+        cb(c, R) = @. max(0, 1 - ((X - c[1])^2 + (Z - c[2])^2) / R^2)^2
+        bump(c, s) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / s)
+        body = cb((0.5, -4), 1.8)
+        lay = (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0), vs=ifelse.(low, 3.4, 2.3))
+        base = merge(lay, (; vs=lay.vs .* (1 .- 0.05 .* body), Qs=@.(ifelse(body > 0.05, 40.0, Inf)), epsilon=0.15 .* body,
+                           delta=0.05 .* body, gamma=0.1 .* body, tilt=30 .* body))
+        w = TeleseismicWave(:sh; angle=20.0, box=(-4.0, 4.0, -8.0), backazimuth=270.0, t0=1.0, trise=1.0)
+        sts = [[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -3:1.5:3]; Station("d", 0.3, 0.0, -6.0); Station("o", 7.0, 0.0, 0.0; surface=true)]
+        m = addfield(mesh, base)
+        kw = (; grid=:curvilinear, sbp=:staggered, wave=:sh, tmax=4.0, T=Float64, sources=w, absorber=:cerjan, na=6)
+        kw = merge(kw, (; dt=simulate(m; kw..., tmax=0.1, verbose=false).t[2]))
+        obs = simulate(addfield(mesh, merge(base, (; vs=base.vs .* (1 .- 0.04 .* cb((0.5, -3), 2))))); kw..., stations=sts, verbose=false)
+        J, g, _ = misfit_gradient(m, obs; kw...)
+        sim(mm) = simulate(mm; kw..., stations=sts, verbose=false)
+        _, adj = L2Misfit()(sim(m).v, obs.v, obs.t)
+        Jof(mm) = L2Misfit()(sim(mm).v, obs.v, obs.t)[1]
+        # (inside the box: ε 1e-3; on the strips 1e-6 and at the interface row 4e-6 (a small signal: the rounding errors of
+        # the differences, which fall as 1/ε)
+        cases = [(:vs, 0.08 .* cb((1, -5), 1.5), 1e-3, 1e-6), (:rho, 50 .* cb((-1, -4), 1.5), 1e-3, 1e-6), (:gamma, 0.05 .* cb((0.5, -4), 1), 1e-3, 1e-6),
+                 (:tilt, 6 .* cb((0.5, -4), 1), 1e-3, 1e-6), (:Qs, 10 .* body, 1e-3, 1e-6),
+                 (:vs, 0.05 .* bump((4, -5), 0.3), 1e-6, 1e-5), (:rho, 50 .* bump((0, -8), 0.3), 1e-6, 1e-5),
+                 (:vs, 0.05 .* bump((4, -3), 0.3), 4e-6, 1e-4), (:gamma, 0.02 .* bump((4, -3), 0.3), 4e-6, 2e-4)]
+        for (f, δ, ε, tol) in cases
+            _, δd = born(m, addfield(mesh, NamedTuple{(f,)}((δ,))); kw..., stations=sts)
+            fd = (sim(addfield(mesh, merge(base, (; f => base[f] .+ ε .* δ)))).v .- sim(addfield(mesh, merge(base, (; f => base[f] .- ε .* δ)))).v) ./ 2ε
+            @test maximum(abs, fd .- δd.v) < tol * maximum(abs, δd.v)
+            @test sum(adj .* δd.v) ≈ sum(g.fields[f] .* δ) rtol = 1e-10
+        end
+        δ = 0.08 .* cb((1, -5), 1.5)
+        fdJ = (Jof(addfield(mesh, merge(base, (; vs=base.vs .+ 1e-3 .* δ)))) - Jof(addfield(mesh, merge(base, (; vs=base.vs .- 1e-3 .* δ))))) / 2e-3
+        @test sum(g.fields.vs .* δ) ≈ fdJ rtol = 1e-6
+        # a TTI layered background: the dot test with all fields at once, tilt on a strip against FD
+        tb = merge(base, (; gamma=ifelse.(low, 0.08, 0.15) .+ 0.05 .* body, tilt=ifelse.(low, -20.0, 35.0) .+ 15 .* body))
+        mt = addfield(mesh, tb)
+        _, gt, _ = misfit_gradient(mt, obs; kw...)
+        δt = (; vs=0.05 .* bump((4, -3), 0.3), rho=50 .* bump((0, -8), 0.3), gamma=0.02 .* bump((4, -5), 0.3), tilt=5 .* bump((4, -5), 0.3), Qs=10 .* body)
+        _, δdt = born(mt, addfield(mesh, δt); kw..., stations=sts)
+        _, adjt = L2Misfit()(sim(mt).v, obs.v, obs.t)
+        @test sum(adjt .* δdt.v) ≈ sum(k -> sum(gt.fields[k] .* δt[k]), keys(δt)) rtol = 1e-10
+        δs = 5 .* bump((4, -5), 0.3)
+        _, δd = born(mt, addfield(mesh, (; tilt=δs)); kw..., stations=sts)
+        fd = (sim(addfield(mesh, merge(tb, (; tilt=tb.tilt .+ 1e-6 .* δs)))).v .- sim(addfield(mesh, merge(tb, (; tilt=tb.tilt .- 1e-6 .* δs)))).v) ./ 2e-6
+        @test maximum(abs, fd .- δd.v) < 1e-5 * maximum(abs, δd.v)
+        _, g32, _ = misfit_gradient(m, obs; kw..., T=Float32)
+        @test norm(g32.fields.vs .- g.fields.vs) < 1e-3 * norm(g.fields.vs)
     end
 end

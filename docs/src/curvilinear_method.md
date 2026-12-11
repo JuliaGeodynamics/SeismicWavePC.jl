@@ -129,12 +129,14 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   rotated moduli of TTI, 1/M, the impedance; in 3D also C̄ and the shear moduli of the cross terms of TTI per component) goes back to the node fields through the transposes of the averages and the
   partial derivatives of the harmonic means and of the moduli (by tangents). Sources: forces, moment tensors, location (central
   differences of the interpolation weights, one-sided on the boundaries of the model), timing. Exact (to rounding errors, against `born`) also with the sponge. Not
-  (yet) supported: the PML, gradients and Born modelling with MPI, or with a teleseismic wave in SH and 3D. With a
-  teleseismic wave (2D P-SV) the source terms on the strips around the box, s_v = dt M⁻¹ r(σ_inc) after the momentum update
+  (yet) supported: the PML, gradients and Born modelling with MPI, or with a teleseismic wave in 3D. With a
+  teleseismic wave (2D P-SV and SH) the source terms on the strips around the box, s_v = dt M⁻¹ r(σ_inc) after the momentum update
   and s_σ = dt 𝒞(e_inc) after the stress update (both passes), do not depend on the state: the adjoint recursion is
   unchanged, and their coefficients add ⟨λ, s_v⟩ to the gradient of 1/M (over M⁻¹) and dt ∂⟨η, 𝒞(e_inc)⟩ to that of the
   moduli. The incoming field (the tables of the layered model at the outer edge of the left strip) is held fixed, in Born
-  modelling too (its tables carry no tangent).
+  modelling too (its tables carry no tangent). SH: at the σxy points of an interface row the incoming stress is that of
+  the upper layer times C̄66 / C66 (the scheme's harmonic mean): a coefficient, whose derivative both take
+  (-dt ⟨W 𝔅 M⁻¹ λ, σ_inc / C̄66⟩ in the gradient).
 - **MPI** (`nproc` processes along x, `(npx, npy)` in 3D, as the collocated solver; also with a `DistributedModel`). A
   process owns the nodes of its part of the columns and every unknown whose indices along x (and y) are among them (the
   points between two nodes: the node on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so

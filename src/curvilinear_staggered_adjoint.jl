@@ -16,12 +16,12 @@ ss_sum2(V::AbstractArray{<:Tan}) = sum(abs2, value.(V))
 
 """
 The combinations that Born modelling and misfit gradients of the staggered SBP solvers do not support (yet): several MPI
-processes; teleseismic waves in SH and 3D.
+processes; teleseismic waves in 3D.
 """
 function ss_driver_checks(what; nproc, sources, dims, wave=:psv, kw...)
     prod(nproc) == 1 || error("sbp = :staggered: $what on one process only (not yet with nproc = $nproc)")
-    any(s -> s isa TeleseismicWave, sources isa AbstractVector ? sources : [sources]) && (dims == 3 || wave === :sh) &&
-        error("sbp = :staggered: $what with a TeleseismicWave in 2D P-SV only (not yet in SH or 3D)")
+    any(s -> s isa TeleseismicWave, sources isa AbstractVector ? sources : [sources]) && dims == 3 &&
+        error("sbp = :staggered: $what with a TeleseismicWave in 2D only (not yet in 3D)")
     return nothing
 end
 
@@ -681,7 +681,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     SF, SM = KernelAbstractions.zeros(backend, FT, length(cF)), KernelAbstractions.zeros(backend, FT, length(cM))
     c1, c2, d1, d2 = att ? vc : (nothing, nothing, nothing, nothing)
     # the source terms of a teleseismic wave: their dependence on the coefficients along the box boundary
-    tf = P.TS === nothing ? nothing : ss_tfs_adjoint(P.TS, vel, str, vn, O.loc)
+    tf = P.TS === nothing ? nothing : ss_tfs_adjoint(P.TS, vel, str, vn, O, A, Wd, sn)
     # 3. backwards, segment by segment
     Pq = merge(P, (; verbose=false))                    # (the recomputed steps: no progress lines)
     for s0 in sort!(collect(keys(ckpt)); rev=true)
@@ -727,7 +727,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
             itw > 0 && nst > 0 && run_once!(backend, ssbp_residual!, (λ, P.St, Rres, itw, FT(0.5)))
             # forces, the sponge, the momentum update
             UF.m > 0 && run_once!(backend, ssbp_source_sens!, (SF, Wfb.out[1], λ, UF, CF, window_step!(Wfb, it), dtT, dtT))
-            tf === nothing || ss_tfs_momentum_adjoint!(gM, λ, tf, iMd, backend, P.tbeg + n * P.dt, dtT)
+            tf === nothing || ss_tfs_momentum_adjoint!(gM, λ, tf, iMd, strains!, backend, P.tbeg + n * P.dt, dtT)
             gv === nothing || foreach((X, g) -> (X .*= g), λ, gv)
             for c in 1:nV
                 l, P_, Q_, iM = λ[c], Pf[c], Qf[c], iMd[c]
@@ -763,13 +763,17 @@ end
 # gradient of 1/M and dt ∂/∂m ⟨η, 𝒞_Y(m; e_inc)⟩ to that of the stiffness (both passes, as the forward run: the incoming field
 # outside the box for the unknowns inside, the field inside for those outside, subtracted). The tables of the incoming field
 # (from the layered background of the column at the outer edge of the left strip) are constants, as in Born modelling.
+# SH: at the σxy points of interface rows the incoming stress is that of the upper layer times C̄66 / C66 (the coefficient of
+# the scheme there, `teleseismic_ssbp`): s_v depends on C̄66 too, -dt ⟨W 𝔅 M⁻¹ λ, σ_inc / C̄66⟩ to its gradient.
 
 """
 The adjoint of the TF/SF source terms (2D; `TS`: `teleseismic_ssbp`): per velocity and stress array (`vel`, `str`) the masks
 of its points that take the terms of the pass with the incoming field outside the box (1: inside) and of the other pass (-1:
-outside), the velocities of the scratch fields of both passes (`vn`: their names).
+outside), the velocities of the scratch fields of both passes (`vn`, `sn`: the names of the fields). SH, `c`: the points
+whose incoming σxy scales with C̄66 (a mask), C̄66 and its gradient in `A.g`, W of σxy (`Wd`), scratch fields.
 """
-function ss_tfs_adjoint(TS, vel, str, vn, loc)
+function ss_tfs_adjoint(TS, vel, str, vn, O, A, Wd, sn)
+    loc = O.loc
     masks(fields, adds) = map(fields) do X
         M0, M1 = zeros(size(X)), zeros(size(X))
         for g in adds, B in g[1]
@@ -782,8 +786,18 @@ function ss_tfs_adjoint(TS, vel, str, vn, loc)
         return (loc(M0), loc(M1))
     end
     F0, F1 = TS.sets.Fs
+    c = if TS.c66at === nothing
+        nothing
+    else
+        tti = O.G.Gt !== nothing
+        c66 = tti ? O.G.Gp.Cxy : O.G.Gs.m66
+        mask = zeros(size(c66))
+        foreach(I -> mask[I] = 1, TS.c66at)
+        ixy = findfirst(==(:Sxy), sn)
+        (; mask=loc(mask), c66, g=tti ? A.g.Cxy : A.g.m66, W=Wd[ixy], ixy, s=(F0.Sxy, F1.Sxy), w=map(similar, vel), E=map(similar, str))
+    end
     return (; TS, mv=masks(vel, TS.momentum.add), ms=masks(str, TS.stress.add), v0=map(k -> getfield(F0, k), vn),
-            v1=map(k -> getfield(F1, k), vn))
+            v1=map(k -> getfield(F1, k), vn), c)
 end
 """
 The gradient of the stiffness from the TF/SF terms of the stress update at the time `t`: dt ∂/∂m ⟨η, 𝒞_Y(m; e)⟩ per pass, e
@@ -806,14 +820,31 @@ function ss_tfs_stress_pass!(A, η, H, E, strains!::S, V, M, dtT) where {S}
 end
 """
 The gradient of 1/M from the TF/SF terms of the momentum update at the time `t`: λ s_v / M⁻¹ (the terms of both passes from
-the scratch fields, masked to their points), then the scratch fields reset.
+the scratch fields, masked to their points); SH: that of C̄66 where the incoming σxy scales with it (`ss_tfs_adjoint`); then
+the scratch fields reset.
 """
-function ss_tfs_momentum_adjoint!(gM, λ, tf, iM, backend, t, dtT)
+function ss_tfs_momentum_adjoint!(gM, λ, tf, iM, strains!::S, backend, t, dtT) where {S}
     (; TS) = tf
     foreach_item!(backend, tfs_fill!, (TS.momentum.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.momentum.nfill)
     TS.mom_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
     foreach((g, l, a, b, m, im) -> (@. g += l * (m[1] * a + m[2] * b) / im; nothing), gM, λ, tf.v0, tf.v1, tf.mv, iM)
+    if tf.c !== nothing
+        ss_tfs_c66_adjoint!(tf.c, λ, map(first, tf.mv), iM, tf.c.s[1], strains!, dtT)
+        ss_tfs_c66_adjoint!(tf.c, λ, map(last, tf.mv), iM, tf.c.s[2], strains!, dtT)
+    end
     foreach_item!(backend, tfs_add!, ((), (map(Base.tail, TS.momentum.add)..., TS.momentum.reset...)), TS.momentum.nadd)
+    return nothing
+end
+"""
+SH, one pass: -dt ⟨W 𝔅 M⁻¹ λ, σ_inc / C̄66⟩ (λ masked to the points of the pass, `M`; `S`: its incoming σxy) into the gradient
+of C̄66 at the points of `c.mask`.
+"""
+function ss_tfs_c66_adjoint!(c, λ, M, iM, S, strains!::F, dtT) where {F}
+    (; mask, c66, g, W, ixy, w, E) = c
+    foreach((w, l, m, im) -> (@. w = l * m * im; nothing), w, λ, M, iM)
+    strains!(E, w)
+    Exy = E[ixy]
+    @. g -= dtT * W * Exy * S * mask / c66
     return nothing
 end
 

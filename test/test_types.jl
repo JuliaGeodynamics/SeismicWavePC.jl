@@ -295,29 +295,31 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
     end
 end
 
-# The adjoint of the source terms of a teleseismic wave (gradients, 2D P-SV): the kernels with their new arguments (no
-# additions: the masks take them), and both host functions allocate nothing
+# The adjoint of the source terms of a teleseismic wave (gradients, 2D P-SV and SH): the kernels with their new arguments
+# (no additions: the masks take them), and both host functions allocate nothing (SH: with the C̄66 of the interface row)
 tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt) = @allocated SeismicWavePC.ss_tfs_stress_adjoint!(A, tf, η, H, E, st!, SeismicWavePC.KernelAbstractions.CPU(), 0.5, dt)
-tfs_momentum_adjoint_allocated(gM, λ, tf, iM, dt) = @allocated SeismicWavePC.ss_tfs_momentum_adjoint!(gM, λ, tf, iM, SeismicWavePC.KernelAbstractions.CPU(), 0.5, dt)
-@testset "type stability: the adjoint of the teleseismic source terms (staggered SBP, 2D P-SV)" begin
+tfs_momentum_adjoint_allocated(gM, λ, tf, iM, st!, dt) = @allocated SeismicWavePC.ss_tfs_momentum_adjoint!(gM, λ, tf, iM, st!, SeismicWavePC.KernelAbstractions.CPU(), 0.5, dt)
+@testset "type stability: the adjoint of the teleseismic source terms (staggered SBP, 2D P-SV and SH)" begin
     SW = SeismicWavePC
-    tm = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0]; dz=0.5, bottom=-15, sbp=:staggered)
-    ot = ones(size(tm.z.val))
-    mt = addfield(tm, (; rho=2600 .* ot, vp=5.5 .* ot, vs=3.2 .* ot))
-    for T in (Float32, Float64), tilted in (false, true)
-        O = SW.ssbp_operators(mt; T, tilted)
-        TS = SW.teleseismic_ssbp(TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0, t0=1.0), O, mt; absorber=:impedance,
+    tm = curvilinear_mesh(range(-10, 10, length=41), [x -> 0.0, x -> -3.0]; dz=0.5, bottom=-15, sbp=:staggered)
+    low = tm.z.val .< -3.0 - 1e-9
+    mt = addfield(tm, (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0), vs=ifelse.(low, 3.4, 2.3)))
+    for T in (Float32, Float64), tilted in (false, true), sh in (false, true)
+        O = (sh ? SW.ssbp_sh_operators : SW.ssbp_operators)(mt; T, tilted)
+        TS = SW.teleseismic_ssbp(TeleseismicWave(sh ? :sh : :p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0, t0=1.0), O, mt; absorber=:impedance,
                                  na=0, dt=0.05, nt=10, tbeg=0.0, stf=:kupper, density_unit=:kg_m3, T)
-        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), Val(:psv))
-        vel, str = (O.F.Vx, O.F.Vz), (O.F.Sxx, O.F.Szz, O.F.Sxz)
-        tf = SW.ss_tfs_adjoint(TS, vel, str, (:Vx, :Vz), O.loc)
+        @test (TS.c66at === nothing) == !sh && (!sh || !isempty(TS.c66at))
+        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), sh ? Val(:sh) : Val(:psv))
+        F = O.F
+        vn, sn = sh ? ((:Vy,), (:Syz, :Sxy)) : ((:Vx, :Vz), (:Sxx, :Szz, :Sxz))
+        vel, str = map(k -> getfield(F, k), vn), map(k -> getfield(F, k), sn)
+        tf = SW.ss_tfs_adjoint(TS, vel, str, vn, O, A, map(X -> O.loc(1 ./ X), O.iW), sn)
         for (f, args) in ((SW.tfs_add!, ((), TS.stress.reset, 3)), (SW.tfs_add!, ((), (map(Base.tail, TS.momentum.add)..., TS.momentum.reset...), 3)))
             reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
             foreach(r -> println(sprint(show, r)), reports)
             @test isempty(reports)
         end
-        F = O.F
-        st! = (E, V) -> A.strains!(E, merge(F, (; Vx=V[1], Vz=V[2])))
+        st! = sh ? ((E, V) -> A.strains!(E, merge(F, (; Vy=V[1])))) : ((E, V) -> A.strains!(E, merge(F, (; Vx=V[1], Vz=V[2]))))
         η, E, H = map(copy, str), map(copy, str), map(copy, str)
         gM, λ, iM = map(copy, vel), map(copy, vel), map(O.loc, O.iM)
         dt = T(0.05)
@@ -325,8 +327,8 @@ tfs_momentum_adjoint_allocated(gM, λ, tf, iM, dt) = @allocated SeismicWavePC.ss
         # nothing in it allocates, also not per node)
         tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt)
         @test tfs_stress_adjoint_allocated(A, tf, η, H, E, st!, dt) <= (VERSION < v"1.11" ? 4400 : 0)
-        tfs_momentum_adjoint_allocated(gM, λ, tf, iM, dt)
-        @test tfs_momentum_adjoint_allocated(gM, λ, tf, iM, dt) == 0
+        tfs_momentum_adjoint_allocated(gM, λ, tf, iM, st!, dt)
+        @test tfs_momentum_adjoint_allocated(gM, λ, tf, iM, st!, dt) <= (VERSION < v"1.11" ? 4400 : 0)
     end
 end
 

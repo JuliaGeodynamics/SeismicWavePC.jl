@@ -93,21 +93,24 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     tops = view(bg.L.top, 2:length(bg.L.top))
     c66 = sh ? Array(ops.tti ? ops.Gp.Cxy : ops.Gs.m66) : nothing
     up66(q) = bg.L isa AnisoLayers ? bg.L.C[q][6, 6] : bg.L.mu[q]
+    # (the factor C̄66 / C66 is a coefficient of the scheme: in Born modelling it carries its tangent (`Ta`), and the gradients
+    # take its points, `c66at`)
+    Ta = sh ? eltype(c66) : FT
     function column(sx, sz, i, k, z)
         q = sh && (sx, sz) == (1, 0) && k in rows ? findlast(t -> abs(zs - z - t) < 1e-3 * hz, tops) : nothing
-        q === nothing && return tf_frac(zr, zs - z), 1.0
-        ops.xymean[i, k] && return nreg + 2(q - 1) + ops.Jc[i, k-1] / (ops.Jc[i, k-1] + ops.Jc[i, k]), 1.0
-        return Float64(nreg + 2(q - 1)), c66[i, k] / up66(q)
+        q === nothing && return tf_frac(zr, zs - z), one(Ta), false
+        ops.xymean[i, k] && return nreg + 2(q - 1) + ops.Jc[i, k-1] / (ops.Jc[i, k-1] + ops.Jc[i, k]), one(Ta), false
+        return Float64(nreg + 2(q - 1)), c66[i, k] / up66(q), true
     end
     function points(sx, sz)
-        P = (i=Int32[], k=Int32[], d=Float64[], a=Float64[], off=Float64[], χ=Int8[])
+        P = (i=Int32[], k=Int32[], d=Float64[], a=Ta[], off=Float64[], χ=Int8[], c=Bool[])
         for (i, k) in vertices
             (i + sx <= nx && k + sz <= nz) || continue
             x = (gx[i] + gx[i+sx]) / 2
             z = (Zm[i, k] + Zm[i+sx, k] + Zm[i, k+sz] + Zm[i+sx, k+sz]) / 4
-            d, a = column(sx, sz, i, k, z)
+            d, a, c = column(sx, sz, i, k, z)
             push!(P.i, i); push!(P.k, k); push!(P.d, d); push!(P.a, a); push!(P.off, tshift + pv[1] * x + τ0)
-            push!(P.χ, i1 <= i + o <= i2 - sx && k >= kB)
+            push!(P.χ, i1 <= i + o <= i2 - sx && k >= kB); push!(P.c, c)
         end
         return P
     end
@@ -127,7 +130,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     # (the delays in table steps, split: `tf_steps`; the points of the window, filled and reset, and the own ones, added to)
     function todev(P, q=eachindex(P.i))
         st = tf_steps.(P.off[q] ./ dτ, FT)
-        return (; i=dev(P.i[q]), k=dev(P.k[q]), d=dev(FT.(P.d[q])), a=dev(FT.(P.a[q])), oi=dev(first.(st)), of=dev(last.(st)), χ=dev(P.χ[q]))
+        return (; i=dev(P.i[q]), k=dev(P.k[q]), d=dev(FT.(P.d[q])), a=dev(Ta.(P.a[q])), oi=dev(first.(st)), of=dev(last.(st)), χ=dev(P.χ[q]))
     end
     S = map(todev, Sh)
     Sa = ownr === nothing ? S : map(P -> todev(P, findall(mine, P.i)), Sh)
@@ -156,7 +159,8 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     end
     # (the updates of the solver on the scratch fields: functions, so the calls resolve at compile time)
     mom_on!, str_on! = sh ? (sssh_momentum_on!, sssh_stress_on!) : (ssbp_momentum_on!, ssbp_stress_on!)
-    return (; active=true, F, Fi, sets, momentum, stress, mom_on!, str_on!, G=ops.G, nd=(nx, nz), R, S, n, tab, flip, dτ, info)
+    c66at = sh ? [CartesianIndex(Int(Sh.xy.i[n]), Int(Sh.xy.k[n])) for n in eachindex(Sh.xy.i) if Sh.xy.c[n]] : nothing
+    return (; active=true, F, Fi, sets, momentum, stress, mom_on!, str_on!, G=ops.G, nd=(nx, nz), R, S, n, tab, flip, dτ, info, c66at)
 end
 
 """
