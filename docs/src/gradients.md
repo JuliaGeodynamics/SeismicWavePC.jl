@@ -82,4 +82,22 @@ background, scattered = born(model, δm; dt, nt, sources, stations)
 - **How:** the simulation runs with numbers that carry a tangent (forward-mode differentiation through the kernels): the
   medium holds the perturbation, and the tangent of the wavefield is the scattered wavefield.
 - **Cost:** about 2.5 forward simulations on GPUs, 4.5 on CPU threads. All keywords of `simulate` work, including MPI
-  (`nproc`), except teleseismic waves (for now).
+  (`nproc`), except teleseismic waves (for now; with `sbp = :staggered` they do, below).
+- **Staggered SBP operators** on curvilinear grids (`sbp = :staggered`): `misfit_gradient` in 2D P-SV and SH and 3D on
+  one process (not yet with MPI; also with a teleseismic wave), exact to rounding errors (also with the Cerjan sponge) for all fields (VTI,
+  TTI, Q) and the source gradients; the location of a source exactly on a node is where the gradient jumps (its mean is
+  returned); for a source on the free surface or the sides of the mesh the one-sided derivative into the model. At nodes with
+  tilt exactly 0 the tilt gradient (and Born) is the derivative of the VTI form of the scheme, while `simulate` with any
+  nonzero tilt there uses the coupled form, which changes C55 at interface rows: a jump of up to ~1 % of the seismograms
+  (a warning says so); start tilt inversions from a small nonzero tilt (e.g. 10⁻⁶°). Born modelling: the operators are built from node fields that
+  carry the perturbation, so every coefficient (averages, harmonic means at interfaces, the moduli of VTI and TTI,
+  attenuation, the impedance) gets its exact derivative; 2D P-SV and SH and 3D, on one process (not yet with MPI; also with a
+  teleseismic wave). With a teleseismic wave both take the coefficients of its source terms on the strips around the box; the incoming field, from the tables of the layered model at the outer edge of the left strip (3D: the outer corner of the regions), is held fixed (as a source): exact for perturbations away from that column, inside the box and on the strips (where the model must stay layered). In 3D the gradient keeps the scratch fields of the source terms on the
+  whole grid: about 2.5 times the memory of the wavefield arrays more. Float32 at any amplitude of the sources: the
+  adjoint runs with the residuals and the forward wavefield scaled by powers of two (exact) to a largest value near 1, and
+  the gradient is scaled back on the host in Float64. Unscaled, its products would be Float32 subnormal numbers (in SI
+  ~10⁻²⁹ per node with a teleseismic wave of the default amplitude, 10⁻⁶ m), which GPUs flush to zero; so Metal agrees
+  with the CPU to ~4·10⁻⁴ (3D TTI with Q, as Float32 with Float64), also at 10⁻¹² m. Float32 rounds the forward traces
+  (~10⁻⁷ of their peak), so its gradients lose accuracy as the residual approaches 10⁻³ of the traces (2D SH, a weak
+  scatterer seen early: 8–15 % against Float64 at a residual of 4·10⁻⁴ of the traces, 2·10⁻⁶ at 0.14). Pass `dt`: the automatic time step depends on the model, so finite differences of `simulate` against
+  `born` need the same `dt`.

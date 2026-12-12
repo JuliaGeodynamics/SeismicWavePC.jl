@@ -4,6 +4,7 @@ version = "0.2.7"
 authors = ["Boris Kaus <kaus@uni-mainz.de>"]
 
 [deps]
+Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 GeophysicalModelGenerator = "3700c31b-fa53-48a6-808a-ef22d5a84742"
 ImplicitGlobalGrid = "4d7a3746-15be-11ea-1130-334b0c4f5fa0"
@@ -35,6 +36,7 @@ SeismicWavePCNCDatasetsExt = "NCDatasets"
 SeismicWavePCReverseDiffExt = ["ReverseDiff", "ChainRulesCore"]
 
 [compat]
+Adapt = "3, 4"
 ChainRulesCore = "1"
 DelimitedFiles = "1"
 Enzyme = "0.13"
@@ -42,6 +44,7 @@ FFTW = "1"
 ForwardDiff = "0.10, 1"
 GeophysicalModelGenerator = "0.8, 0.9, 0.10"
 ImplicitGlobalGrid = "0.17, 0.18"
+InteractiveUtils = "1"
 JET = "0.9, 0.10, 0.11, 0.12, 0.13"
 KernelAbstractions = "0.9, 0.10"
 LinearAlgebra = "1"
@@ -63,10 +66,11 @@ ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 DelimitedFiles = "8bb1440f-4735-579b-a4ab-409b98df4dab"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
+InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 JET = "c3a54625-cd67-489e-a8e7-0a5a0ff4e31b"
 LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 NCDatasets = "85f8d34a-cbdd-5861-8df4-14fed0d494ab"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["ChainRulesCore", "DelimitedFiles", "Enzyme", "ForwardDiff", "JET", "LogDensityProblems", "NCDatasets", "Test"]
+test = ["ChainRulesCore", "DelimitedFiles", "Enzyme", "ForwardDiff", "InteractiveUtils", "JET", "LogDensityProblems", "NCDatasets", "Test"]

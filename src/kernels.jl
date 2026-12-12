@@ -580,6 +580,12 @@ function strips_launch!(backend, f, front, rest)
     # groups within the size limit of kernel arguments (Metal: 4 kB; the PML regions carry their memory arrays)
     room = 3500 - sizeof(KernelAbstractions.argconvert(k, front))
     sz = map(r -> sizeof(KernelAbstractions.argconvert(k, r)), rest)
+    # (all in one launch: the tuple as it is, a call of a known type; slices of it are not)
+    if sum(sz) <= room
+        n = sum(r -> prod(r[2]), rest)
+        n > 0 && k(f, front, rest; ndrange=n)
+        return nothing
+    end
     a = 1
     while a <= length(rest)
         b, used = a, sz[a]
@@ -597,17 +603,38 @@ end
 @kernel inbounds = true function strips!(f, front, regions)
     strip_cell(f, front, regions, @index(Global))
 end
-@inline strip_cell(f, front, ::Tuple{}, t) = nothing
-@inline function strip_cell(f, front, regions::Tuple, t)
+@inline strip_cell(f, front, regions::Tuple, t) = strip_each(f, front, regions, t)
+@inline strip_each(f, front, ::Tuple{}, t) = nothing
+@inline function strip_each(f, front, regions::Tuple, t)
     lo, ndr, P = first(regions)
     n = prod(ndr)
     if t <= n
         I = Tuple(CartesianIndices(ndr)[t])
         f(front..., P, (I .+ lo)...)
     else
-        strip_cell(f, front, Base.tail(regions), t - n)
+        strip_each(f, front, Base.tail(regions), t - n)
     end
     return nothing
+end
+# (regions of one type, small: pick the region, then one call of `f`, not one inlined copy per region: on GPUs a launch
+# costs some µs per copy of a large kernel. The pick is unrolled, a dynamic index into the regions copies them to slow
+# memory; it loads all regions in every thread, slower than the copies when they are large (Metal: 2D TF/SF, 6 × 36 bytes,
+# 1-node stages 53 → 17 µs; 3D, 10 × 76 bytes, stages 531 → 824 µs))
+"Regions of one type up to this size (bytes, all) are picked in `strip_cell`, larger ones each get a copy of the kernel."
+const STRIP_PICK_MAX = 256
+@inline function strip_cell(f, front, regions::Tuple{R,Vararg{R,M}}, t) where {R,M}
+    sizeof(regions) > STRIP_PICK_MAX && return strip_each(f, front, regions, t)
+    (lo, ndr, P), t0 = strip_pick(Base.tail(regions), t, prod(regions[1][2]), regions[1], 0)
+    t - t0 <= prod(ndr) || return nothing
+    I = Tuple(CartesianIndices(ndr)[t-t0])
+    f(front..., P, (I .+ lo)...)
+    return nothing
+end
+"The region of cell `t` among `regions` (`sel`, starting after `t0` cells), `c`: the cells before `regions`."
+@inline strip_pick(::Tuple{}, t, c, sel, t0) = (sel, t0)
+@inline function strip_pick(regions::Tuple, t, c, sel, t0)
+    r, later = first(regions), t > c
+    return strip_pick(Base.tail(regions), t, c + prod(r[2]), later ? r : sel, later ? c : t0)
 end
 function foreach_region!(::CPU, f::F, front, regions) where {F}
     N = length(regions[1][2])
@@ -626,4 +653,4 @@ end
 
 "Run `f(args...)` once (source injection: sequential, as several sources may share a cell)."
 run_once!(backend, f, args) = serial!(backend)(f, args; ndrange=1)
-run_once!(::CPU, f, args) = @inbounds f(args...)
+run_once!(::CPU, f::F, args) where {F} = @inbounds f(args...)

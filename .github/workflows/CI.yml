@@ -19,25 +19,32 @@ jobs:
       matrix:
         version: ['1']
         os: [ubuntu-latest, macos-latest, windows-latest]
-        group: [mpi1, mpi2, mpi3, mpi4, gradient, curvilinear1, curvilinear2, other]
+        group: [mpi1, mpi2, mpi3, mpi4, mpi5, gradient, curvilinear1, curvilinear2, curvilinear3, curvilinear4, curvilinear5, curvilinear6, other]
         # MPI on Linux only: Windows runners have no working mpiexec, macOS runners (3 cores, 7 GB) swap with 4 processes
         exclude:
           - {os: windows-latest, group: mpi1}
           - {os: windows-latest, group: mpi2}
           - {os: windows-latest, group: mpi3}
           - {os: windows-latest, group: mpi4}
+          - {os: windows-latest, group: mpi5}
           - {os: macos-latest, group: mpi1}
           - {os: macos-latest, group: mpi2}
           - {os: macos-latest, group: mpi3}
           - {os: macos-latest, group: mpi4}
+          - {os: macos-latest, group: mpi5}
         include:
           - {version: '1.10', os: ubuntu-latest, group: mpi1}
           - {version: '1.10', os: ubuntu-latest, group: mpi2}
           - {version: '1.10', os: ubuntu-latest, group: mpi3}
           - {version: '1.10', os: ubuntu-latest, group: mpi4}
+          - {version: '1.10', os: ubuntu-latest, group: mpi5}
           - {version: '1.10', os: ubuntu-latest, group: gradient}
           - {version: '1.10', os: ubuntu-latest, group: curvilinear1}
           - {version: '1.10', os: ubuntu-latest, group: curvilinear2}
+          - {version: '1.10', os: ubuntu-latest, group: curvilinear3}
+          - {version: '1.10', os: ubuntu-latest, group: curvilinear4}
+          - {version: '1.10', os: ubuntu-latest, group: curvilinear5}
+          - {version: '1.10', os: ubuntu-latest, group: curvilinear6}
           - {version: '1.10', os: ubuntu-latest, group: other}
     steps:
       - uses: actions/checkout@v4

@@ -42,6 +42,162 @@ waves. How to use the solver: [Topography on a curvilinear grid](@ref).
   exact for the discrete scheme. Wiratama, Duru & Kim (2026) develop a space-time dual-pairing SBP framework for forward
   and adjoint wave equations.
 
+## Staggered SBP operators (`sbp = :staggered`)
+
+`simulate(model; grid = :curvilinear, sbp = :staggered)` replaces the collocated operators by staggered SBP 2/1 operators,
+the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) and 3D:
+
+- **Layout.** The mesh nodes are the vertices of a staggered (MAC/Virieux) grid on the logical coordinates (ξ, [ψ,] η). In
+  2D P-SV: vx at (vertex, cell), vz at (cell, vertex), σxx and σzz in the cells, σxz at the nodes. In 2D SH: vy at the
+  nodes, σxy at (cell, vertex), σyz at (vertex, cell); a tilted axis couples σxy and σyz as the P-SV stresses (the cells
+  apply the rotated stiffness to both averaged strains). In 3D: the velocities on the
+  faces, the normal stresses in the cells, σyz, σxz and σxy on the x-, y- and z-edges. Second order in the interior,
+  first-order one-sided closures at the boundaries. The metric terms come from second-order differences of the node
+  coordinates, the cross terms through averages, so any vertical-column mesh works; `curvilinear_mesh(...; sbp = :staggered)`
+  makes an equidistant one (2D and 3D).
+- **Energy form.** σ̇ = C 𝔅 v and M v̇ = −𝔅ᵀ W σ, where 𝔅 is the strain operator, W holds the cell volumes and the dual
+  volumes of the other points, and M = ρ × the dual volumes of the velocity points. The semi-discrete energy is conserved
+  on any mesh and for any material. The free surface is natural (no SAT term). The sides and the bottom absorb with an
+  impedance condition (`absorber = :impedance`, optionally `:cerjan`, or a PML, below).
+- **PML (experimental).** `absorber = :pml` adds a CFS-PML of `na` nodes (at least 4; default 20) at the sides and the
+  bottom, with the profiles and auxiliary differential equations of the collocated solver (the frequency shift from
+  the highest source frequency, `fq_max` without sources); `:mpml` the multiaxial PML
+  (the damping of each direction plus `mpml_ratio` (0.1) times that of the others). The stretching follows the physical
+  axes, not ξ and η: with vertical columns ∂x = (∂ξ/∂x) ∂ξ + (∂η/∂x) ∂η is stretched as a whole with the profile of x, and
+  ∂z = (∂η/∂z) ∂η with that of z at the height of each point above the lowest node of the bottom (so a function of z
+  also where the rows are inclined; the layer reaches up to the lowest node of the row `na + 1`). Each strain rate and each part of −𝔅ᵀ W σ
+  keeps a memory variable in the layers only, and the stretched strain rates go through the constitutive code as they
+  are (attenuation, VTI, TTI, fluids). Outside the layers the kernels are those of the other absorbers (bit for bit the
+  same results with them), and the time step is unchanged. Born modelling works with it (the memory variables are linear
+  and the profiles do not depend on the model); misfit gradients do not (an error). In the layers the scheme is no longer
+  in energy form, so there is no proof of stability: what is known is measured. Reflections (100 m, `na = 20`, against a
+  model 4 times as wide and deep; the maximum relative error over stations at the surface, at depth and near the bottom
+  corner): on a flat model (10 s) P-SV 0.11 % (PML) and 6.4 % (M-PML, mostly at grazing incidence; 1.5 % elsewhere),
+  against 19.8 % (sponge) and 26.6 % (impedance); SH 0.27 %, 3.3 %, 9.7 % and 18.7 %. With rows following a 0.8 km hill
+  down to a flat bottom (as `curvilinear_mesh`; 8 s, a smaller model): P-SV 0.52 % (PML), 5.7 % (M-PML), 19 % (sponge);
+  SH 0.53 %, 2.5 %, 7.9 % (0.22 % and 0.45 % flat). The bottom layer is matched only to a flat bottom (a warning
+  otherwise): with the rows and the bottom following the hill P-SV 4.8 %, 5.9 %, 23 %, SH 1.8 %, 2.6 %, 10 %, and with the
+  deep rows depressed 1.4 %, 5.2 %, 22 %, SH 1.1 %, 2.8 %, 12 %. Topography within `na` nodes of the sides costs the PML its
+  advantage, as in any PML (the medium is not invariant along the stretched axis): a 0.8 km hill in a side layer P-SV
+  22 %, 25 %, 29 %, SH 11 %, 12 %, 13 %; a uniform surface slope of 0.1 2.2 %, 4.9 %, 17 %. Stability (100 s in 2D, 60 s in 3D, at 100–200 m;
+  growth of the late over the early peak velocities): stable with attenuation, VTI, TTI (tilt 30–80°), topography into the
+  layers, a fluid layer reaching them, and a dipping interface; the M-PML (ratio 0.1–0.3) also with strong TTI (ε = 0.4,
+  δ = −0.2, tilt 40°) and under a soft surface layer (vs 0.35 over 3.35 km/s), where the classical PML grows
+  exponentially in P-SV (a factor 10¹⁰ in 100 s; 4·10⁵ with the strong TTI; in 3D under the soft layer too, slower; SH
+  stays stable). A guard stops an unstable run: after the last source term (also the incoming teleseismic wave) the
+  energy cannot grow, so a kinetic energy (Σ M v², weighted with the masses: waves running into small cells or light
+  material do not raise it) above 100 times its largest value up to the first check after the sources is an error that
+  suggests `absorber = :cerjan`. The checks run every `nt ÷ 50` steps (the reference is stored in the checkpoints, so a
+  restart stops at the same step). Use the M-PML under soft surface layers.
+- **Instabilities.** At the same checks every run (any absorber) stops with an error once the velocities are no longer
+  finite; with a `dt` given by the user the message says it may lie above the stable time step (the automatic one is 0.9
+  times the estimate of the power iteration). With `verbose = true` every fifth check prints a progress line.
+- **Materials.** One block: at an interface row the cells on either side take the material of their side, and the shear
+  modulus at the interface nodes is the harmonic mean of both sides, weighted with the cell areas below and above (rows of
+  different spacing across the interface, e.g. `dz` per layer). Fluids (vs = 0) need no special terms: oceans and also fluid pockets
+  that are not whole layers of the mesh.
+- **Anisotropy.** VTI (Thomsen `epsilon`, `delta`, `gamma`) in the form of the other solvers: the normal stresses need only
+  the normal strains of their cell, and every shear stress only its own strain. A tilted symmetry axis (TTI: `tilt`, and in
+  3D `azimuth`) couples normal and shear components, which live at different points. The cells then see the full strain
+  tensor (each shear strain averaged from the 4 edges of the cell, Πγ) and apply the rotated stiffness Ĉ; each edge adds
+  C̄ γ, where C̄ is the J-weighted mean of the rotated diagonal shear modulus Ĉ_ss of its cells, and gets the remaining cross
+  terms of its cells back through Πᵀ. The stored energy is then
+  ½ Σ_cells J (ε_n, Πγ)ᵀ Ĉ (ε_n, Πγ) + ½ Σ_s (Σ_edges W C̄ γ² − Σ_cells J Ĉ_ss (Πγ)²): the first sum is positive because Ĉ
+  is positive definite, the second by Jensen's inequality. So the scheme stays energy stable for any tilt. In a cell
+  without coupling (no tilt) the cross terms vanish and Ĉ_ss (Πγ)² cancels, so an edge whose cells are all of that kind
+  may take any C̄ ≥ 0: it takes the modulus of the VTI form (the weighted harmonic mean at an interface row), and a tilt of
+  zero is exactly the VTI scheme. Where tilted cells lie on both sides of an interface row, C̄ there is their arithmetic
+  mean, not the harmonic one: a limitation for tilted layers that meet at an interface row (the arithmetic mean at an
+  interface row of untilted layers changes the results by 2 % at 200 m, 1 % at 100 m). Attenuation uses the same operator with the moduli times τ (generalized Zener body).
+- **Teleseismic waves** (2D P-SV and SH, and 3D). A `TeleseismicWave` is injected with the total-field / scattered-field method of the
+  collocated solver, with the same exact layered background. With χ = 1 for the unknowns in the box, the stored field
+  q = u − (1 − χ) f (f: the incoming field) only adds source terms to the updates, dt M⁻¹(−𝔅ᵀ W)[(χ_t − χ_s) σ_inc] and
+  dt C 𝔅[(χ_t − χ_s) v_inc] (χ_t at the updated unknown, χ_s at those of its stencil): the energy form, the absorbing
+  boundaries and the time step are unchanged. The source terms come from the solver's own kernels, run on scratch fields
+  over strips of ±5 nodes around the box boundary, so the surface closures, the metric terms and the anisotropy at the box
+  boundary are exactly those of the solver. Along the strips the model must be layered, elastic and solid (isotropic, VTI
+  or TTI layers); inside the box anything goes, also fluid pockets. Absorbers: `:impedance`, `:cerjan` (a sponge of
+  `na` nodes), `:pml` or `:mpml` (the box keeps 10 + `na` nodes from the sides and the bottom). The simulation starts at rest: the wave must reach the box after `tbeg`. Stations inside the box
+  record the total field, outside the scattered one; within a cell of the box boundary a mix of both (a warning).
+  In 2D SH σxy lies on the grid rows, and jumps at an interface row: there the incoming σxy is what the scheme holds for that
+  field, the strain of the upper side times the shear modulus of the scheme at that row (the weighted harmonic mean of both
+  sides), or, where a cell next to the point is tilted (TTI), the mean of the stresses of both sides weighted with the areas
+  of the cells below and above. With the value of either side the box leaks a scattered field of first order in the spacing
+  (2.6·10⁻³ instead of 7·10⁻⁴ of the peak at 200 m; tilted layers 2.5·10⁻³ instead of 8.6·10⁻⁴).
+  In 3D (P, SV and SH, any backazimuth) the boundary lies in five regions of nodes (the sides in x and y, the bottom).
+  Strips of scratch fields as in 2D would cost as much memory as the wavefield itself; instead each region gets windows of
+  scratch fields (the nodes within 3 of it), all in one storage, so that each stage of an update is one launch for all
+  regions and both passes. The source terms of a region are exact if the last stage of an update runs on the region, the
+  stages it reads on one node more and the first ones on two (checked with random numbers in the scratch). The scratch
+  memory: 31 MB (isotropic) at 101 × 101 × 67 nodes; 0.8 GB (isotropic) or 1.1 GB (TTI) for a box that fills most of
+  400 × 400 × 200 nodes in Float32, against 1.9 or 3.1 GB for one set of scratch fields of the whole grid. The extra work
+  grows with the surface of the box, the solver's with the volume: at 101 × 101 × 67 nodes with a box that fills most of
+  the model a step costs 1.7–1.9 times one without the wave on the CPU and 2.3–2.4 times on a GPU (Metal, Float32:
+  2.5–3.1 ms instead of 1.0–1.3 ms). The injection keeps no state but the time: checkpoints and restarts work with it.
+- **Snapshot planes** (`snapshots = Snapshots(...)`, netCDF): the planes, heights and files of the collocated solver. A
+  plane point is sampled like a station at fractional node indices (linear in η between two nodes of its column): every
+  staggered component from its 2^N points around it, on the device at every step (displacement and peak values), without
+  a host copy of the wavefield. The divergence and rotation (`:ps`) are the strain operator split into its derivatives: the
+  divergence in the cells, the rotation where the shear strains live (2D: the nodes; 3D: rot_x, rot_y, rot_z on the x-,
+  y- and z-edges), computed at the snapshot steps only. The snapshot at t = tbeg + n dt is taken after the step (as the
+  `callback` frames): the velocity v(t + dt/2), the displacement u(t + dt) (the stations: v(t), u(t)). The medium in the
+  files is in g/cm³ and GPa (as the Cartesian solver). A restart (`restart = true`) appends to the files of the
+  interrupted run, which keep the earlier snapshots.
+- **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
+  P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`), snapshot planes and checkpoints (`checkpoint`,
+  `checkpoint_every`, `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on
+  Metal in 2D and 3D). MPI in 2D and 3D (below). Born modelling
+  ([`born`](@ref), one process): the operators are generic in the type of the node fields, which carry the perturbation as
+  tangents, so every coefficient (the means on the grids, the harmonic means of C55 at interface rows, the moduli of VTI and
+  TTI, τ, 1/M, the impedance) gets its exact derivative; the discrete switches (interface rows, the VTI form of TTI
+  vertices) follow the background, and the time step is computed from it. The switch to the VTI form makes `simulate`
+  jump at tilt = 0 where a vertex at an interface row changes from the harmonic to the arithmetic mean of C55: there the
+  tilt derivative of Born and of the gradient is that of the VTI form, not of `simulate` (a 1 km bump of tilt 10⁻⁸° across
+  an interface moves the seismograms by 0.2 % of their peak, any nonzero tilt in the whole model by 1 %; nothing inside a
+  homogeneous layer). Born and `misfit_gradient` warn; start a tilt inversion from a small nonzero tilt. Misfit gradients
+  ([`misfit_gradient`](@ref), 2D P-SV and SH and 3D, one process): the exact discrete adjoint of the time loop. The scheme is the gradient
+  of a stored energy (also with TTI), so the transpose of the stress update is the constitutive part of the stress kernels
+  applied to W⁻¹ × the adjoint stresses, and the transpose of the strains is the momentum operator with unit masses: no
+  transposed stencils. The gradient with respect to the stored coefficients (cell moduli, C55 and τ of the vertices or the
+  rotated moduli of TTI, 1/M, the impedance; in 3D also C̄ and the shear moduli of the cross terms of TTI per component) goes back to the node fields through the transposes of the averages and the
+  partial derivatives of the harmonic means and of the moduli (by tangents). Sources: forces, moment tensors, location (central
+  differences of the interpolation weights, one-sided on the boundaries of the model), timing. Exact (to rounding errors, against `born`) also with the sponge. Not
+  (yet) supported: misfit gradients with the PML (Born modelling works with it), gradients and Born modelling with MPI. With a
+  teleseismic wave the source terms on the strips (3D: regions) around the box, s_v = dt M⁻¹ r(σ_inc) after the momentum update
+  and s_σ = dt 𝒞(e_inc) after the stress update (both passes), do not depend on the state: the adjoint recursion is
+  unchanged, and their coefficients add ⟨λ, s_v⟩ to the gradient of 1/M (over M⁻¹) and dt ∂⟨η, 𝒞(e_inc)⟩ to that of the
+  moduli. The incoming field (the tables of the layered model at the outer edge of the left strip (3D: the outer corner of the regions)) is held fixed, in Born
+  modelling too (its tables carry no tangent). SH: at the σxy points of an interface row the incoming stress is that of
+  the upper layer times C̄66 / C66 (the scheme's harmonic mean): a coefficient, whose derivative both take
+  (-dt ⟨W 𝔅 M⁻¹ λ, σ_inc / C̄66⟩ in the gradient). 3D: the forward run of the gradient takes the scratch fields of the
+  source terms on the whole grid (`scratch = :full`, the same results as the windows to rounding), on which the adjoint
+  terms are full-grid launches; that costs about 2.5 times the memory of the wavefield arrays more than the windows.
+- **MPI** (`nproc` processes along x, `(npx, npy)` in 3D, as the collocated solver; also with a `DistributedModel`). A
+  process owns the nodes of its part of the columns and every unknown whose indices along x (and y) are among them (the
+  points between two nodes: the node on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so
+  the boundary closures, the impedance terms and the kernels are those of one process. Each stage of an update runs on the
+  own nodes ± its level (the stages that the next one reads next to a node, the shear strains and the loads of the ∂η
+  terms, one node further), and after each update 3 indices of every field beyond the own ones come from the neighbours
+  (3D: along x, then along y over the whole width, which fills the corners). A teleseismic wave: the box and the strips
+  (3D: the regions) around its boundary in global indices; each process sets the incoming field on the strip points of
+  its window, runs the updates of the source terms on its own nodes ± their level and adds them to its own unknowns; the
+  checks of the model along the box run on the own nodes. Every check of the setup that one process may fail alone (the
+  mesh and the material of its window, the model along the box, a source or station outside the model, a missing
+  checkpoint file) stops all of them with its message, and a restart needs the files of all processes at the same step.
+  The PML: its layers are cut to the own nodes ± the level of each stage (memory variables only where a layer meets the
+  window), the profile in z takes the lowest nodes of the bottom and of the row `na + 1` of the whole mesh (a minimum over
+  all processes), and its guard sums the energy
+  over all processes, so all stop together. There are no other reductions in the time steps (the guard's does not touch
+  the fields): with the same `dt` the results equal those of one process bit for bit
+  (stations, wavefield, snapshot planes, checkpoints of one file per process). The automatic time step (power iteration)
+  starts on several processes from numbers of the global indices, not from the random vector of one process: it differs
+  from the serial one by up to ~0.1 % (between decompositions in the last digits: its sums run in another order), and
+  `nt = round(tmax/dt)` may differ by a step. Give `dt` for results bit for bit. GPUs with MPI (host copies of the halos, or GPU-aware MPI) are not yet tested.
+
+The validation is in [Staggered SBP operators: validation](@ref). On Garvin's problem the errors drop about 3–5×
+per halving of the spacing (1 % at 2.5 m, 0.3 % at 1.25 m on a flat surface); against the collocated solver, waveforms
+differ by 1–4 % (2D, 100 m) and by 5–8 % (3D, 250 m), half that at half the spacing, isotropic, VTI and TTI alike.
+
 ## Related work
 
 SBP-SAT methods for seismic waves on curvilinear, boundary-conforming meshes have a substantial literature:

@@ -38,13 +38,17 @@ a source or a vector of sources) the misfits and model gradients of all shots ar
   and the PML with adjoint PML memory variables, and adjoint memory variables of attenuation), on all backends (CPU
   threads, GPUs); about 5 forward simulations. It is the exact gradient of the discrete simulation (to rounding errors),
   except for the Cerjan sponge, the side extrapolation of plane waves and the density in the source cell of P-SV forces.
+  With the staggered SBP operators of curvilinear grids (`sbp = :staggered`): 2D P-SV and SH and 3D on one process (not
+  yet with MPI; also with a teleseismic wave, in 3D with its scratch fields on the whole grid), exact also with the sponge, for every field of the model (VTI, TTI, Q)
+  and the sources (a teleseismic wave: its incoming field, from the layered model at the outer edge of the left strip (3D: the outer corner of the regions) of
+  the box, is held fixed).
 - `:ad`: reverse-mode automatic differentiation of the whole simulation (needs `using Enzyme`): exact in all cases, but
   ~20-50 forward simulations, CPU and one process only, the default misfit only and no source gradients. Use
   `T = Float64` with it.
 
 The wavefields are saved every `checkpoint_steps` steps (default: balances the memory of the checkpoints, kept in host
 memory, and of the velocity fields of the steps in between, kept on the device), and the steps in between are recomputed in
-the reverse pass. With `nproc` (MPI, as in `simulate`) every process gets all results. Plane waves enter as a fixed initial
+the reverse pass (`sbp = :staggered`: `verbose = true` prints both memories and the progress of the forward run). With `nproc` (MPI, as in `simulate`) every process gets all results. Plane waves enter as a fixed initial
 wavefield (their dependence on the medium is not differentiated).
 """
 function misfit_gradient(model::CartData, observed::Seismograms; method=:adjoint, checkpoint_steps=nothing, misfit=L2Misfit(),
@@ -56,7 +60,9 @@ function misfit_gradient(model::CartData, observed::Seismograms; method=:adjoint
     illumination && method === :ad && error("illumination = true needs method = :adjoint")
     if is_curvilinear(model) || get(kwargs, :grid, :auto) === :curvilinear       # curvilinear grids: the SBP adjoint
         method === :adjoint || error("curvilinear grids: method = :adjoint")
-        res = simulate(model; kwargs..., grid=:curvilinear, stations=observed.stations, verbose=false,
+        # (sbp = :staggered: `verbose` prints the memory of the checkpoints and the progress of the forward run)
+        verbose = get(kwargs, :sbp, :collocated) === :staggered && get(kwargs, :verbose, false)
+        res = simulate(model; kwargs..., grid=:curvilinear, stations=observed.stations, verbose,
                        driver=CurvilinearGradient(observed, misfit, K, illumination))
         mute === nothing || mute_gradient!(res[2], mute, kwargs[:sources], observed.stations)
         return res

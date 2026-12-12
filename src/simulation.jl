@@ -102,7 +102,8 @@ Keyword arguments
 - `wave = :psv`: `:psv` or `:sh`, for 2D models.
 - `grid = :auto`: a deformed 2D model (a terrain-following mesh, see [`curvilinear_mesh`](@ref)) runs on a curvilinear grid
   ([`SeismicWavePC.simulate_curvilinear`](@ref): SBP finite differences, the free surface at the true topography),
-  any other on the staggered grid; `:curvilinear` or `:staggered` to choose.
+  any other on the staggered grid; `:curvilinear` or `:staggered` to choose. On curvilinear grids `sbp = :collocated`
+  (default: upwind SBP operators of order 7) or `:staggered` (staggered SBP 2/1 operators: P-SV and SH in 2D, and 3D; MPI).
 - `free_surface = :openswpc`: the shear modulus at the shear-stress points is the harmonic mean of the four cells around them,
   zero next to air or water (as OpenSWPC). On a stair-stepped topography this also zeroes the shear stress at the inner
   corners of the steps, so a top cell one cell wide in x (or y) has no shear coupling to the ground in that direction and
@@ -122,7 +123,8 @@ Keyword arguments
 - `snapshots = nothing`: [`Snapshots`](@ref) of planes as netCDF files (OpenSWPC format; needs `using NCDatasets`), written
   every `snapshot_every` steps into `snapshot_dir` instead of the ParaView files.
 - `callback = nothing`: a function `callback(wavefield::CartData, t)` that is called every `snapshot_every` steps (on rank 0)
-  instead of writing ParaView files, e.g. to plot the wavefield while the simulation runs. `wavefield` has the field `V` [m/s].
+  instead of writing ParaView files, e.g. to plot the wavefield while the simulation runs. `wavefield` has the field `V` [m/s]
+  (`sbp = :staggered`: the same `CartData` at every call, refilled in place; copy what you keep).
 - `checkpoint = nothing`: file name (without extension) for checkpoints, written every `checkpoint_every` steps (one file per
   MPI rank); with `restart = true` the simulation continues from the last checkpoint. Snapshots before it are not rewritten.
 - `backend = CPU()`: KernelAbstractions backend, e.g. `CUDABackend()`, `ROCBackend()`, `MetalBackend()`.
@@ -474,20 +476,32 @@ function sinc_stations(stations, SI, g::Grid{N}, med, ipos, spec_v, spec_s, off,
     return own, St
 end
 
-"Write the simulation state (all arrays in `state`) after step `it` to `file`."
-function save_state(file, it, nt, state::Tuple)
+"""
+Write the simulation state (all arrays in `state`) after step `it` to `file`; `meta`: values a restart must match, `aux`:
+values it restores (`load_state!`).
+"""
+function save_state(file, it, nt, state::Tuple; meta=nothing, aux=nothing)
     data = collect(map(a -> vec(Array(a)), state))
-    open(io -> serialize(io, (it, nt, data)), file * ".tmp", "w")
+    rec = aux !== nothing ? (it, nt, data, meta, aux) : meta === nothing ? (it, nt, data) : (it, nt, data, meta)
+    open(io -> serialize(io, rec), file * ".tmp", "w")
     mv(file * ".tmp", file; force=true)                  # never leave a half-written checkpoint
 end
 
-"Read a checkpoint into the arrays of `state` (which must match); returns its step."
-function load_state!(state::Tuple, file, nt)
+"""
+Read a checkpoint into the arrays of `state` (which must match); returns its step. `meta`: further values that must match
+(stored by `save_state`), e.g. the time step and the start time; `aux`: a function given the further values stored with the
+state (`save_state`), if any.
+"""
+function load_state!(state::Tuple, file, nt; meta=nothing, aux=nothing)
     T = eltype(first(state))
-    it, nt0, data = open(deserialize, file)::Tuple{Int,Int,Vector{Vector{T}}}
+    d = open(deserialize, file)::Tuple
+    it, nt0, data = d[1]::Int, d[2]::Int, d[3]::Vector{Vector{T}}
     nt0 == nt && length(data) == length(state) && sum(length, data) == sum(length, state) ||
         error("checkpoint $file does not belong to this simulation")
+    m = length(d) >= 4 ? d[4] : nothing
+    m == meta || error("checkpoint $file does not belong to this simulation: written with $m, now $meta")
     ntuple(i -> copyto!(state[i], reshape(data[i], size(state[i]))), Val(length(state)))
+    aux === nothing || length(d) < 5 || aux(d[5])
     return it
 end
 

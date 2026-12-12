@@ -27,23 +27,122 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     N == 3 && !(j1 > margin && j2 <= ny - margin) && error("TeleseismicWave: the box must keep $margin nodes from the sides in y")
     # the background: the column of the model 5 nodes outside the box (read by every process from the model)
     ir, jr = i1 - 5, N == 3 ? j1 - 5 : 1
-    Zcol, mat = c.column(ir, jr)                       # heights [m] and (ρ, vp, vs, ε, δ, γ, θ, φ) per global row of that column
-    zs = Zcol[end]                                     # the free surface of the background (flat along the box)
-    kB = argmin(abs.(Zcol .- 1e3w.box[end]))
+    bg = tf_background(w, c.column(ir, jr)..., c.rows, aniso)
+    (; Zcol, zs, kB, L) = bg
     # the block of the bottom rows: kB ± 5 inside one block, away from the closures and the bottom PML
     bB = findfirst(b -> r0[b] + 1 <= kB <= r0[b] + hostblocks[b].nz, 1:nb)
     kl = kB - r0[bB]
     (kl - 5 > SBP_NB + (pml && bB == 1 ? na : 0) && kl + 5 <= hostblocks[bB].nz - SBP_NB) ||
         error("TeleseismicWave: the bottom of the box must be 5 nodes inside a block (away from interfaces, the bottom, the PML)")
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, N, sh, gx, gy, dt, nt, tbeg, stf, FT)
+    # the nodes to correct (owned): a stencil (±4) reaches across the box boundary
+    inside(ig, jg, kg) = i1 <= ig <= i2 && j1 <= jg <= j2 && kg >= kB
+    band = (b=Int32[], i=Int32[], j=Int32[], k=Int32[])
+    # (MPI: the checks of the model on the nodes of this process; an error on one process is raised on all, `ss_collective`)
+    ss_collective(c.par) do
+        for (b, H) in enumerate(hostblocks), k in 1:H.nz, jg in (N == 3 ? (ja:jb) : (1:1)), ig in ia:ib
+            kg = r0[b] + k
+            χ = inside(ig, jg, kg)
+            near = any(q -> inside(ig + q, jg, kg) != χ, -4:4) || (N == 3 && any(q -> inside(ig, jg + q, kg) != χ, -4:4)) ||
+                   (b == bB && any(q -> inside(ig, jg, kg + q) != χ, -4:4))
+            near || continue
+            Iw = N == 2 ? CartesianIndex(ig - ow, k) : CartesianIndex(ig - ow, jg - owy, k)
+            (H.taup[Iw] == 0 && H.taus[Iw] == 0) || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
+            # horizontally layered there: the material of the background at the depth of the node (away from layer boundaries)
+            dn = zs - H.Z[Iw]
+            kg == length(Zcol) && abs(dn) > 1e-3 * hz &&
+                error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $(ir) outside it)")
+            tf_layered(bg, (H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0), dn, hz) ||
+                error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((ig, jg, kg)))")
+            push!(band.b, b); push!(band.i, ig - ox); push!(band.j, jg - oy); push!(band.k, k)
+        end
+    end
+    # the position of every local node in the tables (column, fractional): its depth; on an interface row the one-sided
+    # column of its side (the block above an interface: the upper layer)
+    function position(b, H)
+        Zl = c.loc(H.Z)
+        P = tf_frac.(Ref(view(zt, 1:nreg)), zs .- Zl)
+        tops = view(L.top, 2:length(L.top))
+        for I in CartesianIndices(P)
+            k = I[N]
+            ((k == 1 && b > 1) || (k == H.nz && b < nb)) || continue     # (only the nodes on interface rows)
+            q = findlast(t -> abs(zs - Zl[I] - t) < 1e-3 * hz, tops)
+            q === nothing || (P[I] = nreg + 2(q - 1) + (k == 1 ? 0 : 1))  # (0-based column: upper side, lower side)
+        end
+        return P
+    end
+    Zh = [position(b, H) for (b, H) in enumerate(hostblocks)]
+    # at rest at the start: the incoming field zero at the band nodes inside the box
+    px(ig, jg) = N == 3 ? pv[1] * gx[ig] + pv[2] * gy[jg] : pv[1] * gx[ig]
+    ins = filter(n -> inside(band.i[n] + ox, band.j[n] + oy, r0[band.b[n]] + band.k[n]), eachindex(band.b))
+    node(n) = N == 3 ? CartesianIndex(band.i[n], band.j[n], band.k[n]) : CartesianIndex(band.i[n], band.k[n])
+    tf_check_start(tabs, sh ? (:Vy,) : N == 3 ? (:Vx, :Vy, :Vz) : (:Vx, :Vz), [Zh[band.b[n]][node(n)] for n in ins],
+                   [tshift + τ0 + px(band.i[n] + ox, band.j[n] + oy) for n in ins], tbeg, dτ, peak0)
+    Zn = Tuple(dev(FT.(P)) for P in Zh)
+    # the delays p⋅x of the columns in table steps, split into integers and fractions (`tf_steps`)
+    split(q) = (s = tf_steps.(q, FT); (dev(first.(s)), dev(last.(s))))
+    pxi, pxf = split(pv[1] .* gx ./ dτ)
+    pyi, pyf = N == 3 ? split(pv[2] .* gy ./ dτ) : (nothing, nothing)
+    W = (; tab=map(dev, tabs), flip, zs=FT(zs), pxi, pxf, pyi, pyf,
+         i1=Int32(i1), i2=Int32(i2), j1=Int32(j1), j2=Int32(j2), kB=Int32(kB), bB=Int32(bB), r0=Tuple(Int32.(r0)), Zn,
+         b=dev(band.b), i=dev(band.i), j=dev(band.j), k=dev(band.k))
+    return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift, clock=(; tshift, τ0, dτ))
+end
+
+"""
+A time as a number `q` of table steps (Float64, on the host), split into an integer and a fraction in `FT`. The kernels
+subtract the delays, split the same way, from both parts: the fraction keeps its precision late in long runs (Float32:
+t/dτ ~ 10⁵, where `t - delay` in Float32 loses 1e-2 of a table step).
+"""
+tf_steps(q, ::Type{FT}) where {FT} = (f = floor(q); (Int32(f), FT(q - f)))
+"The time `t` [s] of a TeleseismicWave in table steps from the start of the tables (`clock`: the delays of `teleseismic_cv`)."
+tf_time(clock, t, ::Type{FT}) where {FT} = tf_steps((t - clock.tshift - clock.τ0) / clock.dτ, FT)
+"The difference of two split times (`tf_steps`)."
+@inline tf_sub(a, b) = (a[1] - b[1], a[2] - b[2])
+
+"""
+The 0-based fractional column of the depth `d` in the regular part `zr` of the depth grid of the tables (`tf_tables`). A
+depth above the first column (a surface node a hair above the reference column, within the tolerance of the flat-surface
+check) takes the first column.
+"""
+tf_frac(zr, d) = (n = length(zr); d = max(d, zr[1]); j = clamp(searchsortedlast(zr, d), 1, n - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
+
+"""
+The simulation starts at rest: the incoming velocities (`names` of the tables `tabs`) at the start `tbeg` at the points
+inside the box (table columns `d`, time offsets `off` = `tshift + τ0 + p⋅x`) must be zero. Above 1 % of their peak (that of
+the tables, at least the peak `peak0` of the incoming wave: the tables of a short simulation hold only its onset) the wave
+is in the box (error), above 0.1 % a warning (e.g. the onset of the wave, or a wavelet that starts before `t0`; the tables,
+band-limited to the grid, have precursors: 2·10⁻⁴ of the peak 1 s before the onset of a 1 s wavelet on a 500 m grid).
+MPI (`par`, staggered grid): the points of this process, the largest value of all processes.
+"""
+function tf_check_start(tabs, names, d, off, tbeg, dτ, peak0; par=nothing)
+    peak = max(maximum(n -> maximum(abs, getfield(tabs, n)), names), peak0)
+    f0 = maximum(n -> maximum(q -> abs(tf_interp(getfield(tabs, n), d[q], (tbeg - off[q]) / dτ)), eachindex(d); init=0.0), names) / peak
+    f0 = cv_max(par, f0)                               # (MPI: the points of all processes; the warning once)
+    f0 > 1e-2 && error(@sprintf("TeleseismicWave: the incoming wave is already in the box at the start (tbeg = %g s: %.2g of its peak); give a later t0 or an earlier tbeg",
+                                tbeg, f0))
+    f0 > 1e-3 && (par === nothing || par.me == 0) && @warn @sprintf("TeleseismicWave: the incoming wave is not quite zero in the box at the start (tbeg = %g s: %.2g of its peak); a later t0 or an earlier tbeg avoids that",
+                                tbeg, f0)
+    return nothing
+end
+
+"""
+The horizontally layered background of a TeleseismicWave on a curvilinear grid from the column `Zcol` (heights [m]) with the
+material `mat` (ρ, vp, vs, ε, δ, γ, θ, φ per row, SI) outside the box: its free surface `zs`, the row `kB` nearest to the
+bottom of the box, the layers `L` (`Layers`, or `AnisoLayers` if `al`), their material `mats` (`isobg`: isotropic layers for
+anisotropy inside the box). `rows`: the interface rows (a change between two rows lies at an interface row, else halfway).
+"""
+function tf_background(w::TeleseismicWave, Zcol, mat, rows, aniso)
+    zs = Zcol[end]                                     # the free surface of the background (flat along the box)
+    kB = argmin(abs.(Zcol .- 1e3w.box[end]))
     # layers of the background: a change between two rows lies at the interface row if one is (blocks), else halfway
     depth = zs .- Zcol
     tops, ρs, λs, μs, mats = Float64[], Float64[], Float64[], Float64[], NTuple{8,Float64}[]
-    same(a, b) = all(isapprox.(a[1:3], b[1:3]; rtol=1e-6)) && all(abs.(a[4:8] .- b[4:8]) .< 1e-6)     # (ε, δ, γ, θ, φ)
     for q in length(depth):-1:1                        # from the surface down
         ρ, vp, vs = mat[q]
         λ, μ = ρ * (vp^2 - 2vs^2), ρ * vs^2
-        if isempty(ρs) || !(aniso ? same(mat[q], mats[end]) : (ρ ≈ ρs[end] && λ ≈ λs[end] && μ ≈ μs[end]))
-            top = isempty(ρs) ? 0.0 : q + 1 in c.rows ? depth[q+1] : q in c.rows ? depth[q] : (depth[q] + depth[q+1]) / 2
+        if isempty(ρs) || !(aniso ? tf_same(mat[q], mats[end]) : (ρ ≈ ρs[end] && λ ≈ λs[end] && μ ≈ μs[end]))
+            top = isempty(ρs) ? 0.0 : q + 1 in rows ? depth[q+1] : q in rows ? depth[q] : (depth[q] + depth[q+1]) / 2
             push!(tops, top); push!(ρs, ρ); push!(λs, λ); push!(μs, μ); push!(mats, mat[q])
         end
     end
@@ -52,6 +151,30 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     isobg = aniso && all(m -> all(iszero, m[4:8]), mats)
     al = aniso && !isobg                               # anisotropic layers
     L = al ? AnisoLayers(tops, ρs, [tti_voigt(m...) for m in mats]) : Layers(tops, ρs, λs, μs)
+    return (; Zcol, zs, kB, L, al, isobg, mats)
+end
+"The same material (ρ, vp, vs, ε, δ, γ, θ, φ)?"
+tf_same(a, b) = all(isapprox.(a[1:3], b[1:3]; rtol=1e-6)) && all(abs.(a[4:8] .- b[4:8]) .< 1e-6)
+"Has a node at the depth `dn` [m] with the material `m` (ρ, vp, vs, ε, δ, γ, θ, φ) that of the background (`tf_background`)?
+(Within 0.6 `hz` of a layer boundary: any.)"
+function tf_layered(bg, m, dn, hz)
+    (; L, al, isobg, mats) = bg
+    jl = max(searchsortedlast(L.top, dn), 1)          # (a node above zs: the surface row below errors)
+    all(t -> abs(dn - t) > 0.6 * hz, L.top[2:end]) || return true
+    al && return tf_same(m, mats[jl])
+    ρ, λ, μ = m[1], m[1] * (m[2]^2 - 2m[3]^2), m[1] * m[3]^2
+    return (isapprox(ρ, L.rho[jl]; rtol=1e-6) && isapprox(λ, L.lam[jl]; rtol=1e-6) && isapprox(μ, L.mu[jl]; rtol=1e-6)) &&
+           (!isobg || all(iszero, m[4:8]))
+end
+
+"""
+The tables of the incoming field of the background `bg` (`tf_background`; z up, SI) of a TeleseismicWave in `N` dimensions:
+the depth grid `zt` (`nreg` regular columns: the rows of the column, each interval split in 4; then the one-sided columns at
+the layer boundaries), the slowness `pv`, the delays (`tshift`, the table start `τ0`, step `dτ`), the tables `tabs` and their
+signs `flip`. `gx` (`gy`): the columns of the mesh [m].
+"""
+function tf_tables(w::TeleseismicWave, bg, N, sh, gx, gy, dt, nt, tbeg, stf, ::Type{FT}) where {FT}
+    (; Zcol, zs, kB, L, al) = bg
     # the depth grid of the tables: the depths of the rows of this column (the nodes along the box lie on them where the rows
     # are flat), each interval split in 4 (rows that are not flat: interpolated), to one interval below the bottom. (A
     # uniform grid at the finest spacing, that of the SBP closure at the surface, needs GB-sized tables.)
@@ -96,56 +219,12 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     rot = rotation(fk, e, θ)
     names = sh ? (:Vy, :Syz, :Sxy) : N == 2 ? (:Vx, :Vz, :Sxx, :Szz, :Sxz) : (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
     tabs = al ? teleseismic_tables_cv(w, L, (p * e[1], p * e[2]), e, zt, names, τ0, τ1, dτ, stf, FT; fcap)[1] :
-                   teleseismic_tables_cv(w, fk, rot, p, L, zt, names, τ0, τ1, dτ, stf, FT; fcap)
+                teleseismic_tables_cv(w, fk, rot, p, L, zt, names, τ0, τ1, dτ, stf, FT; fcap)
     # z up: vz, σxz, σyz change sign (the tables: z down)
     flip = map(n -> n in (:Vz, :Sxz, :Syz) ? -one(FT) : one(FT), NamedTuple{names}(names))
-    # the nodes to correct (owned): a stencil (±4) reaches across the box boundary
-    inside(ig, jg, kg) = i1 <= ig <= i2 && j1 <= jg <= j2 && kg >= kB
-    band = (b=Int32[], i=Int32[], j=Int32[], k=Int32[])
-    for (b, H) in enumerate(hostblocks), k in 1:H.nz, jg in (N == 3 ? (ja:jb) : (1:1)), ig in ia:ib
-        kg = r0[b] + k
-        χ = inside(ig, jg, kg)
-        near = any(q -> inside(ig + q, jg, kg) != χ, -4:4) || (N == 3 && any(q -> inside(ig, jg + q, kg) != χ, -4:4)) ||
-               (b == bB && any(q -> inside(ig, jg, kg + q) != χ, -4:4))
-        near || continue
-        Iw = N == 2 ? CartesianIndex(ig - ow, k) : CartesianIndex(ig - ow, jg - owy, k)
-        (H.taup[Iw] == 0 && H.taus[Iw] == 0) || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
-        # horizontally layered there: the material of the background at the depth of the node (away from layer boundaries)
-        dn = zs - H.Z[Iw]
-        kg == length(Zcol) && abs(dn) > 1e-3 * hz &&
-            error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $(ir) outside it)")
-        jl = max(searchsortedlast(L.top, dn), 1)          # (a node above zs: the surface row below errors)
-        if all(t -> abs(dn - t) > 0.6 * hz, L.top[2:end])
-            ρ, λ, μ = H.ρ[Iw], H.ρ[Iw] * (H.vp[Iw]^2 - 2H.vs[Iw]^2), H.ρ[Iw] * H.vs[Iw]^2
-            ok = al ? same((H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0), mats[jl]) :
-                         (isapprox(ρ, L.rho[jl]; rtol=1e-6) && isapprox(λ, L.lam[jl]; rtol=1e-6) && isapprox(μ, L.mu[jl]; rtol=1e-6)) &&
-                         (!isobg || (iszero(H.ε[Iw]) && iszero(H.δ[Iw]) && iszero(H.γ[Iw]) && iszero(H.θ[Iw]) && (N == 2 || iszero(H.φ[Iw]))))
-            ok || error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((ig, jg, kg)))")
-        end
-        push!(band.b, b); push!(band.i, ig - ox); push!(band.j, jg - oy); push!(band.k, k)
-    end
-    # the position of every local node in the tables (column, fractional): its depth; on an interface row the one-sided
-    # column of its side (the block above an interface: the upper layer)
-    function position(b, H)
-        zr = view(zt, 1:nreg)                            # (0-based fractional column in the regular part)
-        frac(d) = (j = clamp(searchsortedlast(zr, d), 1, nreg - 1); (j - 1) + (d - zr[j]) / (zr[j+1] - zr[j]))
-        Zl = c.loc(H.Z)
-        P = frac.(zs .- Zl)
-        tops = view(L.top, 2:length(L.top))
-        for I in CartesianIndices(P)
-            k = I[N]
-            ((k == 1 && b > 1) || (k == H.nz && b < nb)) || continue     # (only the nodes on interface rows)
-            q = findlast(t -> abs(zs - Zl[I] - t) < 1e-3 * hz, tops)
-            q === nothing || (P[I] = nreg + 2(q - 1) + (k == 1 ? 0 : 1))  # (0-based column: upper side, lower side)
-        end
-        return dev(FT.(P))
-    end
-    Zn = Tuple(position(b, H) for (b, H) in enumerate(hostblocks))
-    gxd = dev(FT.(gx)); gyd = N == 3 ? dev(FT.(gy)) : nothing
-    W = (; tab=map(dev, tabs), flip, τ0=FT(τ0), dτ=FT(dτ), zs=FT(zs), p=FT.(pv), tshift=FT(tshift), gx=gxd, gy=gyd,
-         i1=Int32(i1), i2=Int32(i2), j1=Int32(j1), j2=Int32(j2), kB=Int32(kB), bB=Int32(bB), r0=Tuple(Int32.(r0)), Zn,
-         b=dev(band.b), i=dev(band.i), j=dev(band.j), k=dev(band.k))
-    return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift)
+    # the peak of the incoming wave (the tables may hold only its onset: short simulations)
+    peak0 = abs(w.amplitude) * maximum(t -> abs(moment_rate(stf, t, 0.0, w.trise)), range(-w.trise, 4w.trise, length=2001))
+    return (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0)
 end
 
 "Tables `tab[name][iτ, iz]` of the incoming field at the depths `zt` [m] and delay times `τ0 + (iτ - 1) dτ` (SI; z down)."
@@ -172,24 +251,37 @@ end
 "Is the node (global column ig, jg, mesh row kg) inside the box?  Is it within 4 rows of its bottom (the η corrections)?"
 @inline tf_bottom(W, b, kg) = (b == W.bB) & (abs(kg - W.kB) <= 4)
 @inline tf_inside(W, ig, jg, kg) = (W.i1 <= ig <= W.i2) & (W.j1 <= jg <= W.j2) & (kg >= W.kB)
-"The incoming field `name` (z up) at the local node `I` of block `b` (global horizontal position `x`) at the time `t`."
+"""
+The incoming field `name` (z up) at the local node `I` of block `b` at the time `t` (table steps, `tf_time`), `x` the delay
+p⋅x of its column (table steps, `tf_px`).
+"""
 Base.@propagate_inbounds function tf_field(W, ::Val{name}, b, I, x, t) where {name}
-    A = getfield(W.tab, name)
+    return getfield(W.flip, name) * tf_interp(getfield(W.tab, name), W.Zn[b][I], tf_sub(t, x))
+end
+"""
+The table `A` at the 0-based fractional column `d` and time step `f` (bilinear; zero outside): a number, or an integer and a
+fraction (`tf_steps`).
+"""
+Base.@propagate_inbounds function tf_interp(A, d, f)
+    jt = floor(Int, f)
+    return tf_interp_at(A, d, jt, f - jt)
+end
+Base.@propagate_inbounds function tf_interp(A, d, f::Tuple)
+    fl = floor(f[2])
+    return tf_interp_at(A, d, Int(f[1]) + unsafe_trunc(Int, fl), f[2] - fl)
+end
+Base.@propagate_inbounds function tf_interp_at(A, d, jt, a)
     T = eltype(A)
-    d = W.Zn[b][I]                                   # (the position in the table columns)
     jz = floor(Int, d)
     u = d - jz
     (jz < 0 || jz + 1 > size(A, 2)) && return zero(T)
     jz + 2 > size(A, 2) && (u = zero(u))             # (the last column)
-    f = (t - W.tshift - x - W.τ0) / W.dτ
-    jt = floor(Int, f)
     (jt < 0 || jt + 2 > size(A, 1)) && return zero(T)
-    a = f - jt
     jz2 = iszero(u) ? jz + 1 : jz + 2                # (a one-sided column alone)
-    v = (1 - a) * ((1 - u) * A[jt+1, jz+1] + u * A[jt+1, jz2]) + a * ((1 - u) * A[jt+2, jz+1] + u * A[jt+2, jz2])
-    return getfield(W.flip, name) * v
+    return (1 - a) * ((1 - u) * A[jt+1, jz+1] + u * A[jt+1, jz2]) + a * ((1 - u) * A[jt+2, jz+1] + u * A[jt+2, jz2])
 end
-@inline tf_px(W, ig, jg) = W.gy === nothing ? W.p[1] * W.gx[ig] : W.p[1] * W.gx[ig] + W.p[2] * W.gy[jg]
+"The delay p⋅x of the column (ig, jg) in table steps (`tf_steps`)."
+@inline tf_px(W, ig, jg) = W.pyi === nothing ? (W.pxi[ig], W.pxf[ig]) : (W.pxi[ig] + W.pyi[jg], W.pxf[ig] + W.pyf[jg])
 
 # --- P-SV: corrections of the momentum update (incoming stresses at time t) and of the stress update (velocities)
 "The corrections of the momentum update (P-SV) at band node `n`: (block, local node, the two divergences)."

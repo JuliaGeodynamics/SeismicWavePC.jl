@@ -163,6 +163,121 @@ which hardly propagates and rings at the source and the nearest receivers (upper
 discrete free surface (other upwind SBP closures give it too) and is damped on sloping surfaces. Keep the source spectrum
 below it (8 points per minimum S wavelength: < 1 %), or the source a few wavelengths deep (25 m → 100 m: 9 % → 2 %).
 
+## Staggered SBP operators: validation
+
+The staggered SBP 2/1 operators of the curvilinear solver (`sbp = :staggered`, see
+[Curvilinear solver: method and related work](@ref)) against exact solutions and the collocated operators
+([`examples/staggered_sbp_benchmark.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/examples/staggered_sbp_benchmark.jl),
+about 10 minutes on a laptop).
+
+**Garvin's problem.** The setup of the section above (line explosion 25 m below a flat or 30° tilted surface), receivers at
+150, 300 and 500 m, the staggered solver with impedance absorbers. Its seismograms lie on the exact solution; the residual
+(gray, 10×) shrinks with the grid:
+
+![Garvin's problem with the staggered SBP operators](assets/staggered_sbp_garvin.png)
+
+The time-frequency misfits (worst over the receivers and both components) from 10 m to 1.25 m:
+
+![Convergence of the staggered and collocated SBP operators](assets/staggered_sbp_convergence.png)
+
+| Grid | tilt | collocated EM / PM (%) | staggered EM / PM (%) |
+|---|---|---|---|
+| 10 m | 0° | 40 / 9.3 | 16 / 12 |
+| 10 m | 30° | 4.1 / 1.2 | 13 / 3.3 |
+| 5 m | 0° | 0.55 / 0.10 | 3.6 / 3.5 |
+| 5 m | 30° | 0.05 / 0.04 | 1.8 / 0.75 |
+| 2.5 m | 0° | 0.04 / 0.03 | 1.1 / 1.0 |
+| 2.5 m | 30° | 0.04 / 0.01 | 0.6 / 0.14 |
+| 1.25 m | 0° | 0.03 / 0.01 | 0.34 / 0.28 |
+| 1.25 m | 30° | 0.02 / 0.01 | 0.19 / 0.05 |
+
+The staggered operators converge at close to second order (3–5× per halving of the spacing) and are stable on the tilted
+surface. At equal spacing the collocated upwind operators of order 7 are 10–30× more accurate (at 10 m, about 4 points per
+minimum S wavelength, both are under-resolved).
+
+**Topography, a curved interface and attenuation.** A thrust (Mw 3) under a 1.2 km high Gaussian hill, a sinusoidal
+interface at about 4 km depth, Qp = 200 and Qs = 100; stations A and B on the surface, C at 8 km depth. The staggered
+solver against the collocated one (62.5 m):
+
+![Staggered and collocated SBP operators: hill, interface, Q](assets/staggered_sbp_hill.png)
+
+The waveforms differ by 1–4 % at 100 m and by 0.4–2 % at 50 m.
+
+**Anisotropy and 3D.** Left: the same 2D model with VTI (ε = 0.25, δ = 0.1, γ = 0.15) and a symmetry axis tilted by
+30° + x/km. Right: a 3D model with a Gaussian hill, a curved interface, Q, VTI and an axis tilted by 30° + 2x/km towards the
+azimuth 40° + 3y/km (a double couple at 5.5 km depth). The numbers are the differences to the collocated solver per station
+over all components (traces from bottom to top: v_x, [v_y,] v_z):
+
+![Staggered and collocated SBP operators: TTI in 2D and 3D](assets/staggered_sbp_anisotropy.png)
+
+| Model | Spacing | Station A | Station B | Station C |
+|---|---|---|---|---|
+| 2D TTI | 100 m / 50 m | 2.4 / 1.1 % | 2.3 / 1.0 % | 3.4 / 1.7 % |
+| 3D TTI | 250 m / 125 m | 8.5 / 4.4 % | 6.8 / 3.5 % | 5.4 / 2.7 % |
+
+The differences halve with the spacing, as for isotropic media (3D isotropic and VTI: 6–8 % at 250 m, 3–4 % at 125 m).
+A second-order scheme needs more points per wavelength than the collocated operators of order 7 for the same accuracy.
+
+**Symmetry: a hill, an unmeshed body, two sources.** A mirror-symmetric model, 10 km thick: a Gaussian hill (1 km) on top,
+meshed, and a slow circular body below it (``v_p`` = 3.5, ``v_s`` = 1.8 km/s, ρ = 2400 kg/m³, radius 1.5 km at 5 km depth, in
+``v_p`` = 6, ``v_s`` = 3.46 km/s, ρ = 2700 kg/m³), set node by node and not meshed. Two identical explosions at x = ±4 km, 6 km deep
+(`trise` = 0.6 s), and seven surface receivers at x = 0, ±3, ±6, ±9 km; both solvers at 100 m, with x = 0 on a node. The
+exact response is symmetric: ``v_z(x) = v_z(-x)``, ``v_x(x) = -v_x(-x)`` and ``v_x(0) = 0``. The seismograms of both solvers lie on top
+of each other; the bottom row shows the mirror residuals, magnified 50×:
+
+![Staggered and collocated SBP operators: symmetry](assets/staggered_sbp_symmetry.png)
+
+| Solver | ``v_x(x) + v_x(-x)`` | ``v_z(x) - v_z(-x)`` | ``v_x(0)`` |
+|---|---|---|---|
+| collocated | 4.4·10⁻³ | 2.7·10⁻³ | 2.4·10⁻³ |
+| staggered | 7·10⁻¹⁵ | 6·10⁻¹⁵ | 7·10⁻¹⁵ |
+
+(maximum absolute value over the receivers and the time, of the peak velocity.) The centred staggered operators keep the
+symmetry to rounding. The upwind operators of the collocated solver lean to one side, and their mirror residuals are
+high-frequency noise of 0.3–0.4 % of the peak.
+
+**Teleseismic waves.** A `TeleseismicWave` on the staggered operators (2D P-SV, `absorber = :cerjan`), a layer over a
+half-space (3 km, an interface row; P at 20° and 45°, SV at 20°, `trise` = 2 s), surface stations:
+
+| Check | 200 m | 100 m |
+|---|---|---|
+| inside the box against the exact layered solution (isotropic) | 0.2–1.5 % | 0.05–0.4 % |
+| outside the box (scattered field of a layered model: none) | 0.04–0.11 % | 0.01–0.03 % |
+| rows of 100 m above the interface and 200 m below (P at 20°), inside / outside | 0.32 % / 0.02 % | |
+| TTI layers (anisotropic layer solver), inside / outside | 1.3–1.5 % / 0.2–0.4 % | |
+| a hill (0.8 km) and a TTI body in the box, against the collocated solver (250 m, 125 m) | 0.9–2 % | 0.4–0.8 % |
+| the response of the TTI body alone, against the collocated solver | 1.2–5.9 % | 0.3–1.7 % |
+
+(maximum error / peak; for the hill and the body the relative L2 difference per station and component.) Float32 agrees with
+Float64 to 5·10⁻⁷, Metal with the CPU to 2·10⁻⁶; a fluid pocket in the box is stable; backazimuth 90° is the mirror image
+of 270°; attenuation inside the box and point sources along with the wave work as without the wave. The source terms of
+the injection equal their definition, χ_t D[(1 − χ) f] − (1 − χ_t) D[χ f] with the full-grid update D, to rounding (a unit
+test). The absorbing boundaries take out the scattered field (the hill model over 25 s against a much larger domain, 200 m):
+impedance alone 3–5 %, with a Cerjan sponge of 20, 40 and 60 nodes 1.7–2 %, 1 % and 0.6 %. At an interface row the shear
+modulus is the harmonic mean of both sides weighted with the cell areas: with rows of different spacing the plain harmonic
+mean gave 2.3 % inside and 0.09 % outside. A tilt of zero is exactly the isotropic (VTI) scheme; tilted cells on both sides
+of an interface row take the arithmetic mean of C55 there (see [Curvilinear solver: method and related work](@ref)), so
+the TTI body sits clear of the interface.
+
+**Teleseismic waves in 3D.** The same layer over a half-space at 500 m (49 × 49 × 41 nodes, `trise` = 3 s), P, SV and SH from
+the backazimuth 240° (oblique to the grid), surface stations; the collocated solver (order 7) on the same model as a
+reference:
+
+| Check | staggered, 500 m | collocated, 500 m |
+|---|---|---|
+| inside the box against the exact layered solution (v_x, v_y, v_z) | 0.4–1.6 % | 0.02–0.09 % |
+| outside the box | 0.2–0.65 % | 0.01–0.02 % |
+| TTI layers with an azimuth (anisotropic layer solver), inside / outside | 2.9 % / 0.8 % | |
+| invariant in y (backazimuth 90° and 270°) against the 2D solver, v_x and v_z | 0.15–0.6 % | |
+| a hill (0.8 km) in the box, against the collocated solver (250 m / 300 m, relative L2 per station) | 1.2–2.1 % | |
+| a TTI body (with an azimuth) in the box, its response alone, against the collocated solver | 8–10 % | |
+
+(The body is weak: its response is 1 % of the total.) The source terms equal their definition to rounding for the windows
+of the scratch fields and for one window of the whole grid (a unit test, also with random numbers in the stage arrays of the
+scratch; windows of 2 instead of 3 nodes around the regions, or a stage of an update on one node fewer around them, give
+errors of 10⁻³ to 10⁶ of the peak there). The incoming field half a step early or late at one of the updates doubles or triples
+the errors inside and outside the box. Float32 agrees with Float64 to 3·10⁻⁷, Metal with the CPU (Float32) to 3·10⁻⁷ (identical for isotropic layers).
+
 ## Rayleigh waves in firn
 
 Firn (compacting snow over glacial ice) has a strong velocity gradient: vs grows from about 300 m/s at the surface to

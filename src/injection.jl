@@ -17,7 +17,8 @@ boundaries take out. Use it in `sources`, also for `misfit_gradient` (the gradie
 - `box`: `(xmin, xmax, zmin)` in 2D, `(xmin, xmax, ymin, ymax, zmin)` in 3D [km]; the box reaches up to the free surface;
 - `backazimuth` [° clockwise from north (y)]: direction towards the source; the wave travels the opposite way (default 270°:
   from the west, towards +x; in 2D only 90° and 270° make sense);
-- `t0` [s]: time at which the wave reaches the box first (its deepest corner on the source side);
+- `t0` [s]: time at which the wave reaches the box first (its deepest corner on the source side); the simulation starts at
+  rest, so the wave must not be in the box at the start `tbeg` (on curvilinear grids: an error, or a warning for its onset);
 - `trise` [s] and the source time function `stf` of the simulation: the particle velocity of the incoming wave is
   `amplitude * stf(t)`; for source time functions with integral 1 (the default `:kupper`, `:gaussian`) the wave carries the
   displacement `amplitude` [m].
@@ -27,7 +28,12 @@ the wave is computed exactly (on curvilinear grids it may be VTI or TTI: the inc
 `angle` that of its phase direction in the half-space; on the staggered grid it must be isotropic, VTI is allowed inside the
 box, for simulations only). The box must keep 4 cells from the absorbing layers. On curvilinear grids the box is made of
 the nodes inside it (and the mesh row nearest to its bottom); the topography must be flat along its sides, and its bottom
-5 nodes away from block interfaces.
+5 nodes away from block interfaces. With `sbp = :staggered` (2D P-SV: `:p` or `:sv`; 2D SH: `:sh`; 3D: `:p`, `:sv` or `:sh`) the model
+must be layered, elastic and solid on strips of ±5 nodes around the box boundary (inside the box anything goes: topography,
+TTI, fluid pockets), the box must keep 10 nodes (`:cerjan`, `:pml`, `:mpml`: 10 + `na`) from the sides and the bottom.
+
+Stations inside the box record the total field, those outside only the scattered field; a station within about a cell of the
+box boundary mixes both (`sbp = :staggered` warns).
 """
 struct TeleseismicWave
     wave::Symbol

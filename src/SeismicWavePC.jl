@@ -9,6 +9,7 @@ Runs on CPUs and GPUs (KernelAbstractions) and on multiple MPI processes (Implic
 module SeismicWavePC
 
 using KernelAbstractions
+import Adapt
 using GeophysicalModelGenerator: CartData, GeoData, ProjectionPoint, convert2CartData, write_paraview, movie_paraview, xyz_grid
 import ImplicitGlobalGrid as IGG
 import MPI
@@ -34,8 +35,13 @@ include("snapshots.jl")
 include("simulation.jl")
 include("derivatives.jl")
 include("curvilinear.jl")
+include("curvilinear_staggered.jl")
+include("curvilinear_staggered_sh.jl")
+include("curvilinear_staggered3d.jl")
+include("curvilinear_staggered_pml.jl")
 include("curvilinear3d.jl")
 include("curvilinear_snapshots.jl")
+include("curvilinear_staggered_snapshots.jl")
 include("files.jl")
 include("layered.jl")
 include("model_helpers.jl")
@@ -46,7 +52,9 @@ include("gradient.jl")
 include("adjoint.jl")
 include("born.jl")
 include("curvilinear_adjoint.jl")
+include("curvilinear_staggered_adjoint.jl")
 include("curvilinear_teleseismic.jl")
+include("curvilinear_staggered_teleseismic.jl")
 include("anisotropy.jl")
 include("aniso_layers.jl")
 include("inversion.jl")
