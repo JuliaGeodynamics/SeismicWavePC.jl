@@ -776,6 +776,20 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             end
             @test maximum(abs, r.v[:, :, 2]) < 1e-3 * maximum(abs, r.v[:, :, 1])
         end
+        # TTI only inside the box, isotropic background: the isotropic layers (fast); zero Thomsen parameters and tilt = the
+        # isotropic model, a body changes the field, TTI on the box boundary is refused
+        iso = (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0), vs=ifelse.(low, 3.4, 2.3))
+        X, Z = mesh.x.val, mesh.z.val
+        tti(inb) = (; epsilon=0.1 .* inb, delta=0.03 .* inb, gamma=0.08 .* inb, tilt=40.0 .* inb)
+        w = TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=1.0, trise=2.0)
+        kw = (; grid=:curvilinear, tmax=6.0, sources=w, T=Float64, verbose=false, absorber=:pml,
+              stations=[Station("in", 2.0, 0.0, 0.0; surface=true)])
+        r_iso = simulate(addfield(mesh, iso); kw...)
+        r_zero = simulate(addfield(mesh, merge(iso, tti(zeros(size(X))))); kw...)
+        @test maximum(abs, r_zero.v .- r_iso.v) < 1e-8 * maximum(abs, r_iso.v)
+        r_body = simulate(addfield(mesh, merge(iso, tti(Float64.(@. (X - 1)^2 + (Z + 5)^2 < 4)))); kw...)
+        @test maximum(abs, r_body.v .- r_iso.v) > 5e-3 * maximum(abs, r_iso.v)
+        @test_throws ErrorException simulate(addfield(mesh, merge(iso, tti(Float64.(@. abs(X - 8) < 1 && Z > -6)))); kw...)
         # gradient (tilt, Thomsen; inside the box and on its boundary, there tiny)
         mesh = curvilinear_mesh(range(-14, 14, length=141), [x -> 0.0, x -> -3.0]; dz=0.2, bottom=-16)
         X, Z = mesh.x.val, mesh.z.val
