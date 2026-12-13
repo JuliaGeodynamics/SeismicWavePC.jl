@@ -44,7 +44,8 @@ const SAC_NAMES = (Tuple(n for n in SAC_FLOATS if n !== nothing)..., Tuple(n for
 sac_width(m) = m == 2 ? 16 : 8                     # (characters of the string header m)
 
 """
-    write_sac(result::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,))
+    write_sac(result::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,), rotate=:none, channels=nothing,
+              proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, headers=(;))
 
 Write the seismograms as SAC files, one per station and component, as OpenSWPC does:
 `dir/<title>.<solver>.<station>.<component>.sac` with solver `psv`, `sh` or `3d`. `quantities` are any of
@@ -53,25 +54,50 @@ Write the seismograms as SAC files, one per station and component, as OpenSWPC d
 - `:stress`: `Sxx`, `Syy`, `Szz`, `Syz`, `Sxz`, `Sxy` [Pa]
 - `:strain`: `Exx`, …, `Exy`
 with the units of OpenSWPC. Unlike OpenSWPC, `x` points east (`cmpaz = 90`), `y` north and `z` up, also for the stress and
-strain components. With a `source` (`MomentTensorSource`), its depth, the distance and azimuths, and the moment tensor
-(`user0`–`user5`: xx, yy, zz, yz, xz, xy [N m]) are added to the headers. Returns the file names.
+strain components. Returns the file names.
+
+- `source`: a `MomentTensorSource` or `ForceSource` adds its depth (`evdp` [km]), `dist` [km], `gcarc` (`dist`/111.195 km),
+  `az`, `baz`, origin time `o` and the moment tensor (`user0`–`user5`: xx, yy, zz, yz, xz, xy [N m]) or force (`user0`–`user2`
+  [N]). A [`TeleseismicWave`](@ref) adds `baz`, the angle of incidence `user1` [°] and the wave (`kuser0` = `P`, `SV`, `SH`);
+  with the `model` of the simulation also the ray parameter `user0` [s/km] (see [`ray_parameter`](@ref)), with `gcarc` [°]
+  the epicentral distance (`gcarc`, `dist`, `evdp = 0`: only a label, the wave is a plane wave).
+- `rotate = :zrt`: velocities and displacements as radial (`R`, away from the source), transverse (`T`) and vertical (`Z`)
+  components (`Vr`, `Vt`, `Vz`), with ObsPy's convention: `T` is `R` turned 90° clockwise (seen from above), `cmpaz` of R
+  is `baz + 180`, of T `baz + 270`. In 2D: R and Z (P-SV) or T (SH). Needs a `source`.
+- `channels`: e.g. `"BH"`: SEED-like component names `BHE`, `BHN`, `BHZ` (x, y, z) or `BHR`, `BHT`, `BHZ`, for one of
+  `quantities = (:v,)` or `(:u,)`.
+- `proj`: the `ProjectionPoint` of the model: station (`stla`, `stlo`) and event (`evla`, `evlo`) coordinates, and true
+  azimuths (the model's `y` axis is UTM grid north, a few degrees off true north away from the central meridian). With a
+  `TeleseismicWave` and `gcarc`, every station gets its own event at `gcarc` along its backazimuth.
+- `reftime`: a `DateTime`: the reference time of the files (time 0 of the simulation); `b` is the first time.
+- `headers`: further headers for all files, applied last, e.g. `(; knetwk="XX", a=12.3)`.
 """
-function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,))
+function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,), rotate=:none, channels=nothing,
+                   proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, headers=(;))
     solver = r.components == (:x, :z) ? "psv" : r.components == (:y,) ? "sh" : "3d"
     all(in((:v, :u, :stress, :strain)), quantities) || error("quantities must be :v, :u, :stress or :strain, got $quantities")
+    rotate in (:none, :zrt) || error("write_sac: rotate must be :none or :zrt, got :$rotate")
+    rotate === :zrt && source === nothing && error("write_sac: rotate = :zrt needs the source (for the backazimuth)")
+    channels === nothing || quantities in ((:v,), (:u,)) || error("write_sac: with channels, quantities must be (:v,) or (:u,)")
+    (gcarc === nothing && model === nothing) || source isa TeleseismicWave ||
+        error("write_sac: gcarc and model are for a TeleseismicWave source")
+    dt = length(r.t) > 1 ? r.t[2] - r.t[1] : 1.0
+    abs(1e6dt - round(1e6dt)) > 1e-3 && @warn "write_sac: the sample interval $dt s is not a whole number of µs (SAC stores it in single precision)"
+    p = model === nothing ? nothing : ray_parameter(source, model)
+    is2d = length(r.components) < 3
     mkpath(dir)
     files = String[]
     for (n, st) in enumerate(r.stations)
-        stah = (; kstnm=st.name, kevnm=title, stdp=st.surface ? 0.0 : -st.z * 1.0e3)      # stdp [m]
-        src = sac_source(source, st)
+        geo = station_geography(st, proj)
+        src, bazm = sac_source(source, st, is2d, proj, geo, gcarc, p)
+        rotate === :zrt && bazm === nothing && error("write_sac: station $(st.name) is at the epicentre: no radial direction")
+        stah = (; kstnm=st.name, kevnm=title, stdp=st.surface ? 0.0 : -st.z * 1.0e3, reftime, Base.structdiff(geo, (; γ=0))...)
         for q in quantities
-            data3, comps, prefix, unit, idep = q === :v ? (r.v, r.components, "V", 1.0e9, 7) : q === :u ? (r.u, r.components, "U", 1.0e9, 6) :
-                                               q === :stress ? (r.stress, r.tensor_components, "S", 1.0, 5) : (r.strain, r.tensor_components, "E", 1.0, 5)
-            for (c, comp) in enumerate(comps)
-                name = prefix * string(comp)
+            unit, idep = q === :v ? (1.0e9, 7) : q === :u ? (1.0e9, 6) : (1.0, 5)
+            for (comp, y, cmpaz, cmpinc) in sac_traces(r, q, n, rotate, bazm, geo.γ)
+                name = sac_channel(q, comp, channels)
                 file = joinpath(dir, "$title.$solver.$(st.name).$name.sac")
-                cmpaz, cmpinc = comp === :x ? (90, 90) : comp === :y ? (0, 90) : comp === :z ? (0, 0) : (nothing, nothing)
-                write_sac(file, r.t, data3[:, c, n] .* unit; merge(stah, src, (; kcmpnm=name, idep, cmpaz, cmpinc))...)
+                write_sac(file, r.t, y .* unit; merge(stah, src, (; kcmpnm=name, idep, cmpaz, cmpinc), headers)...)
                 push!(files, file)
             end
         end
@@ -79,15 +105,122 @@ function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quanti
     return files
 end
 
-"The SAC headers of the source of the seismograms at the station `st`."
-sac_source(::Nothing, st) = (;)
-function sac_source(s::Union{MomentTensorSource,ForceSource}, st)
-    dist = hypot(st.x - s.x, st.y - s.y)
-    az = mod(atand(st.x - s.x, st.y - s.y), 360)
-    h = (; evdp=-s.z, dist, az, baz=mod(az + 180, 360))                    # evdp [km], az from north
-    return s isa MomentTensorSource ? merge(h, NamedTuple{(:user0, :user1, :user2, :user3, :user4, :user5)}(s.M0 .* s.M)) : h
+"""
+The traces of quantity `q` at station `n`: (component, data, cmpaz, cmpinc). `rotate = :zrt`: R, T, Z for the backazimuth
+`bazm` in the model frame (R = -sin(baz) x - cos(baz) y, T = -cos(baz) x + sin(baz) y); `γ`: the true azimuth of the model's
+y axis.
+"""
+function sac_traces(r, q, n, rotate, bazm, γ)
+    if q in (:stress, :strain)
+        A = q === :stress ? r.stress : r.strain
+        return [(c, A[:, k, n], nothing, nothing) for (k, c) in enumerate(r.tensor_components)]
+    end
+    A = q === :v ? r.v : r.u
+    if rotate === :none
+        orientation = (x=(90.0 + γ, 90.0), y=(γ, 90.0), z=(0.0, 0.0))
+        return [(c, A[:, k, n], mod(orientation[c][1], 360), orientation[c][2]) for (k, c) in enumerate(r.components)]
+    end
+    comp(c) = (k = findfirst(==(c), r.components); k === nothing ? zeros(length(r.t)) : A[:, k, n])
+    s, c = sind(bazm), cosd(bazm)
+    traces = Tuple{Symbol,Vector{Float64},Float64,Float64}[]
+    :x in r.components && push!(traces, (:r, -s .* comp(:x) .- c .* comp(:y), mod(bazm + γ + 180, 360), 90.0))
+    :y in r.components && push!(traces, (:t, -c .* comp(:x) .+ s .* comp(:y), mod(bazm + γ + 270, 360), 90.0))
+    :z in r.components && push!(traces, (:z, comp(:z), 0.0, 0.0))
+    return traces
 end
-sac_source(s, st) = error("write_sac: no SAC headers for a source of type $(typeof(s)); give one MomentTensorSource, ForceSource or TeleseismicWave")
+
+const SAC_CHANNEL = (x="E", y="N", z="Z", r="R", t="T")
+"The component name of quantity `q`, component `c`: OpenSWPC's (`Vx`, `Vr`, `Sxy`, …) or `channels` * E, N, Z, R, T."
+sac_channel(q, c, ::Nothing) = (q === :v ? "V" : q === :u ? "U" : q === :stress ? "S" : "E") * string(c)
+sac_channel(q, c, channels::AbstractString) = channels * SAC_CHANNEL[c]
+
+"Station coordinates (`stla`, `stlo`) with a projection, and `γ`, the true azimuth of the model's y axis there (0 without)."
+station_geography(st, ::Nothing) = (; γ=0.0)
+function station_geography(st, proj::ProjectionPoint)
+    lon, lat, _ = unproject(st.x, st.y, 0.0, proj)
+    return (; stla=lat, stlo=lon, γ=convergence(st.x, st.y, proj))
+end
+
+"""
+The SAC headers of the source of the seismograms at the station `st` and the backazimuth in the model frame for the
+rotation (`nothing`: none). `geo`: of the station (`station_geography`), `p`: the ray parameter of a TeleseismicWave.
+"""
+sac_source(::Nothing, st, is2d, proj, geo, gcarc, p) = ((;), nothing)
+function sac_source(s::Union{MomentTensorSource,ForceSource}, st, is2d, proj, geo, gcarc, p)
+    dx, dy = st.x - s.x, st.y - s.y
+    dist = hypot(dx, dy)
+    az = mod(atand(dx, dy) + geo.γ, 360)
+    h = (; evdp=-s.z, dist, az, baz=mod(az + 180, 360), gcarc=dist / KM_PER_DEGREE, o=s.t0)     # evdp [km], az from north
+    h = merge(h, s isa MomentTensorSource ? NamedTuple{(:user0, :user1, :user2, :user3, :user4, :user5)}(s.M0 .* s.M) :
+                                            NamedTuple{(:user0, :user1, :user2)}(s.F))
+    if proj !== nothing
+        evlo, evla, _ = unproject(s.x, s.y, s.z, proj)
+        h = merge(h, (; evla, evlo))
+    end
+    bazm = is2d ? (dx == 0 ? nothing : dx < 0 ? 90.0 : 270.0) : (dist == 0 ? nothing : mod(atand(-dx, -dy), 360))
+    return h, bazm
+end
+function sac_source(w::TeleseismicWave, st, is2d, proj, geo, gcarc, p)
+    bazm = is2d ? (sind(w.backazimuth) > 0 ? 90.0 : 270.0) : mod(w.backazimuth, 360)
+    baz = mod(bazm + geo.γ, 360)
+    h = (; baz, user1=w.angle, kuser0=uppercase(string(w.wave)))
+    p === nothing || (h = merge(h, (; user0=p)))
+    if gcarc !== nothing
+        h = merge(h, (; gcarc, dist=gcarc * KM_PER_DEGREE, evdp=0.0))
+        if proj !== nothing                                     # (an event per station, at gcarc along its backazimuth)
+            evla, evlo = sphere_reach(geo.stla, geo.stlo, baz, gcarc)
+            h = merge(h, (; evla, evlo, az=sphere_azimuth(evla, evlo, geo.stla, geo.stlo)))
+        end
+    end
+    return h, bazm
+end
+sac_source(s, args...) = error("write_sac: no SAC headers for a source of type $(typeof(s)); give one MomentTensorSource, ForceSource or TeleseismicWave")
+
+"""
+    p = ray_parameter(wave::TeleseismicWave, model::CartData)
+
+The ray parameter (horizontal slowness) [s/km] of a teleseismic plane wave: `sin(angle) / v` with `v` the P (`:p`) or S
+(`:sv`, `:sh`) velocity at the bottom of the model below the corner of its box (the half-space of the layered background,
+as in the simulation). Isotropic half-spaces only.
+"""
+function ray_parameter(w::TeleseismicWave, model::CartData)
+    X, Y, Z = model.x.val, model.y.val, model.z.val
+    x0, y0 = w.box[1], length(w.box) == 5 ? w.box[3] : 0.0
+    I = argmin(@. (X - x0)^2 + (Y - y0)^2)
+    i, j = I[1], I[2]
+    k = argmin(view(Z, i, j, :))
+    any(f -> haskey(model.fields, f) && model.fields[f][i, j, k] != 0, (:epsilon, :delta, :gamma)) &&
+        error("ray_parameter: the half-space is anisotropic; give the ray parameter yourself, e.g. write_sac(...; headers = (; user0 = p)) [s/km]")
+    return sind(w.angle) / model.fields[w.wave === :p ? :vp : :vs][i, j, k]
+end
+
+# ------------------------------------------------------------------ geography (spherical Earth)
+
+const KM_PER_DEGREE = 111.195                          # (6371 km)
+
+"Azimuth [° from north] of the point (`lat2`, `lon2`) seen from (`lat1`, `lon1`) on a sphere."
+sphere_azimuth(lat1, lon1, lat2, lon2) =
+    mod(atand(sind(lon2 - lon1) * cosd(lat2), cosd(lat1) * sind(lat2) - sind(lat1) * cosd(lat2) * cosd(lon2 - lon1)), 360)
+
+"The point (latitude, longitude in [-180, 180)) at the angular distance `Δ` [°] in the direction `az` from (`lat`, `lon`)."
+function sphere_reach(lat, lon, az, Δ)
+    la = asind(sind(lat) * cosd(Δ) + cosd(lat) * sind(Δ) * cosd(az))
+    return la, mod(lon + atand(sind(az) * sind(Δ) * cosd(lat), cosd(Δ) - sind(lat) * sind(la)) + 180, 360) - 180
+end
+
+"Geographic coordinates (longitude, latitude, z) of the model point `x, y, z` [km] (the inverse of `project`)."
+function unproject(x, y, z, proj::ProjectionPoint)
+    A(v) = fill(Float64(v), 2, 1, 1)    # two copies: GeophysicalModelGenerator 0.10 fails on single-point data
+    g = convert(GeoData, convert2UTMzone(CartData(A(x), A(y), A(z), (z=A(z),)), proj))
+    return g.lon.val[1], g.lat.val[1], g.depth.val[1]
+end
+
+"The true azimuth [°] of the model's y axis (UTM grid north) at `x, y` [km]: the meridian convergence."
+function convergence(x, y, proj::ProjectionPoint; h=0.5)
+    lon1, lat1, _ = unproject(x, y - h, 0.0, proj)
+    lon2, lat2, _ = unproject(x, y + h, 0.0, proj)
+    return mod(sphere_azimuth(lat1, lon1, lat2, lon2) + 180, 360) - 180
+end
 
 """
     write_sac(file, t, data; headers...)

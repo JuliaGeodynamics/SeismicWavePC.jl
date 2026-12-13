@@ -4,7 +4,54 @@
 
 `simulate` returns [`Seismograms`](@ref): `result.t` (times), `result.v` (velocity [m/s]), `result.u` (displacement [m]),
 `result.stress` [Pa] and `result.strain`, each as `[it, component, station]`, with z positive up; `result["name"]` gives the
-velocities of one station. `write_sac(result, dir)` writes SAC files as OpenSWPC does.
+velocities of one station.
+
+**SAC files.** [`write_sac`](@ref)`(result, dir)` writes SAC files as OpenSWPC does (`swpc.3d.<station>.Vx.sac`, …, in
+nm/s), with x east, y north and z up. For receiver functions and other codes that read SAC (ObsPy, SAC, rf), the keywords
+add what they need:
+
+| keyword | effect |
+|---|---|
+| `source` | `evdp` [km], `dist` [km], `gcarc`, `az`, `baz`, `o`, the moment tensor or force (`user0`, …) of a point source; `baz`, the angle of incidence (`user1` [°]) and the wave (`kuser0`) of a [`TeleseismicWave`](@ref) |
+| `model` | with a `TeleseismicWave`: its ray parameter `user0` [s/km] (from the half-space of the model, [`ray_parameter`](@ref)) |
+| `gcarc` | with a `TeleseismicWave`: the epicentral distance [°] (`gcarc`, `dist`, `evdp = 0`); a label, the wave is a plane wave |
+| `rotate = :zrt` | radial, transverse and vertical components (`Vr`, `Vt`, `Vz`) instead of x, y, z; 2D: R and Z (P-SV) or T (SH) |
+| `channels = "BH"` | the component names `BHE`, `BHN`, `BHZ` (or `BHR`, `BHT`, `BHZ`) |
+| `proj` | the `ProjectionPoint` of the model: `stla`, `stlo`, `evla`, `evlo` and true azimuths |
+| `reftime` | a `DateTime`: the reference time (`nzyear`, …) of time 0 of the simulation |
+| `headers` | any further headers, e.g. `(; knetwk = "XX")` |
+
+Conventions: `R` points away from the source (along the propagation of a teleseismic wave), `T` is `R` turned 90°
+clockwise seen from above (as ObsPy's `rotate("NE->RT")`; `cmpaz` of R is `baz + 180`, of T `baz + 270`), Z is up. A
+positive `:sh` [`TeleseismicWave`](@ref) (polarized 90° counterclockwise from its direction) therefore has a negative T. The
+model's y axis is UTM grid north: with `proj`, the azimuths are true azimuths (they differ by the meridian convergence, up to
+about 2° at the edge of a UTM zone). `evdp` is in km (as SAC and OpenSWPC; ObsPy's documentation says m). With `proj` and
+`gcarc`, every station gets its own event at `gcarc` along its backazimuth, so that great-circle codes find the same
+backazimuth everywhere. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
+(harmless). [`read_sac`](@ref) reads SAC files of either byte order with their whole header. Single traces:
+`write_sac(file, t, data; kstnm = "ST01", cmpaz = 0, …)` with any SAC header by name.
+
+A receiver-function data set from a teleseismic P wave below a volcano (3D, with a geographic model):
+
+```julia
+using SeismicWavePC, GeophysicalModelGenerator, Dates
+proj = ProjectionPoint(Lon=35.91, Lat=-2.76)
+model = ...                                                   # CartData built with proj
+stations = [Station("ST$i", lon, lat, 0.0, proj; surface=true) for (i, (lon, lat)) in enumerate(positions)]
+w = TeleseismicWave(:p; angle=20.0, backazimuth=60.0, box=(-30.0, 30.0, -30.0, 30.0, -40.0), trise=1.0)
+result = simulate(model; dt=0.01, nt=4000, sources=w, stations)
+write_sac(result, "sac"; source=w, model, rotate=:zrt, channels="BH", proj, gcarc=60.0,
+          reftime=DateTime(2025, 1, 1), headers=(; knetwk="XX"))
+```
+
+and in Python (ObsPy):
+
+```python
+from obspy import read
+st = read("sac/*.sac")
+tr = st.select(station="ST1", channel="BHR")[0]
+tr.stats.sac.baz, tr.stats.sac.gcarc, tr.stats.sac.user0      # backazimuth, distance, ray parameter [s/km]
+```
 
 **Seismic Unix.** [`write_su`](@ref)`(result, dir; quantities)` writes SU files as SOFI does: one file per quantity and
 component (`swpc.psv.vx.su`, …), one trace per station, with the station (and source) positions, offset, sample interval

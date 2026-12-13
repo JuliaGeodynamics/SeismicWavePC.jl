@@ -1,5 +1,6 @@
 using NCDatasets
 using Dates: DateTime
+import Random
 
 # netCDF file as written by OpenSWPC.write_netcdf (OpenSWPC.jl): z top first, rho in g/cm³; mu and lambda or vp and vs
 function write_openswpc_netcdf(file, m::CartData; moduli=true)
@@ -93,6 +94,113 @@ end
     @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), t, y; nonsense=1)
     @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), t, y; kstnm="Ünï")
     @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), [0.0, 0.1, 0.3], ones(3))
+end
+
+# hand-built seismograms (the headers do not depend on the solver): components `comps`, stations `st`
+function sac_test_seismograms(comps, st; nt=100)
+    tc = comps == (:x, :z) ? (:xx, :zz, :xz) : comps == (:y,) ? (:yz, :xy) : (:xx, :yy, :zz, :yz, :xz, :xy)
+    v = randn(Random.Xoshiro(1), nt, length(comps), length(st))
+    return Seismograms(collect(0.0:0.01:(nt-1)*0.01), v, 2 .* v, zeros(nt, length(tc), length(st)), zeros(nt, length(tc), length(st)),
+                       st, comps, tc, nothing)
+end
+sac_trace(dir, file) = read_sac(joinpath(dir, file))
+
+@testset "SAC rotation (R, T, Z)" begin
+    S = [Station("S", 0.0, 0.0, 0.0)]
+    r = sac_test_seismograms((:x, :y, :z), S)
+    x, y, z = (r.v[:, k, 1] .* 1e9 for k in 1:3)
+    for (baz, src, R, T) in ((270, (-10.0, 0.0), x, -y), (180, (0.0, -10.0), y, x), (90, (10.0, 0.0), -x, y))
+        dir = mktempdir()
+        files = write_sac(r, dir; source=ForceSource(src..., -5.0; fz=1e10), rotate=:zrt, quantities=(:v, :stress))
+        @test basename.(files[1:3]) == ["swpc.3d.S.Vr.sac", "swpc.3d.S.Vt.sac", "swpc.3d.S.Vz.sac"] && length(files) == 9
+        _, vr, hr = sac_trace(dir, "swpc.3d.S.Vr.sac")
+        _, vt, ht = sac_trace(dir, "swpc.3d.S.Vt.sac")
+        _, vz, hz = sac_trace(dir, "swpc.3d.S.Vz.sac")
+        @test isapprox(vr, R; rtol=1e-6) && isapprox(vt, T; rtol=1e-6) && isapprox(vz, z; rtol=1e-6)
+        @test Float64.(vr) .^ 2 .+ Float64.(vt) .^ 2 ≈ x .^ 2 .+ y .^ 2 rtol = 1e-5
+        @test hr.baz ≈ baz && hr.cmpaz ≈ mod(baz + 180, 360) && ht.cmpaz ≈ mod(baz + 270, 360) && hr.cmpinc == 90 && hz.cmpinc == 0
+        @test hr.dist ≈ 10 && hr.evdp ≈ 5 && hr.user2 ≈ 1e10 && hr.gcarc ≈ 10 / 111.195 && hr.kcmpnm == "Vr"
+        @test sac_trace(dir, "swpc.3d.S.Sxy.sac")[3].cmpaz === nothing
+    end
+    # 2D: P-SV gives R (= ±x) and Z, SH gives T (= ∓y)
+    for (src, sgn) in ((-10.0, 1), (10.0, -1))
+        dir = mktempdir()
+        psv = sac_test_seismograms((:x, :z), S)
+        @test basename.(write_sac(psv, dir; source=ForceSource(src, 3.0, -5.0), rotate=:zrt)) == ["swpc.psv.S.Vr.sac", "swpc.psv.S.Vz.sac"]
+        _, vr, hr = sac_trace(dir, "swpc.psv.S.Vr.sac")
+        @test isapprox(vr, sgn .* psv.v[:, 1, 1] .* 1e9; rtol=1e-6) && hr.cmpaz ≈ (sgn > 0 ? 90 : 270)
+        sh = sac_test_seismograms((:y,), S)
+        @test basename.(write_sac(sh, dir; source=ForceSource(src, 0.0, -5.0), rotate=:zrt)) == ["swpc.sh.S.Vt.sac"]
+        _, vt, ht = sac_trace(dir, "swpc.sh.S.Vt.sac")
+        @test isapprox(vt, -sgn .* sh.v[:, 1, 1] .* 1e9; rtol=1e-6) && ht.cmpaz ≈ (sgn > 0 ? 180 : 0)
+    end
+    # channel names, the reference time, further headers
+    dir = mktempdir()
+    files = write_sac(r, dir; source=ForceSource(-10.0, 0.0, -5.0), rotate=:zrt, channels="BH", quantities=(:u,),
+                      reftime=DateTime(2020, 1, 2, 3, 4, 5), headers=(; knetwk="XX", a=12.3))
+    @test basename.(files) == ["swpc.3d.S.BHR.sac", "swpc.3d.S.BHT.sac", "swpc.3d.S.BHZ.sac"]
+    _, ur, h = sac_trace(dir, "swpc.3d.S.BHR.sac")
+    @test isapprox(ur, 2 .* x; rtol=1e-6) && h.idep == 6 && h.knetwk == "XX" && h.a ≈ 12.3 && h.reftime == DateTime(2020, 1, 2, 3, 4, 5)
+    @test basename.(write_sac(r, dir; channels="HH")) == ["swpc.3d.S.HHE.sac", "swpc.3d.S.HHN.sac", "swpc.3d.S.HHZ.sac"]
+    @test sac_trace(dir, "swpc.3d.S.HHN.sac")[3].cmpaz == 0 && sac_trace(dir, "swpc.3d.S.HHE.sac")[3].cmpaz == 90
+    @test_throws ErrorException write_sac(r, dir; rotate=:zrt)                                       # no source
+    @test_throws ErrorException write_sac(r, dir; channels="BH", quantities=(:v, :u))
+    @test_throws ErrorException write_sac(r, dir; source=ForceSource(0.0, 0.0, -5.0), rotate=:zrt)  # at the epicentre
+    @test_throws ErrorException write_sac(r, dir; source=ForceSource(1.0, 0.0, -5.0), gcarc=30.0)
+    @test_throws ErrorException write_sac(r, dir; source=PlaneWave(:p; depth=1, length=1))
+end
+
+@testset "SAC geography" begin
+    proj = ProjectionPoint(Lon=36.0, Lat=40.0)                                    # UTM zone 37: central meridian 39°E
+    st = [Station("A", 36.5, 40.2, 0.0, proj), Station("B", 35.6, 39.7, -0.5, proj)]
+    r = sac_test_seismograms((:x, :y, :z), st)
+    w = TeleseismicWave(:p; angle=20.0, box=(-50.0, 50.0, -50.0, 50.0, -30.0), backazimuth=60.0, trise=1.0)
+    m = CartData(xyz_grid(-60:20:60, -60:20:60, -40:10:0)..., (; vp=fill(6.0, 7, 7, 5), vs=fill(3.5, 7, 7, 5)))
+    m.fields.vp[:, :, 1] .= 8.0
+    @test ray_parameter(w, m) ≈ sind(20) / 8
+    dir = mktempdir()
+    write_sac(r, dir; source=w, proj, gcarc=50.0, model=m, rotate=:zrt, channels="BH")
+    for (s, lon, lat) in ((st[1], 36.5, 40.2), (st[2], 35.6, 39.7))
+        γ = SeismicWavePC.convergence(s.x, s.y, proj)
+        @test γ ≈ (lon - 39) * sind(lat) rtol = 0.05                              # the meridian convergence of UTM
+        _, _, h = sac_trace(dir, "swpc.3d.$(s.name).BHR.sac")
+        @test isapprox(h.stlo, lon; atol=1e-4) && isapprox(h.stla, lat; atol=1e-4) && h.stdp ≈ -1e3s.z
+        @test isapprox(h.baz, mod(60 + γ, 360); atol=1e-4) && isapprox(h.cmpaz, mod(240 + γ, 360); atol=1e-4)
+        @test SeismicWavePC.sphere_azimuth(h.stla, h.stlo, h.evla, h.evlo) ≈ h.baz atol = 1e-3
+        arc = acosd(sind(h.stla) * sind(h.evla) + cosd(h.stla) * cosd(h.evla) * cosd(h.evlo - h.stlo))
+        @test isapprox(arc, 50; atol=1e-3) && h.gcarc == 50 && h.dist ≈ 50 * 111.195 && h.evdp == 0
+        @test h.az ≈ SeismicWavePC.sphere_azimuth(h.evla, h.evlo, h.stla, h.stlo) && h.user0 ≈ sind(20) / 8 && h.user1 == 20 && h.kuser0 == "P"
+    end
+    src = ForceSource(36.2, 40.1, -10.0, proj; fz=1.0)
+    write_sac(r, dir; source=src, proj, title="pt")
+    _, _, h = sac_trace(dir, "pt.3d.A.Vz.sac")
+    @test isapprox(h.evlo, 36.2; atol=1e-4) && isapprox(h.evla, 40.1; atol=1e-4) && isapprox(h.evdp, 10; rtol=1e-3)
+    @test h.baz ≈ SeismicWavePC.sphere_azimuth(40.2, 36.5, 40.1, 36.2) atol = 0.3
+    aniso = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, (; epsilon=fill(0.1, 7, 7, 5))))
+    @test_throws ErrorException ray_parameter(w, aniso)
+end
+
+@testset "SAC teleseismic" begin
+    # P and SH waves in a 2D half-space: the headers, the free-surface ratio R/Z = tan(ī), ī = 2 asin(β p), and the sign of T
+    α, β, dx = 6.0, 6.0 / sqrt(3), 0.1
+    x = range(dx / 2, step=dx, length=160); z = range(-8 + dx / 2, step=dx, length=82)
+    X, Y, Z = xyz_grid(x, 0, z); air = Z .> 0
+    hs = CartData(X, Y, Z, (; rho=ifelse.(air, 1.0, 2700.0), vp=ifelse.(air, 0.0, α), vs=ifelse.(air, 0.0, β)))
+    st = [Station("S", 8.0, 0.0, 0.0; surface=true)]
+    w = TeleseismicWave(:p; angle=30.0, box=(4.0, 12.0, -5.0), trise=1.0, t0=0.3)
+    r = simulate(hs; dt=0.005, nt=500, sources=w, stations=st, verbose=false)
+    dir = mktempdir()
+    write_sac(r, dir; source=w, model=hs, rotate=:zrt, gcarc=40.0, channels="BH")
+    _, R, h = sac_trace(dir, "swpc.psv.S.BHR.sac")
+    _, Zc, _ = sac_trace(dir, "swpc.psv.S.BHZ.sac")
+    @test h.baz == 270 && h.cmpaz == 90 && h.user0 ≈ sind(30) / α && h.user1 == 30 && h.kuser0 == "P" && h.gcarc == 40
+    @test maximum(abs, R) / maximum(abs, Zc) ≈ tan(2asin(β * sind(30) / α)) rtol = 1e-2
+    @test R[argmax(abs.(R))] > 0                                     # radial: away from the source
+    wsh = TeleseismicWave(:sh; angle=20.0, box=(4.0, 12.0, -5.0), trise=1.0, t0=0.3)
+    rsh = simulate(hs; wave=:sh, dt=0.005, nt=500, sources=wsh, stations=st, verbose=false)
+    write_sac(rsh, dir; source=wsh, model=hs, rotate=:zrt)
+    _, T, h = sac_trace(dir, "swpc.sh.S.Vt.sac")
+    @test T[argmax(abs.(T))] < 0 && h.user0 ≈ sind(20) / β && h.kuser0 == "SH"   # (SH: 90° counterclockwise, T: clockwise)
 end
 
 @testset "layered models (OpenSWPC lhm, lgm, grd)" begin

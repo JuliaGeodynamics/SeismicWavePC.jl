@@ -55,6 +55,8 @@ gradients for full-waveform inversion. It started as a Julia port of [OpenSWPC](
 - **Deterministic and Bayesian FWI** with Optim.jl (L-BFGS), Turing.jl and AdvancedHMC.jl (Hamiltonian Monte Carlo), and
   other Julia packages.
 - **Live output:** plot or film the waves while the simulation runs; SAC and netCDF files for OpenSWPC users.
+- **SAC files for receiver functions:** radial and transverse components, ray parameter, station and event coordinates
+  from the model projection, read by ObsPy and other SAC codes.
 
 ## 3D: magmatic system below an Unzen-like volcano
 

@@ -19,6 +19,7 @@ using SparseArrays: sparse
 using LinearAlgebra: LinearAlgebra
 import Random
 using Dates: Dates, DateTime
+using GeophysicalModelGenerator: convert2UTMzone
 
 include("viscoelastic.jl")
 include("sources.jl")
@@ -60,5 +61,6 @@ export ReciprocalGreen, reciprocal_green, seismogram, Snapshots, random_medium, 
        objective_and_gradient, fg!
 export read_netcdf, write_sac, read_sac, write_su, read_su, read_lhm, read_lgm, read_grd, flatten_earth, flatten_depth, reference_model, add_attenuation,
        max_frequency, points_per_wavelength, grid_spacing, read_snapshots, SnapshotSeries
+export ray_parameter
 
 end
