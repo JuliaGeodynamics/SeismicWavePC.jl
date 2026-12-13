@@ -188,6 +188,9 @@ end
     @test occursin("ReciprocalGreen", sprint(show, MIME"text/plain"(), g))
     files = write_sac(g, mktempdir(); station="R")
     @test basename(files[1]) == "swpc__00000001__R__z__mxx__.sac" && basename(files[end]) == "swpc__00000001__R__z__fz___.sac"
+    h, hf = read_sac(files[1])[3], read_sac(files[end])[3]
+    @test h.kstnm == "P" && h.kevnm == "00000001" && h.kcmpnm == "G_Vz_mxx" && h.idep == 7 && h.stel == 0 && h.stdp ≈ 1500
+    @test hf.kcmpnm == "G_Vz_fz_" && hf.idep == 6 && read_sac(files[1])[2] == Float32.(g.G[:, 1, 1] .* 1e9)
     @test_throws ErrorException reciprocal_green(model, rcv, [Station("P", p...)]; component=:w, dt=DT, nt=10, verbose=false)
 end
 

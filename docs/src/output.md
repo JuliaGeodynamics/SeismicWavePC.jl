@@ -26,12 +26,17 @@ clockwise seen from above (as ObsPy's `rotate("NE->RT")`; `cmpaz` of R is `baz +
 positive `:sh` [`TeleseismicWave`](@ref) (polarized 90° counterclockwise from its direction) therefore has a negative T. The
 model's y axis is UTM grid north: with `proj`, the azimuths are true azimuths (they differ by the meridian convergence, up to
 about 2° at the edge of a UTM zone). `evdp` is in km (as SAC and OpenSWPC; ObsPy's documentation says m). With `proj` and
-`gcarc`, every station gets its own event at `gcarc` along its backazimuth, so that great-circle codes find the same
-backazimuth everywhere. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
+`gcarc`, every station gets its own event at `gcarc` along its backazimuth (on a sphere), so that great-circle codes find
+the same backazimuth everywhere (ObsPy's ellipsoidal `gps2dist_azimuth` differs by up to about 0.2°). In 2D, `dist`, `az` and
+`baz` of a point source are those in the x-z plane of the model (as the rotation). `stel - stdp` is the height of the
+station (1000 z [m]); SAC station names have 8 characters. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
 (harmless). [`read_sac`](@ref) reads SAC files of either byte order with their whole header, and
-[`read_seismograms`](@ref) reads a set of them (recorded data, or files of `write_sac`) as `Seismograms` in the model
-components, from any orientation (E, N, Z; R, T, Z; …), resampled to the times of a simulation: the observed data of
-[`misfit_gradient`](@ref). Single traces:
+[`read_seismograms`](@ref) reads a set of them (recorded data, files of `write_sac` or of OpenSWPC) as `Seismograms` in
+the model components, from any orientation (E, N, Z; R, T, Z; …), resampled to the times of a simulation: the observed
+data of [`misfit_gradient`](@ref). The traces of a station must come from one sensor (network, location and band code);
+choose one with `select`, e.g. `select = h -> h.khole == "00"`. Stress, strain, displacement and acceleration files in the
+same directory are left out. Without `reftime`, files with different reference times are read on their own time axes
+(with a warning). Resampling keeps frequencies up to 0.8 of the lower of the two Nyquist frequencies. Single traces:
 `write_sac(file, t, data; kstnm = "ST01", cmpaz = 0, …)` with any SAC header by name.
 
 A receiver-function data set from a teleseismic P wave below a volcano (3D, with a geographic model):
