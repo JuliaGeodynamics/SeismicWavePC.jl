@@ -203,6 +203,60 @@ end
     @test T[argmax(abs.(T))] < 0 && h.user0 ≈ sind(20) / β && h.kuser0 == "SH"   # (SH: 90° counterclockwise, T: clockwise)
 end
 
+@testset "read_seismograms" begin
+    near(a, b) = maximum(abs, a .- b) <= 1e-6 * maximum(abs, b)
+    S = [Station("S1", 0.0, 0.0, 0.0), Station("S2", 3.0, -4.0, -0.2)]
+    r = sac_test_seismograms((:x, :y, :z), S)
+    src = ForceSource(-10.0, 5.0, -5.0)
+    for kw in ((; rotate=:zrt, quantities=(:v, :u)), (; channels="BH"), (; rotate=:zrt, channels="HH"))   # (displacements: left out)
+        dir = mktempdir()
+        write_sac(r, dir; source=src, kw...)
+        obs = read_seismograms(dir; stations=S)
+        @test near(obs.v, r.v) && obs.components == (:x, :y, :z) && obs.t ≈ r.t && all(isnan, obs.u) && size(obs.stress, 2) == 0
+    end
+    # 2D
+    for (comps, rot) in (((:x, :z), :zrt), ((:y,), :zrt), ((:x, :z), :none))
+        dir = mktempdir()
+        r2 = sac_test_seismograms(comps, S)
+        write_sac(r2, dir; source=src, rotate=rot)
+        @test near(read_seismograms(dir; stations=S, components=comps).v, r2.v)
+    end
+    # geographic: stations from stla, stlo; true azimuths
+    proj = ProjectionPoint(Lon=36.0, Lat=40.0)
+    G = [Station("A", 36.5, 40.2, 0.0, proj), Station("B", 35.6, 39.7, -0.5, proj)]
+    rg = sac_test_seismograms((:x, :y, :z), G)
+    dir = mktempdir()
+    files = write_sac(rg, dir; source=TeleseismicWave(:p; angle=20.0, box=(-50.0, 50.0, -50.0, 50.0, -30.0), backazimuth=60.0, trise=1.0),
+                      proj, rotate=:zrt, channels="BH")
+    obs = read_seismograms(files; proj)
+    @test near(obs.v, rg.v) && [s.name for s in obs.stations] == ["A", "B"]
+    @test all(isapprox(a.x, b.x; atol=1e-3) && isapprox(a.y, b.y; atol=1e-3) && isapprox(a.z, b.z; atol=1e-3) for (a, b) in zip(obs.stations, G))
+    @test obs.stations[1].surface && !obs.stations[2].surface
+    # resampling to finer times (band-limited pulses), the reference time
+    pulse(t) = exp(-((t - 0.5) / 0.08)^2)
+    rp = Seismograms(collect(0.0:0.01:0.99), repeat(pulse.(0.0:0.01:0.99), 1, 3, 2), zeros(100, 3, 2), zeros(100, 6, 2),
+                     zeros(100, 6, 2), S, (:x, :y, :z), (:xx, :yy, :zz, :yz, :xz, :xy), nothing)
+    dir = mktempdir()
+    write_sac(rp, dir; channels="BH", reftime=DateTime(2020, 1, 1, 0, 0, 1))
+    tf = 0.1:0.005:0.9
+    obs = read_seismograms(dir; stations=S, t=tf, unit=1e-9)
+    @test maximum(abs, obs.v[:, 3, 2] .- pulse.(tf)) < 1e-3
+    obs = read_seismograms(dir; stations=S, t=tf, reftime=DateTime(2020, 1, 1, 0, 0, 0, 900))      # (files start at 0.1 s)
+    @test maximum(abs, obs.v[:, 1, 1] .- pulse.(tf .- 0.1)) < 1e-3
+    @test_throws ErrorException read_seismograms(dir)                                      # no stations, no proj
+    @test_throws ErrorException read_seismograms(filter(f -> endswith(f, "Z.sac"), readdir(dir; join=true)); stations=S)
+    # as the observed data of misfit_gradient
+    m = test_model(:psv)
+    kw = (; dt=DT, nt=60, sources=test_source(), T=Float64)
+    rs = simulate(m; kw..., stations=test_stations(:psv), verbose=false)
+    dir = mktempdir()
+    write_sac(rs, dir; source=test_source(), rotate=:zrt)
+    obs = read_seismograms(dir; stations=rs.stations, components=(:x, :z))
+    @test near(obs.v, rs.v)
+    J, g = misfit_gradient(m, obs; kw...)
+    @test J <= 1e-10 * sum(abs2, rs.v)
+end
+
 @testset "layered models (OpenSWPC lhm, lgm, grd)" begin
     dir = mktempdir()
     file = joinpath(dir, "layers.dat")

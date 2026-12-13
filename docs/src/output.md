@@ -28,7 +28,10 @@ model's y axis is UTM grid north: with `proj`, the azimuths are true azimuths (t
 about 2° at the edge of a UTM zone). `evdp` is in km (as SAC and OpenSWPC; ObsPy's documentation says m). With `proj` and
 `gcarc`, every station gets its own event at `gcarc` along its backazimuth, so that great-circle codes find the same
 backazimuth everywhere. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
-(harmless). [`read_sac`](@ref) reads SAC files of either byte order with their whole header. Single traces:
+(harmless). [`read_sac`](@ref) reads SAC files of either byte order with their whole header, and
+[`read_seismograms`](@ref) reads a set of them (recorded data, or files of `write_sac`) as `Seismograms` in the model
+components, from any orientation (E, N, Z; R, T, Z; …), resampled to the times of a simulation: the observed data of
+[`misfit_gradient`](@ref). Single traces:
 `write_sac(file, t, data; kstnm = "ST01", cmpaz = 0, …)` with any SAC header by name.
 
 A receiver-function data set from a teleseismic P wave below a volcano (3D, with a geographic model):

@@ -311,6 +311,113 @@ function read_sac(file)
     error("read_sac: $file is not a SAC file (header version not found)")
 end
 
+"""
+    observed = read_seismograms(files; stations=nothing, components=(:x, :y, :z), t=nothing, unit=1e-9, reftime=nothing,
+                                proj=nothing, xazimuth=nothing)
+
+Read recorded (or synthetic) SAC files as [`Seismograms`](@ref) of the velocity, e.g. the observed data of
+[`misfit_gradient`](@ref). `files`: the file names, or a directory (all its `.sac` files). The traces are grouped by
+station (`kstnm`) and projected onto the model components `components` (`(:x, :z)` or `(:y,)` for 2D simulations) by
+least squares, from their orientation (`cmpaz`, `cmpinc`; without them from the last letter of the channel name: `Z`, `N`,
+`E`): any set of components that spans the model axes works (x, y, z; E, N, Z; R, T, Z). Velocity traces (`idep` 7) and
+traces of unknown type are used; displacement and acceleration traces are left out.
+
+- `stations`: the `Station`s (their names are the `kstnm` of the files; others are left out); without them the stations
+  are placed from `stla`, `stlo` (and `stdp`) with `proj`.
+- `t`: the times of the samples [s]; the traces are resampled to them (Kaiser-windowed sinc, low-pass filtered when `t` is
+  coarser; zero outside the records). `nothing`: the times of the files, which must then all be the same.
+- `reftime`: a `DateTime` for time 0; the times of every file are shifted by its own reference time. `nothing`: the times
+  in the files (`b`, `delta`).
+- `unit`: of the data in SI units (`1e-9`: nm/s, as written by [`write_sac`](@ref)).
+- `xazimuth`: the true azimuth [°] of the model's x axis (90: east); default 90, or with `proj` the azimuth of UTM grid east
+  at every station.
+
+The displacements of the result are `NaN` and it has no stress or strain. No instrument response or filter is applied.
+"""
+function read_seismograms(files; stations=nothing, components=(:x, :y, :z), t=nothing, unit=1e-9, reftime=nothing,
+                          proj=nothing, xazimuth=nothing)
+    components in ((:x, :y, :z), (:x, :z), (:y,)) || error("read_seismograms: components must be (:x, :y, :z), (:x, :z) or (:y,)")
+    paths = files isa AbstractString ? (isdir(files) ? filter(f -> lowercase(splitext(f)[2]) == ".sac", readdir(files; join=true)) : [files]) :
+            collect(files)
+    traces, skipped = [], String[]
+    for file in paths
+        tf, v, h = read_sac(file)
+        h.idep in (nothing, 5, 7) || continue
+        o = sac_orientation(h)
+        o === nothing && (push!(skipped, file); continue)
+        h.kstnm === nothing && error("read_seismograms: $file has no station name (kstnm)")
+        if reftime !== nothing
+            h.reftime === nothing && error("read_seismograms: $file has no reference time")
+            tf = tf .+ Dates.value(h.reftime - reftime) / 1000
+        end
+        push!(traces, (; name=h.kstnm, t=tf, v, az=o[1], inc=o[2], h))
+    end
+    isempty(skipped) || @warn "read_seismograms: $(length(skipped)) file(s) without orientation (cmpaz, cmpinc, or a channel name ending in Z, N or E) left out: $(join(basename.(skipped), ", "))"
+    sts = if stations !== nothing
+        collect(Station, stations)
+    else
+        proj === nothing && error("read_seismograms: give the stations, or proj to place them from stla and stlo")
+        map(unique(tr.name for tr in traces)) do name
+            h = first(tr.h for tr in traces if tr.name == name)
+            (h.stla === nothing || h.stlo === nothing) && error("read_seismograms: station $name has no stla, stlo")
+            depth = h.stdp === nothing ? 0.0 : h.stdp / 1e3
+            Station(name, Float64(h.stlo), Float64(h.stla), -depth, proj; surface=depth == 0)
+        end
+    end
+    traces = [tr for tr in traces if any(s -> s.name == tr.name, sts)]
+    isempty(traces) && error("read_seismograms: no velocity traces of the stations")
+    tq = if t === nothing
+        t1 = first(traces).t
+        all(tr -> length(tr.t) == length(t1) && isapprox(tr.t, t1; atol=1e-6 * max(step(t1), 1e-12)), traces) ||
+            error("read_seismograms: the files have different times; give t to resample them")
+        collect(Float64, t1)
+    else
+        collect(Float64, t)
+    end
+    v = zeros(length(tq), length(components), length(sts))
+    axis = (x=1, y=2, z=3)
+    for (n, st) in enumerate(sts)
+        trs = [tr for tr in traces if tr.name == st.name]
+        isempty(trs) && error("read_seismograms: no traces of station $(st.name)")
+        xaz = xazimuth !== nothing ? xazimuth : proj === nothing ? 90.0 : 90.0 + convergence(st.x, st.y, proj)
+        D = zeros(length(trs), length(components))                  # the model components of every trace
+        for (k, tr) in enumerate(trs)
+            a = tr.az - (xaz - 90)                                     # (azimuth from the model's y axis)
+            d = (sind(tr.inc) * sind(a), sind(tr.inc) * cosd(a), cosd(tr.inc))
+            D[k, :] .= [d[axis[c]] for c in components]
+        end
+        LinearAlgebra.rank(D; rtol=1e-6) == length(components) ||
+            error("read_seismograms: the traces of station $(st.name) do not span the components $components")
+        S = reduce(hcat, (t === nothing ? Float64.(tr.v) : sinc_resample(tr.t, tr.v, tq) for tr in trs))
+        v[:, :, n] .= unit .* (S * transpose(LinearAlgebra.pinv(D)))
+    end
+    nt, ns = length(tq), length(sts)
+    return Seismograms(tq, v, fill(NaN, size(v)), zeros(nt, 0, ns), zeros(nt, 0, ns), sts, components, (), nothing)
+end
+
+"The orientation (cmpaz, cmpinc) [°] of a trace from its header, or from the last letter of its channel name; or `nothing`."
+function sac_orientation(h)
+    h.cmpaz !== nothing && h.cmpinc !== nothing && return (Float64(h.cmpaz), Float64(h.cmpinc))
+    c = h.kcmpnm === nothing ? ' ' : uppercase(last(h.kcmpnm))
+    return c == 'Z' ? (0.0, 0.0) : c == 'N' ? (0.0, 90.0) : c == 'E' ? (90.0, 90.0) : nothing
+end
+
+"""
+The samples `y` at the times `ts` (evenly spaced) resampled to the times `tq` with the Kaiser-windowed sinc, stretched to
+the coarser of both sample intervals (low-pass); zero outside the record.
+"""
+function sinc_resample(ts, y, tq)
+    n = length(ts)
+    Δ = n > 1 ? (ts[end] - ts[1]) / (n - 1) : 1.0
+    s = length(tq) > 1 ? max(1.0, (tq[end] - tq[1]) / (length(tq) - 1) / Δ) : 1.0
+    return map(tq) do τ
+        ts[1] <= τ <= ts[end] || return 0.0
+        u = (τ - ts[1]) / Δ
+        lo, hi = max(0, ceil(Int, u - SINC_R * s)), min(n - 1, floor(Int, u + SINC_R * s))
+        sum((y[k+1] * kaiser_sinc((u - k) / s) for k in lo:hi); init=0.0) / s
+    end
+end
+
 # ------------------------------------------------------------------ Seismic Unix (SU)
 
 """
