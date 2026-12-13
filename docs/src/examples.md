@@ -102,4 +102,7 @@ noisy seismograms of one earthquake at 11 stations are inverted for the shear ve
 - [`topography_benchmark.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/examples/topography_benchmark.jl),
   [`firn_rayleigh_benchmark.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/examples/firn_rayleigh_benchmark.jl):
   free surface on tilted planes and a hill, and multi-mode Rayleigh waves in firn ([Validation](@ref)).
+- [`staggered_sbp_benchmark.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/examples/staggered_sbp_benchmark.jl):
+  the staggered SBP operators of the curvilinear solver (`sbp = :staggered`) against Garvin's problem and the collocated
+  operators, with anisotropy and in 3D ([Staggered SBP operators: validation](@ref)).
 - [`check_cuda.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/examples/check_cuda.jl), [`check_cuda_mpi.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/examples/check_cuda_mpi.jl): checks of NVIDIA GPUs and of MPI on GPUs.

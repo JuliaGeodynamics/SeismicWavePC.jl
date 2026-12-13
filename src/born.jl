@@ -43,9 +43,13 @@ Base.:<=(a::Tan, b::Tan) = a.v <= b.v
 Base.isfinite(a::Tan) = isfinite(a.v) && isfinite(a.d)
 @inline Base.sqrt(a::Tan) = (r = sqrt(a.v); Tan(r, ifelse(r > 0, a.d / 2r, zero(r))))     # 0 at 0 (air)
 @inline Base.sincos(a::Tan) = ((s, c) = sincos(a.v); (Tan(s, c * a.d), Tan(c, -s * a.d)))         # (TTI: the tilt)
+@inline Base.sin(a::Tan) = Tan(sin(a.v), cos(a.v) * a.d)
+@inline Base.cos(a::Tan) = Tan(cos(a.v), -sin(a.v) * a.d)
 value(x::Tan) = x.v
 value(x::Real) = x
 tangent(x::Tan) = x.d
+"The dispersion factor with the tangent of τ (Born: the node moduli of the staggered solvers)."
+visco_chi(ts, tau::Tan, f) = Tan(visco_chi(ts, tau.v, f), visco_dchi(ts, tau.v, f) * tau.d)
 
 """
 Constants without their (zero) tangents: coefficients, time step, sponge, PML profiles and source amplitudes enter the kernels
@@ -75,6 +79,8 @@ It is the exact derivative of the discrete simulation, the transpose of the grad
 L2 misfit, `misfit_gradient` gives Jᵀ r for the residuals r, and ⟨J δm, r⟩ = ⟨δm, Jᵀ r⟩. Together they give Gauss-Newton
 Hessian-vector products JᵀJ δm, and least-squares migration. It costs about 2.5 forward simulations on GPUs and 4.5 on CPU
 threads, on one or several MPI processes (`nproc`), on the staggered and on curvilinear grids. Not (yet) for teleseismic waves (plane waves are not differentiated, as in
+`misfit_gradient`). With the staggered SBP operators of curvilinear grids (`sbp = :staggered`): 2D P-SV and SH and 3D, on
+one process (not yet with MPI), also with a teleseismic wave (its incoming field held fixed, as in
 `misfit_gradient`).
 """
 function born(model::CartData, δm::CartData; T::Type{<:AbstractFloat}=Float32, kwargs...)

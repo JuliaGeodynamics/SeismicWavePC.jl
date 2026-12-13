@@ -67,21 +67,27 @@ end
 # ------------------------------------------------------------------ the mesh
 
 """
-    mesh = curvilinear_mesh(x, surfaces; dz, bottom)
+    mesh = curvilinear_mesh(x, surfaces; dz, bottom, sbp = :collocated)
 
 A deformed 2D `CartData` (size nx × 1 × nz, km) for `simulate` on a terrain-following grid: one grid line follows each
 of the `surfaces`, top first: the topography, then interfaces with a jump in the material (e.g. a Moho), each a function
 z(x) [km] or a surface `CartData` (nx × 1 × 1, linearly interpolated). The bottom is flat at `bottom` [km]; between two
 surfaces z is blended linearly. The columns are vertical, at the nodes of the SBP operator over `first(x)`…`last(x)` with
 `length(x)` points (equidistant except the outermost few); between two surfaces at least 13 nodes, with about `dz` [km]
-spacing where the layer is thickest.
+spacing where the layer is thickest. `dz` may also give one spacing per layer, top first (`length(surfaces)` values: layer
+`b` lies between surface `b` and surface `b + 1` or the bottom), e.g. a fine band around a sill between two flat surfaces
+without a jump in the material.
+
+`sbp = :staggered`: for `simulate(...; sbp = :staggered)`, equidistant columns and rows (per layer, at least 3 nodes).
 
 Fill the fields `rho` [kg/m³], `vp`, `vs` [km/s] (and optionally `Qp`, `Qs`) at the nodes with the usual GMG tools,
 e.g. layers with `Z .< moho.(X)` and a magma chamber with `add_ellipsoid!`, then `simulate(addfield(mesh, (; rho, vp, vs)); ...)`.
 """
-function curvilinear_mesh(x, surfaces; dz, bottom)
+function curvilinear_mesh(x, surfaces; dz, bottom, sbp=:collocated)
+    sbp in (:collocated, :staggered) || error("curvilinear_mesh: sbp = :collocated or :staggered, got :$sbp")
+    stg = sbp === :staggered
     nx = length(x)
-    gx, _ = sbp_grid(Float64(first(x)), Float64(last(x)), nx)
+    gx = stg ? collect(range(Float64(first(x)), Float64(last(x)), length=nx)) : sbp_grid(Float64(first(x)), Float64(last(x)), nx)[1]
     surf(f::Function) = f.(gx)
     function surf(c::CartData)                                          # linear interpolation of a surface CartData
         xs, zs = c.x.val[:, 1, 1], c.z.val[:, 1, 1]
@@ -95,8 +101,8 @@ function curvilinear_mesh(x, surfaces; dz, bottom)
     for b in length(S)-1:-1:1                                          # bottom first (z increases with the index)
         top, bot = S[b], S[b+1]
         all(top .> bot) || error("curvilinear_mesh: surfaces $b and $(b+1) touch or cross")
-        nz = max(SBP_NMIN, ceil(Int, maximum(top .- bot) / dz) + 1)
-        η, _ = sbp_grid(0.0, 1.0, nz)
+        nz = max(stg ? 3 : SBP_NMIN, ceil(Int, maximum(top .- bot) / layer_dz(dz, b, length(surfaces))) + 1)
+        η = stg ? collect(range(0.0, 1.0, length=nz)) : sbp_grid(0.0, 1.0, nz)[1]
         Zb = [bot[i] + (top[i] - bot[i]) * e for i in 1:nx, e in η]
         Zb[:, end] .= top                                              # exactly on the surface
         push!(Zs, isempty(Zs) ? Zb : Zb[:, 2:end])                     # the shared row once
@@ -112,12 +118,15 @@ end
     mesh = curvilinear_mesh(x, y, surfaces; dz, bottom)
 
 The 3D version: columns at the SBP nodes in x and y, `surfaces` functions z(x, y) [km] or surface `CartData`
-(nx × ny × 1, bilinearly interpolated).
+(nx × ny × 1, bilinearly interpolated); `dz` a number or one per layer. `sbp = :staggered`: equidistant columns and rows
+(per layer, at least 3 nodes).
 """
-function curvilinear_mesh(x, y, surfaces; dz, bottom)
+function curvilinear_mesh(x, y, surfaces; dz, bottom, sbp=:collocated)
+    sbp in (:collocated, :staggered) || error("curvilinear_mesh: sbp = :collocated or :staggered, got :$sbp")
+    stg = sbp === :staggered
     nx, ny = length(x), length(y)
-    gx, _ = sbp_grid(Float64(first(x)), Float64(last(x)), nx)
-    gy, _ = sbp_grid(Float64(first(y)), Float64(last(y)), ny)
+    axis(v, n) = stg ? collect(range(Float64(first(v)), Float64(last(v)), length=n)) : sbp_grid(Float64(first(v)), Float64(last(v)), n)[1]
+    gx, gy = axis(x, nx), axis(y, ny)
     surf(f::Function) = [f(a, b) for a in gx, b in gy]
     function surf(c::CartData)                                          # bilinear interpolation of a surface CartData
         xs, ys, zs = c.x.val[:, 1, 1], c.y.val[1, :, 1], c.z.val[:, :, 1]
@@ -130,8 +139,8 @@ function curvilinear_mesh(x, y, surfaces; dz, bottom)
     for b in length(S)-1:-1:1
         top, bot = S[b], S[b+1]
         all(top .> bot) || error("curvilinear_mesh: surfaces $b and $(b+1) touch or cross")
-        nz = max(SBP_NMIN, ceil(Int, maximum(top .- bot) / dz) + 1)
-        η, _ = sbp_grid(0.0, 1.0, nz)
+        nz = max(stg ? 3 : SBP_NMIN, ceil(Int, maximum(top .- bot) / layer_dz(dz, b, length(surfaces))) + 1)
+        η = stg ? collect(range(0.0, 1.0, length=nz)) : sbp_grid(0.0, 1.0, nz)[1]
         Zb = [bot[i, j] + (top[i, j] - bot[i, j]) * e for i in 1:nx, j in 1:ny, e in η]
         Zb[:, :, end] .= top
         push!(Zs, isempty(Zs) ? Zb : Zb[:, :, 2:end])
@@ -141,6 +150,13 @@ function curvilinear_mesh(x, y, surfaces; dz, bottom)
     X = [gx[i] for i in 1:nx, _ in 1:ny, _ in 1:nz]
     Y = [gy[j] for _ in 1:nx, j in 1:ny, _ in 1:nz]
     return CartData(X, Y, Z, (; z=copy(Z)))
+end
+
+"The spacing `dz` of layer `b` of `n` (a number: all layers)."
+layer_dz(dz::Real, b, n) = dz
+function layer_dz(dz, b, n)
+    length(dz) == n || error("curvilinear_mesh: dz needs one spacing per layer ($n, top first), got $(length(dz))")
+    return dz[b]
 end
 
 "Is the `CartData` a deformed (terrain-following) mesh, i.e. do its rows of nodes vary in depth?"
@@ -859,18 +875,23 @@ cv_max(par, x) = par === nothing ? x : MPI.Allreduce(x, max, par.comm)
 2D P-SV or SH (`wave`) on a deformed (terrain-following) `CartData` (see [`curvilinear_mesh`](@ref)); called by `simulate` for such a
 model. Keywords as in `simulate`, and: `dt = nothing` (from the spectral radius of the operator: 90 % of the leapfrog
 limit), `tmax` (duration) instead of `nt`, `absorber = :impedance` (or `:pml`: also a PML of `na = 20` nodes at the sides
-and the bottom, `:mpml`: the multiaxial PML with `mpml_ratio = 0.1`, `:cerjan`: a sponge of `na` nodes, or `:none`: free
-sides and bottom), `jump = 0.05`
-(relative jump of vp or vs that makes a grid row an interface, see `find_blocks`), `nproc` MPI processes along x (2D) or
-`(npx, npy)` (3D): start julia with `mpiexec`; the columns are not split.
+and the bottom, `:mpml`: the multiaxial PML with `mpml_ratio = 0.1` (with `sbp = :staggered` both experimental: an
+instability stops the run with an error), `:cerjan`: a sponge of `na` nodes, or `:none`: free sides and bottom), `sbp = :collocated` (the upwind SBP operators of order 7 with SAT terms) or `:staggered` (staggered SBP 2/1
+operators in energy form, as MechanicsSBP: P-SV and SH in 2D, and 3D, each also with a `TeleseismicWave`; checkpoints; MPI; see curvilinear_staggered.jl), `jump = 0.05` (relative jump of vp or vs that makes a grid row an interface, see `find_blocks`),
+`nproc` MPI processes along x (2D) or `(npx, npy)` (3D): start julia with `mpiexec`; the columns are not split.
 """
 function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothing, nt=nothing, tmax=nothing, sources, stations=Station[], stf=:kupper,
                               tbeg=0.0, absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0, record_every=1,
                               density_unit=:kg_m3, snapshot_every=0, snapshot_dir="snapshots", callback=nothing, snapshots=nothing, checkpoint=nothing, checkpoint_every=0,
                               restart=false, backend=CPU(),
                               T::Type{FT}=Float32, verbose=true, wavefield=model isa CartData, jump=0.05, wave=:psv, interpolation=:sinc,
-                              free_surface=:openswpc, nproc=1, driver=nothing, mpml_ratio=0.1, kwargs...) where {FT}
+                              free_surface=:openswpc, nproc=1, driver=nothing, mpml_ratio=0.1, sbp=:collocated, kwargs...) where {FT}
     isempty(kwargs) || error("simulate on a curvilinear grid: not (yet) supported: $(join(keys(kwargs), ", "))")
+    sbp in (:collocated, :staggered) || error("curvilinear grids: sbp = :collocated or :staggered, got :$sbp")
+    if sbp === :staggered
+        return simulate_ssbp(model; dims=2, wave, nproc, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
+                             density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump, driver, mpml_ratio)
+    end
     wave in (:psv, :sh) || error("curvilinear grids: wave = :psv or :sh")
     sh = wave === :sh                                         # SH: vy (V1), σxy (S1), σyz (S2)
     absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||
@@ -1162,9 +1183,9 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     column(ig, jg) = (cz = model_columns(model, ig:ig, 1:1, 2); fz(k, q) = haskey(cz[2], k) ? Float64(cz[2][k][1, q]) : 0.0;
                       (vec(1e3 .* cz[1]), [(Float64(cz[2].rho[1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, q], 1e3cz[2].vs[1, q],
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), 0.0) for q in axes(cz[1], 2)]))
-    TW, ntw = isempty(tws) ? (nothing, 0) :
+    TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
               teleseismic_cv(tws[1], 2, sh, (; hostblocks, gx, nx, ia, ib, ow, ox, dev, FT, dt, nt, tbeg, stf, blocks, na, pml, column, aniso,
-                                              rows, loc=A -> A[xr .- ow, :]))[1:2]
+                                              rows, par, loc=A -> A[xr .- ow, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     # the nodes of this process, in local indices
@@ -1247,14 +1268,14 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         itw = record && n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, sh ? vprev_sh_cv! : vprev_cv!, (prev, recB, St), nst)
         momentum!(dtT, true)
-        ntw > 0 && foreach_item!(backend, sh ? tf_momentum_sh! : tf_momentum_psv!, (tfB, TW, FT(tbeg + n * dt), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, sh ? tf_momentum_sh! : tf_momentum_psv!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(V -> V .*= B.gs, vel(B)), blocks)
         length(FS.seg) > 1 && foreach_item!(backend, sh ? force_sh_cv! : force_cv!, (forceB, FS, window_step!(Wf, it), dtT), length(FS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)     # (the halos: MPI reads finished fields)
         exchange_v!()
         record && nst > 0 && foreach_item!(backend, sh ? record_sh_cv! : record_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
         stress!(vc, dtT)
-        ntw > 0 && foreach_item!(backend, sh ? tf_stress_sh! : tf_stress_psv!, (updB, TW, vc, FT(tbeg + (n + 0.5) * dt), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, sh ? tf_stress_sh! : tf_stress_psv!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, str(B)), blocks)
         length(MS.seg) > 1 && foreach_item!(backend, sh ? moment_sh_cv! : moment_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
@@ -1277,14 +1298,16 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         par, me, dt, dtT, nt, nrec, record_every, momentum!, stress!, step!, exchange_v!, exchange_s!, owned, St, nst, FS, forces,
         Hξ, hξ, tbeg, attenuation, dev, model, all_traces, stations, density_unit, vc, own_stations=own, sponge=absorber === :cerjan, nsrc=length(allsrcs), st_all,
         seismograms, ts, fq_ref, loc=A -> A[xr .- ow, :], ftab=ft, mtab=mt, MS, moments, srcs=allsrcs, stf, tables, ow, owy=0, Wf, Wm, amp_f, amp_m,
-        TW, ntw, tfkind=sh ? Val(:sh) : Val(:psv)))
+        TW, ntw, clock, tfkind=sh ? Val(:sh) : Val(:psv)))
     # checkpoints (one file per process): the wavefield and memory variables, the recording and the plane accumulators
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
-    restart && (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp")
+    # (MPI: a missing or unreadable file of one process raises the error on all (`ss_collective`), and their steps must agree)
+    restart && ss_collective(() -> (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp"), par)
     fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^[VSR][0-9]+$", string(k)))..., pml_arrays(B)...)
     state = (Iterators.flatten(map(fields_of, blocks))..., rec, acc, prev,
              (planes === nothing ? () : Iterators.flatten((p.U, p.PK) for p in planes))...)
-    it0 = restart ? load_state!(state, ckp, nt) + 1 : 1
+    it0 = restart ? ss_collective(() -> load_state!(state, ckp, nt), par) + 1 : 1
+    restart && ss_same_step(par, it0)
     restart && verbose && @printf("  restart from step %d\n", it0 - 1)
     for it in it0:nt
         n = it - 1

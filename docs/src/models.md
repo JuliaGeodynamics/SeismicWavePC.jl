@@ -49,7 +49,10 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
   follows the topography and every interface with a large jump in the material (e.g. a Moho). Columns are vertical. Fill
   the material at the nodes with the usual GMG tools. GMG ≥ 0.10.2 makes the same mesh, with all its model tools working
   on it (`add_layer!`, `add_box!`, `add_ellipsoid!`, interpolation of data onto it):
-  `curvilinear_grid(sbp_nodes(-72, 52, 249), 0, (topo, moho, -80.0); dz=0.5, spacing=:sbp)`.
+  `curvilinear_grid(sbp_nodes(-72, 52, 249), 0, (topo, moho, -80.0); dz=0.5, spacing=:sbp)`. `dz` may also give one
+  spacing per layer (top first): e.g. two flat surfaces without a jump in the material around a sill, with finer rows
+  between them (such rows change the result by 0.08 % (`sbp = :staggered`: 0.1 %), a 4× finer band by 0.08 % (0.2 %), at
+  the same time step).
 - **Blocks.** The mesh is split into blocks at grid rows where the material jumps along the full width. Their interfaces
   are grid lines, so the jump stays sharp. Other heterogeneity (a magma chamber, gradients) is sampled at the nodes.
   Give the nodes on an interface the material above it (`z >= interface`): where the node spacing does not change at the
@@ -72,11 +75,14 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
 - **3D:** `curvilinear_mesh(x, y, surfaces; dz, bottom)` with surfaces z(x, y) (functions or surface `CartData`); columns
   are vertical in 3D too.
 - **MPI and GPUs** as on the staggered grid: `nproc` processes along x (2D) or `(npx, npy)` (3D); the columns are not
-  split. Results are identical to a run on one process.
+  split. Results are identical to a run on one process. With `sbp = :staggered` too (bit for bit as one process with the same `dt`; GPUs with MPI not yet tested).
 - **Gradients and Born modelling:** [`misfit_gradient`](@ref) (2D and 3D, attenuation, MPI, GPUs) uses the exact
   discrete adjoint (`checkpoint_steps` as on the staggered grid); the gradient is per model node. Source gradients
-  (location, moment tensor, force, timing, source time function) as on the staggered grid. [`born`](@ref) works as on the staggered
-  grid (also with attenuation, on GPUs and with MPI).
+  (location, moment tensor, force, timing, source time function) as on the staggered grid. In Float32 the adjoint runs with
+  the residuals and the forward wavefield scaled by powers of two (exact) to a largest value near 1, and the gradient is
+  scaled back on the host in Float64: weak sources (e.g. 1 N m) no longer give Float32 subnormal products, which GPUs flush
+  to zero (Metal against the CPU: 3·10⁻⁶ to 2.5·10⁻³ from 10¹⁵ down to 10⁻⁶ N m, instead of errors of 100 %). [`born`](@ref)
+  works as on the staggered grid (also with attenuation, on GPUs and with MPI).
 - **Anisotropy (VTI)** as on the staggered grid (fields `epsilon`, `delta`, `gamma`; the symmetry axis stays vertical on the
   deformed mesh), also in gradients and Born modelling. **Tilted axes (TTI)** with the fields `tilt` and `azimuth` (see
   [Tilted symmetry axis (TTI)](@ref)), with gradients, Born modelling, PMLs and teleseismic waves.
@@ -88,7 +94,8 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
   along a box (the box reaches up to the topography; the model must be horizontally layered and elastic along its sides
   and bottom, where the topography must be flat), with the exact gradient. `PlaneWave` (OpenSWPC's initial plane wave)
   is not available on curvilinear grids: use `TeleseismicWave`. The background may be VTI or TTI (exact incoming field
-  of anisotropic layers, see [Tilted symmetry axis (TTI)](@ref)).
+  of anisotropic layers, see [Tilted symmetry axis (TTI)](@ref)). Also with the staggered SBP operators (`sbp = :staggered`,
+  2D P-SV and SH, and 3D; no gradients; see [Curvilinear solver: method and related work](@ref)).
 
 ![A hill, a Moho-like interface and a magma chamber on a curvilinear grid](assets/2D_curvilinear.png)
 

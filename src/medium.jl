@@ -78,7 +78,8 @@ The same for a curvilinear grid (see [`curvilinear_mesh`](@ref)): `x`, `y` are t
 e.g. `sbp_nodes(a, b, n)` of GMG), `nz` the number of nodes in every column, and `f(ix, iy)` returns the deformed
 `CartData` of the columns `x[ix]`, `y[iy]` (size `(length(ix), length(iy), nz)`, e.g. made with GMG's `curvilinear_grid`
 and a fixed number of cells per layer) with the fields `rho`, `vp`, `vs` (optionally `Qp`, `Qs`, `epsilon`, `delta`,
-`gamma`), or a `NamedTuple` with these and the heights `Z` [km]. Every process asks for its columns and a few more.
+`gamma`, `tilt`), or a `NamedTuple` with these and the heights `Z` [km]. Every process asks for its columns and a few more
+(both operators, `sbp = :collocated` and `:staggered`).
 """
 struct DistributedModel{F}
     f::F
