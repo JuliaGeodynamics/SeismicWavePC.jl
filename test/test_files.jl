@@ -1,5 +1,5 @@
 using NCDatasets
-using Dates: DateTime
+using Dates: DateTime, Millisecond
 import Random
 
 # netCDF file as written by OpenSWPC.write_netcdf (OpenSWPC.jl): z top first, rho in g/cm³; mu and lambda or vp and vs
@@ -47,7 +47,8 @@ end
     @test v ≈ Float32.(r["B"][:, 2] .* 1e9)                    # nm/s
     @test h.kstnm == "B" && h.kcmpnm == "Vz" && h.kevnm == "test" && h.delta ≈ DT
     s = test_source()
-    @test h.dist ≈ hypot(1.5 - s.x, -0.4 - s.y) && h.evdp ≈ -s.z
+    @test h.dist ≈ 1.5 - s.x && h.baz == 270 && h.az == 90 && h.evdp ≈ -s.z            # (2D: in the x-z plane)
+    @test h.stel == 0 && h.stdp ≈ 300                                                   # (stel - stdp = 1000 z)
     files = write_sac(r, dir; title="all", quantities=(:v, :u, :stress, :strain))
     @test length(files) == 3 * (2 + 2 + 3 + 3)
     _, u, hu = read_sac(joinpath(dir, "all.psv.C.Uz.sac"))
@@ -61,22 +62,29 @@ end
     dir = mktempdir()
     t, y = 0.0:0.01:0.49, sin.(0:49)
     file = write_sac(joinpath(dir, "a.sac"), t, y; kstnm="ST01", kevnm="event-name-16chr", kcmpnm="BHZ", baz=123.5, cmpaz=0,
-                     cmpinc=0, user0=0.06, idep=7, stla=-2.76, stlo=35.91, knetwk="XX", reftime=DateTime(2024, 3, 5, 7, 8, 9, 250))
+                     cmpinc=0, user0=0.06, idep=7, stla=-2.76, stlo=35.91, knetwk="XX", reftime=DateTime(2024, 3, 5, 7, 8, 9, 250),
+                     stel=1500, stdp=100, evla=10.5, evlo=-20.25, evdp=33, dist=1234.5, az=12.5, gcarc=11.25, user1=20, kuser0="P")
     b = read(file)
     @test length(b) == 632 + 4 * 50
-    f32(o) = ltoh(reinterpret(Float32, b[o:o+3])[1])
+    f32(word) = ltoh(reinterpret(Float32, b[4word-3:4word])[1])
     i32(word) = ltoh(reinterpret(Int32, b[280+4word-3:280+4word])[1])
-    @test f32(1) ≈ 0.01 && f32(209) == 123.5f0 && f32(229) == 0 && f32(161) == 0.06f0          # delta, baz, cmpaz, user0
+    # the words of the SAC format (1-based): delta 1, b 6, e 7, stla 32, stlo 33, stel 34, stdp 35, evla 36, evlo 37, evdp 39,
+    # user0 41, user1 42, dist 51, az 52, baz 53, gcarc 54, cmpaz 58, cmpinc 59
+    @test f32(1) ≈ 0.01 && f32(6) == 0 && f32(7) == 0.49f0 && f32(32) == -2.76f0 && f32(33) == 35.91f0 && f32(34) == 1500 && f32(35) == 100
+    @test f32(36) == 10.5 && f32(37) == -20.25 && f32(39) == 33 && f32(41) == 0.06f0 && f32(42) == 20 && f32(51) == 1234.5
+    @test f32(52) == 12.5 && f32(53) == 123.5 && f32(54) == 11.25 && f32(58) == 0 && f32(59) == 0 && f32(9) == -12345     # (a undefined)
+    @test (i32(1), i32(2), i32(3), i32(4), i32(5), i32(6)) == (2024, 65, 7, 8, 9, 250)                    # nzyear … nzmsec
     @test i32(36) == 1 && i32(37) == 1 && i32(38) == 1 && i32(39) == 0                          # leven, lpspol, lovrok, lcalda
     @test i32(31) == -12345 && i32(34) == -12345                                                # (unused)
     @test i32(7) == 6 && i32(10) == 50 && i32(16) == 1 && i32(17) == 7 && i32(18) == 9          # nvhdr, npts, iftype, idep, iztype
     @test String(b[441:448]) == "ST01    " && String(b[449:464]) == "event-name-16chr" && String(b[601:608]) == "BHZ     "
+    @test String(b[577:584]) == "P       " && String(b[609:616]) == "XX      " && String(b[465:472]) == "-12345  "   # kuser0, knetwk, khole
     tr, v, h = read_sac(file)
     @test tr ≈ t && v == Float32.(y) && tr isa AbstractVector{Float64} && h.delta == 0.01f0 && h.npts == 50
     @test h.kstnm == "ST01" && h.kevnm == "event-name-16chr" && h.kcmpnm == "BHZ" && h.knetwk == "XX" && h.baz == 123.5f0
     @test h.stla ≈ -2.76 && h.stlo ≈ 35.91 && h.user0 ≈ 0.06 && h.cmpinc == 0 && h.idep == 7
     @test h.leven === true && h.lcalda === false && h.reftime == DateTime(2024, 3, 5, 7, 8, 9, 250) && h.nzjday == 65
-    @test h.evla === nothing && h.khole === nothing && h.norid === nothing && h.user1 === nothing
+    @test h.evla == 10.5f0 && h.stel == 1500 && h.a === nothing && h.khole === nothing && h.norid === nothing && h.user2 === nothing
     @test keys(h) == SeismicWavePC.SAC_NAMES && length(keys(h)) == 60 + 28 + 23 + 1
     @test read_sac(write_sac(joinpath(dir, "b.sac"), 1.0:0.5:3.0, ones(5)))[3].iztype == 5          # b ≠ 0
     # big endian: the same file with every header word and sample byte-swapped
@@ -94,6 +102,23 @@ end
     @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), t, y; nonsense=1)
     @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), t, y; kstnm="Ünï")
     @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), [0.0, 0.1, 0.3], ones(3))
+    # files of other writers: NUL-padded strings (cut at the first NUL), any bytes, header version 7 (with its footer)
+    patch(word, x) = (c = copy(b); c[280+4word-3:280+4word] .= reinterpret(UInt8, [htol(Int32(x))]); c)
+    c = copy(b); c[445:448] .= 0x00; c[465:472] .= 0x00; c[604:608] .= [0x00, 0x41, 0x00, 0x00, 0x00]
+    c[473:480] .= [0x53, 0xc3, 0xa9, 0x20, 0x20, 0x20, 0x20, 0xc3]; c[481] = 0xa9    # (a 2-byte character across two fields)
+    write(joinpath(dir, "nul.sac"), c)
+    hn = read_sac(joinpath(dir, "nul.sac"))[3]
+    @test hn.kstnm == "ST01" && hn.kcmpnm == "BHZ" && hn.khole === nothing && hn.ko isa String
+    write(joinpath(dir, "v7.sac"), [patch(7, 7); reinterpret(UInt8, zeros(Float64, 22))])
+    t7, v7, h7 = read_sac(joinpath(dir, "v7.sac"))
+    @test h7.nvhdr == 7 && v7 == v && t7 == tr
+    for (word, x, msg) in ((36, 0, "leven"), (16, 2, "iftype"))                      # (not an evenly sampled time series)
+        write(joinpath(dir, "x.sac"), patch(word, x))
+        @test_throws msg read_sac(joinpath(dir, "x.sac"))
+    end
+    c = copy(b); c[21:24] .= reinterpret(UInt8, [htol(-12345.0f0)])
+    write(joinpath(dir, "x.sac"), c)
+    @test_throws "begin time" read_sac(joinpath(dir, "x.sac"))
 end
 
 # hand-built seismograms (the headers do not depend on the solver): components `comps`, stations `st`
@@ -109,7 +134,8 @@ sac_trace(dir, file) = read_sac(joinpath(dir, file))
     S = [Station("S", 0.0, 0.0, 0.0)]
     r = sac_test_seismograms((:x, :y, :z), S)
     x, y, z = (r.v[:, k, 1] .* 1e9 for k in 1:3)
-    for (baz, src, R, T) in ((270, (-10.0, 0.0), x, -y), (180, (0.0, -10.0), y, x), (90, (10.0, 0.0), -x, y))
+    for (baz, src, R, T) in ((270, (-10.0, 0.0), x, -y), (180, (0.0, -10.0), y, x), (90, (10.0, 0.0), -x, y),
+                             (60, (8.660254037844386, 5.0), -0.8660254037844386 .* x .- 0.5 .* y, -0.5 .* x .+ 0.8660254037844386 .* y))
         dir = mktempdir()
         files = write_sac(r, dir; source=ForceSource(src..., -5.0; fz=1e10), rotate=:zrt, quantities=(:v, :stress))
         @test basename.(files[1:3]) == ["swpc.3d.S.Vr.sac", "swpc.3d.S.Vt.sac", "swpc.3d.S.Vz.sac"] && length(files) == 9
@@ -129,6 +155,7 @@ sac_trace(dir, file) = read_sac(joinpath(dir, file))
         @test basename.(write_sac(psv, dir; source=ForceSource(src, 3.0, -5.0), rotate=:zrt)) == ["swpc.psv.S.Vr.sac", "swpc.psv.S.Vz.sac"]
         _, vr, hr = sac_trace(dir, "swpc.psv.S.Vr.sac")
         @test isapprox(vr, sgn .* psv.v[:, 1, 1] .* 1e9; rtol=1e-6) && hr.cmpaz ≈ (sgn > 0 ? 90 : 270)
+        @test hr.baz ≈ mod(hr.cmpaz + 180, 360) && hr.az ≈ mod(hr.baz + 180, 360) && hr.dist ≈ 10   # (2D: y of the source ignored)
         sh = sac_test_seismograms((:y,), S)
         @test basename.(write_sac(sh, dir; source=ForceSource(src, 0.0, -5.0), rotate=:zrt)) == ["swpc.sh.S.Vt.sac"]
         _, vt, ht = sac_trace(dir, "swpc.sh.S.Vt.sac")
@@ -142,6 +169,7 @@ sac_trace(dir, file) = read_sac(joinpath(dir, file))
     _, ur, h = sac_trace(dir, "swpc.3d.S.BHR.sac")
     @test isapprox(ur, 2 .* x; rtol=1e-6) && h.idep == 6 && h.knetwk == "XX" && h.a ≈ 12.3 && h.reftime == DateTime(2020, 1, 2, 3, 4, 5)
     @test basename.(write_sac(r, dir; channels="HH")) == ["swpc.3d.S.HHE.sac", "swpc.3d.S.HHN.sac", "swpc.3d.S.HHZ.sac"]
+    @test length(write_sac(r, dir; channels="HH", quantities=[:v])) == 3
     @test sac_trace(dir, "swpc.3d.S.HHN.sac")[3].cmpaz == 0 && sac_trace(dir, "swpc.3d.S.HHE.sac")[3].cmpaz == 90
     @test_throws ErrorException write_sac(r, dir; rotate=:zrt)                                       # no source
     @test_throws ErrorException write_sac(r, dir; channels="BH", quantities=(:v, :u))
@@ -164,7 +192,7 @@ end
         γ = SeismicWavePC.convergence(s.x, s.y, proj)
         @test γ ≈ (lon - 39) * sind(lat) rtol = 0.05                              # the meridian convergence of UTM
         _, _, h = sac_trace(dir, "swpc.3d.$(s.name).BHR.sac")
-        @test isapprox(h.stlo, lon; atol=1e-4) && isapprox(h.stla, lat; atol=1e-4) && h.stdp ≈ -1e3s.z
+        @test isapprox(h.stlo, lon; atol=1e-4) && isapprox(h.stla, lat; atol=1e-4) && h.stdp ≈ -1e3s.z && h.stel - h.stdp ≈ 1e3s.z
         @test isapprox(h.baz, mod(60 + γ, 360); atol=1e-4) && isapprox(h.cmpaz, mod(240 + γ, 360); atol=1e-4)
         @test SeismicWavePC.sphere_azimuth(h.stla, h.stlo, h.evla, h.evlo) ≈ h.baz atol = 1e-3
         arc = acosd(sind(h.stla) * sind(h.evla) + cosd(h.stla) * cosd(h.evla) * cosd(h.evlo - h.stlo))
@@ -176,6 +204,18 @@ end
     _, _, h = sac_trace(dir, "pt.3d.A.Vz.sac")
     @test isapprox(h.evlo, 36.2; atol=1e-4) && isapprox(h.evla, 40.1; atol=1e-4) && isapprox(h.evdp, 10; rtol=1e-3)
     @test h.baz ≈ SeismicWavePC.sphere_azimuth(40.2, 36.5, 40.1, 36.2) atol = 0.3
+    # southern hemisphere, the event across the date line
+    projS = ProjectionPoint(Lon=179.5, Lat=-20.0)                                 # UTM zone 60: central meridian 177°E
+    F = [Station("F", 179.8, -20.3, 0.0, projS; surface=true)]
+    γ = SeismicWavePC.convergence(F[1].x, F[1].y, projS)
+    @test γ < 0 && isapprox(γ, atand(tand(179.8 - 177) * sind(-20.3)); rtol=0.01)
+    wS = TeleseismicWave(:p; angle=20.0, box=(-50.0, 50.0, -50.0, 50.0, -30.0), backazimuth=80.0, trise=1.0)
+    write_sac(sac_test_seismograms((:x, :y, :z), F), dir; title="fiji", source=wS, proj=projS, gcarc=30.0, rotate=:zrt)
+    _, _, h = sac_trace(dir, "fiji.3d.F.Vr.sac")
+    @test isapprox(h.stlo, 179.8; atol=1e-4) && isapprox(h.stla, -20.3; atol=1e-4) && h.baz ≈ 80 + γ && -180 <= h.evlo < -150
+    @test SeismicWavePC.sphere_azimuth(h.stla, h.stlo, h.evla, h.evlo) ≈ h.baz atol = 1e-3
+    @test acosd(sind(h.stla) * sind(h.evla) + cosd(h.stla) * cosd(h.evla) * cosd(h.evlo - h.stlo)) ≈ 30 atol = 1e-3
+    @test h.stel == 0 && h.stdp == 0                                              # (a surface station at z = 0)
     aniso = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, (; epsilon=fill(0.1, 7, 7, 5))))
     @test_throws ErrorException ray_parameter(w, aniso)
 end
@@ -208,7 +248,8 @@ end
     S = [Station("S1", 0.0, 0.0, 0.0), Station("S2", 3.0, -4.0, -0.2)]
     r = sac_test_seismograms((:x, :y, :z), S)
     src = ForceSource(-10.0, 5.0, -5.0)
-    for kw in ((; rotate=:zrt, quantities=(:v, :u)), (; channels="BH"), (; rotate=:zrt, channels="HH"))   # (displacements: left out)
+    for kw in ((; rotate=:zrt, quantities=(:v, :u)), (; channels="BH"), (; rotate=:zrt, channels="HH"),
+               (; quantities=(:v, :u, :stress, :strain)))                  # (displacements, stresses and strains: left out)
         dir = mktempdir()
         write_sac(r, dir; source=src, kw...)
         obs = read_seismograms(dir; stations=S)
@@ -245,6 +286,82 @@ end
     @test maximum(abs, obs.v[:, 1, 1] .- pulse.(tf .- 0.1)) < 1e-3
     @test_throws ErrorException read_seismograms(dir)                                      # no stations, no proj
     @test_throws ErrorException read_seismograms(filter(f -> endswith(f, "Z.sac"), readdir(dir; join=true)); stations=S)
+    @test_throws "the files have the stations (kstnm) S1, S2" read_seismograms(dir; stations=[Station("X", 0.0, 0.0, 0.0)])
+    # read back at the times of the simulation: both end samples, also for a sample interval that is not a whole number of
+    # µs (single-precision delta) and with a shift of the reference time
+    for (dt, nt, shift) in ((0.05 / 7, 200, 0), (0.01, 1000, 300), (0.005, 3000, 700))
+        tt = collect(dt .* (0:nt-1))
+        y = cos.(2π .* 0.02 .* (0:nt-1))                                          # (50 samples per period)
+        rr = Seismograms(tt, repeat(y, 1, 3, 1), zeros(nt, 3, 1), zeros(nt, 6, 1), zeros(nt, 6, 1), S[1:1], (:x, :y, :z),
+                         (:xx, :yy, :zz, :yz, :xz, :xy), nothing)
+        ref = DateTime(2020, 1, 1, 0, 0, 5)
+        dir = mktempdir()
+        @test_logs min_level = Base.CoreLogging.Error write_sac(rr, dir; reftime=ref)  # (dt = 0.05/7: a warning, µs)
+        obs = read_seismograms(dir; stations=S[1:1], t=tt .+ shift / 1000, reftime=ref - Millisecond(shift))
+        @test maximum(abs, obs.v[:, 3, 1] .- y) < 1e-4 && isapprox(obs.v[end, 3, 1], y[end]; rtol=1e-4)
+    end
+    # the resampler: near the Nyquist frequency, alias suppression, a constant record at its ends
+    ts = 0.0:0.01:9.99
+    y8 = sin.(2π .* 40 .* ts)                                                     # (0.8 of the Nyquist frequency)
+    @test maximum(abs, SeismicWavePC.sinc_resample(ts, y8, 2.0:0.0013:8.0) .- sin.(2π .* 40 .* (2.0:0.0013:8.0))) < 1e-3
+    @test SeismicWavePC.sinc_resample(ts, y8, ts) ≈ y8 atol = 1e-10               # (the samples themselves)
+    tq = 2.0:0.04:8.0                                                             # (4x coarser: Nyquist frequency 12.5 Hz)
+    @test maximum(abs, SeismicWavePC.sinc_resample(ts, sin.(2π .* 14 .* ts), tq)) < 1e-3          # (1.12 Nyquist: suppressed)
+    @test maximum(abs, SeismicWavePC.sinc_resample(ts, sin.(2π .* 8 .* ts), tq) .- sin.(2π .* 8 .* tq)) < 1e-3   # (0.64: kept)
+    @test SeismicWavePC.sinc_resample(ts, ones(1000), [0.0, 0.0013, 0.017, 9.97, 9.99]) ≈ ones(5)
+    @test SeismicWavePC.sinc_resample(ts, ones(1000), 0.0:0.04:9.99) ≈ ones(250)
+    @test SeismicWavePC.sinc_resample(ts, ones(1000), [-0.02, 10.01]) == [0, 0]
+    # several sensors with one station name; two traces of one orientation
+    dir = mktempdir()
+    t1 = 0.0:0.01:0.99
+    for (loc, a) in (("00", 1.0), ("10", 3.0)), (c, az, inc) in (("E", 90, 90), ("N", 0, 90), ("Z", 0, 0))
+        write_sac(joinpath(dir, "XX.S1.$loc.BH$c.sac"), t1, fill(a, 100); kstnm="S1", khole=loc, knetwk="XX", kcmpnm="BH$c", cmpaz=az,
+                  cmpinc=inc, idep=7)
+    end
+    @test_throws "XX.S1.00.BH, XX.S1.10.BH" read_seismograms(dir; stations=S[1:1])
+    @test read_seismograms(dir; stations=S[1:1], unit=1.0, select=h -> h.khole == "10").v[1, :, 1] ≈ [3, 3, 3]
+    write_sac(joinpath(dir, "XX.S1.10.BH1.sac"), t1, ones(100); kstnm="S1", khole="10", knetwk="XX", kcmpnm="BH1", cmpaz=90, cmpinc=90)
+    @test_throws "the same orientation" read_seismograms(dir; stations=S[1:1], select=h -> h.khole == "10")
+    # long station names (kstnm: 8 characters)
+    L = [Station("STATION_01", 0.0, 0.0, 0.0), Station("STATION_02", 1.0, 0.0, 0.0)]
+    @test_throws "equal in their first 8" write_sac(sac_test_seismograms((:x, :y, :z), L), mktempdir())
+    L = [Station("LONGNAME_A", 0.0, 0.0, 0.0), Station("B", 1.0, 0.0, 0.0)]
+    rl = sac_test_seismograms((:x, :y, :z), L)
+    dir = mktempdir()
+    @test_logs (:warn, r"cut to 8") write_sac(rl, dir)
+    @test near(read_seismograms(dir; stations=L).v, rl.v)
+    # OpenSWPC's files (m_wav.f90): x north (cmpaz 0), y east (cmpaz 90), z up but written with cmpinc 90
+    dir = mktempdir()
+    for (c, az, a) in (("Vx", 0, 1.0), ("Vy", 90, 2.0), ("Vz", 0, 3.0))
+        write_sac(joinpath(dir, "swpc.3d.A.$c.sac"), t1, fill(a, 100); kstnm="A", kcmpnm=c, cmpaz=az, cmpinc=90, idep=7)
+    end
+    for (c, k) in (("Sxx", 1), ("Szz", 2), ("Exy", 3))                             # (stress and strain: no orientation)
+        write_sac(joinpath(dir, "swpc.3d.A.$c.sac"), t1, fill(10.0k, 100); kstnm="A", kcmpnm=c, idep=5)
+    end
+    @test read_seismograms(dir; stations=[Station("A", 0.0, 0.0, 0.0)], unit=1.0).v[1, :, 1] ≈ [2, 1, 3]     # (E, N, up)
+    # xazimuth: a 2D section along the azimuth 60°; foreign orientations (BH1, BH2 and a downward Z)
+    dir = mktempdir()
+    for (c, az, inc, a) in (("BHE", 90, 90, sind(60)), ("BHN", 0, 90, cosd(60)), ("BHZ", 0, 0, 0.5))
+        write_sac(joinpath(dir, "A.$c.sac"), t1, fill(a, 100); kstnm="A", kcmpnm=c, cmpaz=az, cmpinc=inc)
+    end
+    A = [Station("A", 0.0, 0.0, 0.0)]
+    @test read_seismograms(dir; stations=A, unit=1.0, components=(:x, :z), xazimuth=60.0).v[1, :, 1] ≈ [1, 0.5]
+    @test abs(read_seismograms(dir; stations=A, unit=1.0, components=(:y,), xazimuth=60.0).v[1, 1, 1]) < 1e-6
+    dir = mktempdir()
+    for (c, az, inc) in (("BH1", 30, 90), ("BH2", 120, 90), ("BHZ", 0, 180))
+        write_sac(joinpath(dir, "A.$c.sac"), t1, fill(sum(SeismicWavePC.sac_direction(az, inc) .* (1, 2, 3)), 100); kstnm="A",
+                  kcmpnm=c, cmpaz=az, cmpinc=inc)
+    end
+    @test read_seismograms(dir; stations=A, unit=1.0).v[1, :, 1] ≈ [1, 2, 3] rtol = 1e-6
+    # SEED channel names without cmpaz, cmpinc; different reference times; the station elevation (stel - stdp)
+    dir = mktempdir()
+    for (st, ref) in (("A", DateTime(2020)), ("B", DateTime(2020, 1, 1, 0, 0, 7))), c in "ENZ"
+        write_sac(joinpath(dir, "$st.BH$c.sac"), t1, fill(Float64(c - 'A'), 100); kstnm=st, kcmpnm="BH$c", reftime=ref,
+                  stla=40.1, stlo=36.1, stel=1500, stdp=st == "A" ? 0 : 100)
+    end
+    obs = @test_logs (:warn, r"different reference times") read_seismograms(dir; proj, unit=1.0, xazimuth=90.0)
+    @test obs.v[1, :, 1] ≈ [4, 13, 25] && obs.stations[1].surface && obs.stations[1].z ≈ 1.5
+    @test !obs.stations[2].surface && obs.stations[2].z ≈ 1.4
     # as the observed data of misfit_gradient
     m = test_model(:psv)
     kw = (; dt=DT, nt=60, sources=test_source(), T=Float64)
@@ -253,6 +370,7 @@ end
     write_sac(rs, dir; source=test_source(), rotate=:zrt)
     obs = read_seismograms(dir; stations=rs.stations, components=(:x, :z))
     @test near(obs.v, rs.v)
+    @test read_seismograms(dir; stations=rs.stations, components=(:x, :z), t=rs.t).v ≈ obs.v rtol = 1e-12   # (resampled: the same)
     J, g = misfit_gradient(m, obs; kw...)
     @test J <= 1e-10 * sum(abs2, rs.v)
 end

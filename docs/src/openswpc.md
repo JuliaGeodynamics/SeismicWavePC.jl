@@ -40,7 +40,7 @@ How OpenSWPC's options map to SeismicWavePC.jl:
 | random media (`gen_rmed3d`, `gen_rmed2d`, `*_rmed` models) | `perturb(model, random_medium(x, y, z; spectrum, a, epsilon, kappa))`; `read_random_medium(file)` for existing files |
 | `vcut`, `munk_profile`, `earth_flattening` | keywords of `read_lhm`, `read_lgm`, `read_grd`; `flatten_earth(model)` for any model, `flatten_depth` for sources |
 | seismograms (`sw_wav_v`, `_u`, `_stress`, `_strain`) | always recorded: `result.v` [m/s], `result.u` [m], `result.stress` [Pa], `result.strain` |
-| SAC files in `odir/wav` | `write_sac(result, dir; quantities)`: same file names and units (nm/s, nm, Pa), z positive up; the logical headers (`leven`, …) at their SAC words; options for receiver functions (see [Output](output.md)) |
+| SAC files in `odir/wav` | `write_sac(result, dir; quantities)`: same file names and units (nm/s, nm, Pa), x east, y north, z positive up; options for receiver functions (see [Output](output.md)); `read_seismograms` reads OpenSWPC's files too (its `Vz`, positive up with `cmpinc = 90`, as vertical) |
 | snapshots (netCDF, `xy_v_sw`, `fs_ps_sw`, …) | `snapshots=Snapshots(xy, xz, yz, fs, ob; quantities=(:v, :u, :ps))`: same files (needs `using NCDatasets`); or a ParaView movie, or your own plots (`callback`) |
 | x north, y east, z down | x east, y north, z up (as in GMG) |
 | density in g/cm³ | kg/m³ (`density_unit=:g_cm3` for g/cm³) |

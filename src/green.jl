@@ -82,7 +82,7 @@ function write_sac(g::ReciprocalGreen, dir="."; title="swpc", station="RCV")
         name = startswith(string(c), "f") ? rpad(string(c), 3, '_') : "m" * string(c)
         file = joinpath(dir, "$(title)__$(lpad(n, 8, '0'))__$(station)__$(g.component)__$(name)__.sac")
         write_sac(file, g.t, g.G[:, m, n] .* 1e9; kstnm=p.name, kevnm=lpad(n, 8, '0'), kcmpnm="G_V$(g.component)_$name",
-                  idep=startswith(name, "f") ? 6 : 7, stdp=p.surface ? 0.0 : -p.z * 1e3)
+                  idep=startswith(name, "f") ? 6 : 7, sac_elevation(p)...)
         push!(files, file)
     end
     return files
