@@ -18,7 +18,30 @@ function read_netcdf end
 const NETCDF_HINT = "netCDF files need the optional package NCDatasets: add it and load it with `using NCDatasets`"
 read_netcdf(file::Any...) = error(NETCDF_HINT)
 
+# ------------------------------------------------------------------ SAC
+
 const SAC_UNDEF = -12345
+# The header of SAC files (version 6) in file order: 70 floats, 40 integers (and logicals), 23 strings (8 characters, kevnm
+# 16); `nothing`: internal or unused words
+const SAC_FLOATS = (:delta, :depmin, :depmax, :scale, :odelta, :b, :e, :o, :a, nothing,
+                    :t0, :t1, :t2, :t3, :t4, :t5, :t6, :t7, :t8, :t9,
+                    :f, :resp0, :resp1, :resp2, :resp3, :resp4, :resp5, :resp6, :resp7, :resp8, :resp9,
+                    :stla, :stlo, :stel, :stdp, :evla, :evlo, :evel, :evdp, :mag,
+                    :user0, :user1, :user2, :user3, :user4, :user5, :user6, :user7, :user8, :user9,
+                    :dist, :az, :baz, :gcarc, nothing, nothing, :depmen, :cmpaz, :cmpinc, :xminimum,
+                    :xmaximum, :yminimum, :ymaximum, nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+const SAC_INTS = (:nzyear, :nzjday, :nzhour, :nzmin, :nzsec, :nzmsec, :nvhdr, :norid, :nevid, :npts,
+                  nothing, :nwfid, :nxsize, :nysize, nothing, :iftype, :idep, :iztype, nothing, :iinst,
+                  :istreg, :ievreg, :ievtyp, :iqual, :isynth, :imagtyp, :imagsrc, nothing, nothing, nothing,
+                  nothing, nothing, nothing, nothing, nothing, :leven, :lpspol, :lovrok, :lcalda, nothing)
+const SAC_LOGICALS = (:leven, :lpspol, :lovrok, :lcalda)
+const SAC_STRINGS = (:kstnm, :kevnm, :khole, :ko, :ka, :kt0, :kt1, :kt2, :kt3, :kt4, :kt5, :kt6, :kt7, :kt8, :kt9,
+                     :kf, :kuser0, :kuser1, :kuser2, :kcmpnm, :knetwk, :kdatrd, :kinst)
+const SAC_TIME = (:nzyear, :nzjday, :nzhour, :nzmin, :nzsec, :nzmsec)
+"The names of the header of [`read_sac`](@ref): every named header word and `reftime`."
+const SAC_NAMES = (Tuple(n for n in SAC_FLOATS if n !== nothing)..., Tuple(n for n in SAC_INTS if n !== nothing)..., SAC_STRINGS...,
+                   :reftime)
+sac_width(m) = m == 2 ? 16 : 8                     # (characters of the string header m)
 
 """
     write_sac(result::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,))
@@ -38,65 +61,121 @@ function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quanti
     all(in((:v, :u, :stress, :strain)), quantities) || error("quantities must be :v, :u, :stress or :strain, got $quantities")
     mkpath(dir)
     files = String[]
-    for q in quantities, (n, st) in enumerate(r.stations)
-        data3, comps, prefix, unit, idep = q === :v ? (r.v, r.components, "V", 1.0e9, 7) : q === :u ? (r.u, r.components, "U", 1.0e9, 6) :
-                                           q === :stress ? (r.stress, r.tensor_components, "S", 1.0, 5) : (r.strain, r.tensor_components, "E", 1.0, 5)
-        for (c, comp) in enumerate(comps)
-            name = prefix * string(comp)
-            file = joinpath(dir, "$title.$solver.$(st.name).$name.sac")
-            write_sac_file(file, Float32.(data3[:, c, n] .* unit), r.t, st, name, title, idep,
-                           comp === :x ? (90, 90) : comp === :y ? (0, 90) : comp === :z ? (0, 0) : (SAC_UNDEF, SAC_UNDEF), source)
-            push!(files, file)
+    for (n, st) in enumerate(r.stations)
+        stah = (; kstnm=st.name, kevnm=title, stdp=st.surface ? 0.0 : -st.z * 1.0e3)      # stdp [m]
+        src = sac_source(source, st)
+        for q in quantities
+            data3, comps, prefix, unit, idep = q === :v ? (r.v, r.components, "V", 1.0e9, 7) : q === :u ? (r.u, r.components, "U", 1.0e9, 6) :
+                                               q === :stress ? (r.stress, r.tensor_components, "S", 1.0, 5) : (r.strain, r.tensor_components, "E", 1.0, 5)
+            for (c, comp) in enumerate(comps)
+                name = prefix * string(comp)
+                file = joinpath(dir, "$title.$solver.$(st.name).$name.sac")
+                cmpaz, cmpinc = comp === :x ? (90, 90) : comp === :y ? (0, 90) : comp === :z ? (0, 0) : (nothing, nothing)
+                write_sac(file, r.t, data3[:, c, n] .* unit; merge(stah, src, (; kcmpnm=name, idep, cmpaz, cmpinc))...)
+                push!(files, file)
+            end
         end
     end
     return files
 end
 
-function write_sac_file(file, data, t, st, kcmpnm, kevnm, idep, (cmpaz, cmpinc), source)
-    f = zeros(Float32, 70) .+ SAC_UNDEF
-    i = zeros(Int32, 40) .+ Int32(SAC_UNDEF)
-    k = fill("-12345", 23)
-    f[1], f[6], f[7] = length(t) > 1 ? t[2] - t[1] : 1.0, t[1], t[end]           # delta, b, e
-    f[2], f[3], f[57] = minimum(data), maximum(data), sum(data) / length(data)   # depmin, depmax, depmen
-    f[35] = st.surface ? 0.0 : -st.z * 1.0e3                                     # stdp [m]
-    f[58], f[59] = cmpaz, cmpinc
-    if source !== nothing
-        f[39] = -source.z                                                        # evdp [km]
-        f[51] = hypot(st.x - source.x, st.y - source.y)                         # dist [km]
-        f[52] = mod(atand(st.x - source.x, st.y - source.y), 360)                # az (from north)
-        f[53] = mod(f[52] + 180, 360)                                            # baz
-        source isa MomentTensorSource && (f[41:46] .= source.M0 .* collect(source.M))  # user0-5
+"The SAC headers of the source of the seismograms at the station `st`."
+sac_source(::Nothing, st) = (;)
+function sac_source(s::Union{MomentTensorSource,ForceSource}, st)
+    dist = hypot(st.x - s.x, st.y - s.y)
+    az = mod(atand(st.x - s.x, st.y - s.y), 360)
+    h = (; evdp=-s.z, dist, az, baz=mod(az + 180, 360))                    # evdp [km], az from north
+    return s isa MomentTensorSource ? merge(h, NamedTuple{(:user0, :user1, :user2, :user3, :user4, :user5)}(s.M0 .* s.M)) : h
+end
+sac_source(s, st) = error("write_sac: no SAC headers for a source of type $(typeof(s)); give one MomentTensorSource, ForceSource or TeleseismicWave")
+
+"""
+    write_sac(file, t, data; headers...)
+
+Write one evenly sampled time series to the SAC file `file` (little endian, header version 6): the times `t` [s] give
+`delta`, `b`, `e` and `npts`; `depmin`, `depmax`, `depmen` come from `data`. Any other SAC header is set by name, e.g.
+`write_sac("st.BHZ.sac", t, v; kstnm="ST01", kcmpnm="BHZ", cmpaz=0, cmpinc=0, idep=7, stla=-2.76, stlo=35.91)`;
+`nothing` leaves a header undefined, `reftime = DateTime(…)` sets the reference time (`nzyear`, …, `nzmsec`). Strings are
+ASCII, cut to 8 characters (`kevnm` 16). Always written: `iftype = 1` (time series), `leven = 1`, `lpspol = 1`, `lovrok = 1`,
+`lcalda = 0`, and `iztype = 9` (reference time at `b`) when `b = 0`. Returns `file`.
+"""
+function write_sac(file::AbstractString, t::AbstractVector{<:Real}, data::AbstractVector{<:Real}; headers...)
+    n = length(data)
+    n == length(t) && n >= 1 || error("write_sac: t and data must have the same length (at least 1)")
+    dt = n > 1 ? (t[end] - t[1]) / (n - 1) : 1.0
+    n <= 2 || all(d -> isapprox(d, dt; rtol=1e-4), diff(t)) || error("write_sac: the samples must be evenly spaced in time")
+    y = Float32.(data)
+    f, i, k = fill(Float32(SAC_UNDEF), 70), fill(Int32(SAC_UNDEF), 40), [rpad("-12345", sac_width(m)) for m in 1:23]
+    defaults = (; delta=dt, depmin=minimum(y), depmax=maximum(y), depmen=sum(y) / n, b=t[1], e=t[end], nvhdr=6, npts=n,
+                iftype=1, iztype=t[1] == 0 ? 9 : 5, leven=true, lpspol=true, lovrok=true, lcalda=false)
+    for (name, v) in pairs(merge(defaults, (; headers...)))
+        set_sac_header!(f, i, k, name, v)
     end
-    i[7], i[10], i[16], i[17], i[18] = 6, length(data), 1, idep, 9   # nvhdr, npts, iftype = time series, idep, iztype = b
-    i[31], i[34] = 1, 0                                              # leven, lcalda
-    k[1], k[2], k[20] = st.name, kevnm, kcmpnm                       # kstnm, kevnm (16 characters), kcmpnm
     open(file, "w") do io
         write(io, htol.(f), htol.(i))
-        for (m, s) in enumerate(k)
-            w = m == 2 ? 16 : 8
-            write(io, rpad(first(s, w), w))
-        end
-        write(io, htol.(data))
+        foreach(s -> write(io, s), k)
+        write(io, htol.(y))
     end
+    return file
+end
+
+function set_sac_header!(f, i, k, name, v)
+    if name === :reftime
+        v === nothing && return nothing
+        v isa DateTime || error("write_sac: reftime must be a DateTime, got $v")
+        times = (Dates.year(v), Dates.dayofyear(v), Dates.hour(v), Dates.minute(v), Dates.second(v), Dates.millisecond(v))
+        foreach((n, x) -> set_sac_header!(f, i, k, n, x), SAC_TIME, times)
+        return nothing
+    end
+    m = findfirst(==(name), SAC_FLOATS)
+    m === nothing || return (f[m] = v === nothing ? SAC_UNDEF : v; nothing)
+    m = findfirst(==(name), SAC_INTS)
+    m === nothing || return (i[m] = v === nothing ? SAC_UNDEF : v; nothing)
+    m = findfirst(==(name), SAC_STRINGS)
+    m === nothing && error("write_sac: unknown SAC header $name")
+    s = v === nothing ? "-12345" : string(v)
+    isascii(s) || error("write_sac: the SAC header $name must be ASCII, got \"$s\"")
+    k[m] = rpad(first(s, sac_width(m)), sac_width(m))
+    return nothing
 end
 
 """
     t, v, header = read_sac(file)
 
-Read a SAC file (for example an OpenSWPC seismogram): times `t` [s], data `v` and a `NamedTuple` with some header values
-(`delta`, `b`, `kstnm`, `kcmpnm`, `kevnm`, `stdp`, `evdp`, `dist`, `az`).
+Read a SAC file (evenly sampled time series, either byte order; for example an OpenSWPC seismogram): times `t` [s], data
+`v` (`Float32`) and a `NamedTuple` with every named header of SAC version 6 (`delta`, `b`, `stla`, `cmpaz`, `kstnm`,
+`kcmpnm`, …: single-precision floats, integers, `Bool` for `leven`, `lpspol`, `lovrok`, `lcalda`, and strings) and
+`reftime`, the reference time as a `DateTime`. Undefined headers (-12345) are `nothing`.
 """
 function read_sac(file)
-    open(file) do io
-        f = ltoh.(read!(io, Vector{Float32}(undef, 70)))
-        i = ltoh.(read!(io, Vector{Int32}(undef, 40)))
-        k = String(read(io, 192))
-        v = ltoh.(read!(io, Vector{Float32}(undef, i[10])))
-        str(a, b) = strip(k[a:b])
-        t = f[6] .+ (0:i[10]-1) .* f[1]
-        return t, v, (; delta=f[1], b=f[6], kstnm=str(1, 8), kevnm=str(9, 24), kcmpnm=str(161, 168), stdp=f[35],
-                        evdp=f[39], dist=f[51], az=f[52])
+    bytes = read(file)
+    length(bytes) >= 632 || error("read_sac: $file is too short for a SAC file")
+    for conv in (ltoh, ntoh)                                 # (little, then big endian)
+        i = Int.(conv.(reinterpret(Int32, bytes[281:440])))
+        1 <= i[7] <= 7 || continue                           # nvhdr
+        f = conv.(reinterpret(Float32, bytes[1:280]))
+        npts = i[10]
+        npts >= 0 && length(bytes) >= 632 + 4npts || error("read_sac: $file is shorter than its $npts samples")
+        i[16] == 1 || error("read_sac: $file is not a time series (iftype = $(i[16]))")
+        i[36] == 0 && error("read_sac: $file is not evenly sampled (leven = 0)")
+        v = conv.(reinterpret(Float32, bytes[633:632+4npts]))
+        k = String(bytes[441:632])
+        value(x) = x == SAC_UNDEF ? nothing : x
+        floats = (value(f[m]) for (m, n) in enumerate(SAC_FLOATS) if n !== nothing)
+        ints = (n in SAC_LOGICALS && i[m] != SAC_UNDEF ? i[m] != 0 : value(i[m]) for (m, n) in enumerate(SAC_INTS) if n !== nothing)
+        offsets = cumsum((0, (sac_width(m) for m in 1:22)...))
+        strings = map(1:23) do m
+            s = strip(k[offsets[m]+1:offsets[m]+sac_width(m)])
+            s == "-12345" ? nothing : String(s)
+        end
+        nz = value.(i[1:6])
+        reftime = any(isnothing, nz) ? nothing : DateTime(nz[1]) + Dates.Day(nz[2] - 1) + Dates.Hour(nz[3]) + Dates.Minute(nz[4]) +
+                                                 Dates.Second(nz[5]) + Dates.Millisecond(nz[6])
+        header = NamedTuple{SAC_NAMES,NTuple{length(SAC_NAMES),Any}}((floats..., ints..., strings..., reftime))
+        delta, b = parse(Float64, string(f[1])), parse(Float64, string(f[6]))    # (the shortest decimals of the floats)
+        return b .+ delta .* (0:npts-1), v, header
     end
+    error("read_sac: $file is not a SAC file (header version not found)")
 end
 
 # ------------------------------------------------------------------ Seismic Unix (SU)

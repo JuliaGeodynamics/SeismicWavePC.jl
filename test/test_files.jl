@@ -1,4 +1,5 @@
 using NCDatasets
+using Dates: DateTime
 
 # netCDF file as written by OpenSWPC.write_netcdf (OpenSWPC.jl): z top first, rho in g/cm³; mu and lambda or vp and vs
 function write_openswpc_netcdf(file, m::CartData; moduli=true)
@@ -52,6 +53,46 @@ end
     _, e, he = read_sac(joinpath(dir, "all.psv.C.Exz.sac"))
     @test u ≈ Float32.(r.u[:, 2, 3] .* 1e9) && e ≈ Float32.(r.strain[:, 3, 3]) && hu.kcmpnm == "Uz" && he.kcmpnm == "Exz"
     @test_throws ErrorException write_sac(r, dir; quantities=(:acceleration,))
+end
+
+@testset "SAC headers" begin
+    @test length(SeismicWavePC.SAC_FLOATS) == 70 && length(SeismicWavePC.SAC_INTS) == 40 && length(SeismicWavePC.SAC_STRINGS) == 23
+    dir = mktempdir()
+    t, y = 0.0:0.01:0.49, sin.(0:49)
+    file = write_sac(joinpath(dir, "a.sac"), t, y; kstnm="ST01", kevnm="event-name-16chr", kcmpnm="BHZ", baz=123.5, cmpaz=0,
+                     cmpinc=0, user0=0.06, idep=7, stla=-2.76, stlo=35.91, knetwk="XX", reftime=DateTime(2024, 3, 5, 7, 8, 9, 250))
+    b = read(file)
+    @test length(b) == 632 + 4 * 50
+    f32(o) = ltoh(reinterpret(Float32, b[o:o+3])[1])
+    i32(word) = ltoh(reinterpret(Int32, b[280+4word-3:280+4word])[1])
+    @test f32(1) ≈ 0.01 && f32(209) == 123.5f0 && f32(229) == 0 && f32(161) == 0.06f0          # delta, baz, cmpaz, user0
+    @test i32(36) == 1 && i32(37) == 1 && i32(38) == 1 && i32(39) == 0                          # leven, lpspol, lovrok, lcalda
+    @test i32(31) == -12345 && i32(34) == -12345                                                # (unused)
+    @test i32(7) == 6 && i32(10) == 50 && i32(16) == 1 && i32(17) == 7 && i32(18) == 9          # nvhdr, npts, iftype, idep, iztype
+    @test String(b[441:448]) == "ST01    " && String(b[449:464]) == "event-name-16chr" && String(b[601:608]) == "BHZ     "
+    tr, v, h = read_sac(file)
+    @test tr ≈ t && v == Float32.(y) && tr isa AbstractVector{Float64} && h.delta == 0.01f0 && h.npts == 50
+    @test h.kstnm == "ST01" && h.kevnm == "event-name-16chr" && h.kcmpnm == "BHZ" && h.knetwk == "XX" && h.baz == 123.5f0
+    @test h.stla ≈ -2.76 && h.stlo ≈ 35.91 && h.user0 ≈ 0.06 && h.cmpinc == 0 && h.idep == 7
+    @test h.leven === true && h.lcalda === false && h.reftime == DateTime(2024, 3, 5, 7, 8, 9, 250) && h.nzjday == 65
+    @test h.evla === nothing && h.khole === nothing && h.norid === nothing && h.user1 === nothing
+    @test keys(h) == SeismicWavePC.SAC_NAMES && length(keys(h)) == 60 + 28 + 23 + 1
+    @test read_sac(write_sac(joinpath(dir, "b.sac"), 1.0:0.5:3.0, ones(5)))[3].iztype == 5          # b ≠ 0
+    # big endian: the same file with every header word and sample byte-swapped
+    be = copy(b)
+    for o in [1:4:437; 633:4:length(b)-3]
+        be[o:o+3] .= reverse(b[o:o+3])
+    end
+    write(joinpath(dir, "be.sac"), be)
+    tb, vb, hb = read_sac(joinpath(dir, "be.sac"))
+    @test tb == tr && vb == v && all(k -> isequal(hb[k], h[k]), keys(h))
+    write(joinpath(dir, "bad.sac"), zeros(UInt8, 700))
+    @test_throws ErrorException read_sac(joinpath(dir, "bad.sac"))
+    write(joinpath(dir, "short.sac"), b[1:end-4])
+    @test_throws ErrorException read_sac(joinpath(dir, "short.sac"))
+    @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), t, y; nonsense=1)
+    @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), t, y; kstnm="Ünï")
+    @test_throws ErrorException write_sac(joinpath(dir, "c.sac"), [0.0, 0.1, 0.3], ones(3))
 end
 
 @testset "layered models (OpenSWPC lhm, lgm, grd)" begin

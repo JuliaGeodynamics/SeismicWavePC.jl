@@ -18,6 +18,7 @@ using FFTW: fft, ifft, fftfreq, rfft, irfft, plan_irfft
 using SparseArrays: sparse
 using LinearAlgebra: LinearAlgebra
 import Random
+using Dates: Dates, DateTime
 
 include("viscoelastic.jl")
 include("sources.jl")
