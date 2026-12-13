@@ -4,12 +4,15 @@
 using SeismicWavePC, GeophysicalModelGenerator, LinearAlgebra, NCDatasets, Test
 const SW = SeismicWavePC
 isdefined(@__MODULE__, :rayleigh_modes) || include("rayleigh_modes.jl")
+# (the allocations of the helpers of a point of the staggered 3D setup, behind a function barrier)
+mat1_allocated(D, U, t, w) = (SW.ss3_mat1(D, U, t, w, 2, 2, 2); @allocated SW.ss3_mat1(D, U, t, w, 2, 2, 2))
+zder_allocated(Zm) = (SW.ss3_zder(Zm, (false, true, false), 1, 3, 2, 4); @allocated SW.ss3_zder(Zm, (false, true, false), 1, 3, 2, 4))
 
 # CI runs the testsets in six parts of about 10 min each (locally, 2 threads), as parallel jobs (runtests.jl: "curvilinear:1",
 # "curvilinear:2", "curvilinear:3" = the staggered SBP solvers, "curvilinear:4" = their Born modelling and misfit gradients
 # with point sources, "curvilinear:5" = the PMLs (the multiaxial PML of the collocated solver, the PML and M-PML of the
 # staggered one) and the gradients with a 2D P-SV teleseismic wave, "curvilinear:6" = those with SH and 3D teleseismic
-# waves and the gradients at small amplitudes; default: all)
+# waves, the gradients at small amplitudes and the setup of 3D per point; default: all)
 cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || string(k) in Main.TEST_PARTS[]
 
 @testset verbose = true "curvilinear" begin
@@ -2580,5 +2583,69 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             fd = (sim(addfield(mesh, merge(base, (; f => base[f] .+ ε .* δ[f])))).v .- sim(addfield(mesh, merge(base, (; f => base[f] .- ε .* δ[f])))).v) ./ 2ε
             @test maximum(abs, fd .- δf.v) < tol * maximum(abs, δf.v)
         end
+    end
+    cvpart(6) && @testset "staggered SBP 2/1 in 3D: the setup per point, as the comprehensions it replaces" begin
+        # the means, the metric, the volumes and C̄ of `ssbp3_operators` (threaded, per point) on a random mesh and material
+        # against the comprehensions of their definition: the same sums in the same order, equal to the last bit (Float64 and
+        # Born numbers); the helpers of a point do not allocate
+        rg = SW.Random.Xoshiro(7)
+        nx, ny, nz = 6, 5, 7
+        Zm = cumsum(0.5 .+ rand(rg, nx, ny, nz), dims=3)
+        gx, gy = cumsum(0.8 .+ rand(rg, nx)), cumsum(0.8 .+ rand(rg, ny))
+        rng(c, i) = c ? (i:i+1) : (i:i)
+        adj(c, p, n) = c ? (p:p) : (max(p - 1, 1):min(p, n - 1))
+        kinds = Iterators.product((false, true), (false, true), (false, true))
+        zat(u, i, j, k) = (s = 0.0; c = 0; for a in rng(u[1], i), b in rng(u[2], j), q in rng(u[3], k); s += Zm[a, b, q]; c += 1; end; s / c)
+        function zder(t, d, I)
+            e(o) = (J = collect(Tuple(I)); J[d] += o; J)
+            u = collect(t); u[d] = false; u = Tuple(u)
+            t[d] && return zat(u, e(1)...) - zat(u, e(0)...)
+            p, n = Tuple(I)[d], size(Zm, d)
+            return p == 1 ? zat(u, e(1)...) - zat(u, e(0)...) : p == n ? zat(u, e(0)...) - zat(u, e(-1)...) : (zat(u, e(1)...) - zat(u, e(-1)...)) / 2
+        end
+        xξc, yψc = diff(gx), diff(gy)
+        dv(g) = [i == 1 ? g[2] - g[1] : i == length(g) ? g[end] - g[end-1] : (g[i+1] - g[i-1]) / 2 for i in eachindex(g)]
+        Jc = [xξc[i] * yψc[j] * zder((true, true, true), 3, CartesianIndex(i, j, k)) for i in 1:nx-1, j in 1:ny-1, k in 1:nz-1]
+        @test SW.ss3_cells(Zm, xξc, yψc) == Jc
+        for t in kinds
+            dims = (nx, ny, nz) .- t
+            X, Y = t[1] ? xξc : dv(gx), t[2] ? yψc : dv(gy)
+            @test SW.ss3_metric(Zm, X, Y, t) == (([-zder(t, d, I) / ((d == 1 ? X[I[1]] : Y[I[2]]) * zder(t, 3, I)) for I in CartesianIndices(dims)] for d in 1:2)...,
+                                                 [1 / zder(t, 3, I) for I in CartesianIndices(dims)])
+            @test SW.ss3_dual(Jc, t) == [sum(Jc[a, b, q] for a in adj(t[1], i, nx), b in adj(t[2], j, ny), q in adj(t[3], k, nz)) / 2^(3 - sum(t))
+                                         for i in 1:dims[1], j in 1:dims[2], k in 1:dims[3]]
+        end
+        W = rand(rg, nx - 1, ny, nz - 1)
+        for E in (Float64, SW.Tan{Float64})
+            mk() = E === Float64 ? 1 .+ rand(rg, nx, ny, nz) : SW.Tan.(1 .+ rand(rg, nx, ny, nz), randn(rg, nx, ny, nz))
+            D, U = mk(), mk()
+            for t in kinds, w in (nothing, W)
+                w === nothing || t == (true, false, false) || continue
+                pts(i, j) = [(a, b) for a in rng(t[1], i), b in rng(t[2], j)]
+                m(i, j, k) = (p = pts(i, j); d = sum(D[a, b, k] for (a, b) in p) / length(p); u = sum(U[a, b, k] for (a, b) in p) / length(p);
+                              w === nothing ? (d + u) / 2 : SW.ss_hmean(d, u, k > 1 ? W[i, j, k-1] : 0.0, k < nz ? W[i, j, k] : 0.0))
+                ref = [t[3] ? (p = pts(i, j); (sum(U[a, b, k] for (a, b) in p) + sum(D[a, b, k+1] for (a, b) in p)) / 2length(p)) : m(i, j, k)
+                       for i in 1:nx-t[1], j in 1:ny-t[2], k in 1:nz-t[3]]
+                @test SW.ss3_mat(D, U, t, w) == ref
+                @test mat1_allocated(D, U, t, w) == 0
+            end
+            # TTI: the rotated shear moduli and their J-weighted means C̄ on the edges
+            x = (0.5 .* mk()[2:end, 2:end, 2:end], 0.7 .* mk()[2:end, 2:end, 2:end], (SW.ss3_mat(mk(), mk(), (true, true, true)) for _ in 1:5)...)
+            Kp, Ks, coupled = SW.ss3_tti_shear(x)
+            @test all(Iterators.product(1:3, CartesianIndices(Kp[1]))) do (c, I)
+                P, S = SW.ss_tti3(map(X -> X[I], x)..., ntuple(q -> q == 3 + c ? 1.0 : 0.0, 6))
+                (Kp[c][I], Ks[c][I], coupled[c][I]) == (P[3+c], S[3+c], any(q -> q != 3 + c && !(iszero(SW.value(P[q])) && iszero(SW.value(S[q]))), 1:6))
+            end
+            J4 = Jc ./ 4
+            for (c, t) in enumerate(((true, false, false), (false, true, false), (false, false, true)))
+                Wt, m0 = SW.ss3_dual(Jc, t), SW.ss3_mat(D, U, t)
+                cs(i, j, k) = ((a, b, q) for a in adj(t[1], i, nx), b in adj(t[2], j, ny), q in adj(t[3], k, nz))
+                cpl = rand(rg, Bool, size(J4))                       # (some edges with all cells uncoupled)
+                ref = [any(a -> cpl[a...], cs(i, j, k)) ? sum(J4[a...] * (Kp[c][a...] + Ks[c][a...]) for a in cs(i, j, k)) / Wt[i, j, k] : m0[i, j, k]
+                       for i in 1:nx-t[1], j in 1:ny-t[2], k in 1:nz-t[3]]
+                @test SW.ss3_cbar(t, cpl, J4, Wt, m0, (a, b, q) -> Kp[c][a, b, q] + Ks[c][a, b, q]) == ref
+            end
+        end
+        @test zder_allocated(Zm) == 0
     end
 end

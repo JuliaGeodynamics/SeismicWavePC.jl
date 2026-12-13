@@ -306,6 +306,166 @@ function ss_impedance3d(add, part, gx, gy, Zm, WVx, WVy, WVz)
     return nothing
 end
 
+# ------------------------------------------------------------------ the setup (host): per point, threaded over the rows
+# Every point is computed on its own, in the order of the sums of the comprehensions these replaced (bit-identical results,
+# whatever the number of threads); generic in the number type of the moduli (Float64, Tan of Born).
+
+"""
+The moduli (`moduli`, 14 per node) of either side of every node, `DN` (below) and `UP` (above): at an interface row (`rows`;
+`below[r][c]`: the node of the column c has the material below it) the side that is not the node's own is that of the next row.
+"""
+function ss3_sides_moduli(moduli::M, nodes, rows, below) where {M}
+    nx, ny, nz = size(nodes[1])
+    rowof = zeros(Int, nz)
+    foreach(((n, r),) -> rowof[r] = n, enumerate(rows))
+    at(I) = moduli(map(A -> A[I], nodes)...)
+    m1 = at(CartesianIndex(1, 1, 1))
+    DN, UP = (map(x -> similar(nodes[1], typeof(x)), m1) for _ in 1:2)
+    Threads.@threads for k in 1:nz
+        for j in 1:ny, i in 1:nx
+            r = rowof[k]
+            kd, ku = r == 0 ? (k, k) : below[r][i+(j-1)*nx] ? (k, k + 1) : (k - 1, k)
+            d = at(CartesianIndex(i, j, kd))
+            u = ku == kd ? d : at(CartesianIndex(i, j, ku))
+            map((A, x) -> (@inbounds A[i, j, k] = x; nothing), DN, d)
+            map((A, x) -> (@inbounds A[i, j, k] = x; nothing), UP, u)
+        end
+    end
+    return DN, UP
+end
+
+"Σ f(a, b, q) over a ∈ ra, b ∈ rb, q ∈ rq, a fastest, as `sum` of a generator over them: a left fold from the first term."
+@inline function ss3_fold(f::F, ra, rb, rq) where {F}
+    a1, b1, q1 = first(ra), first(rb), first(rq)
+    s = f(a1, b1, q1)
+    for q in rq, b in rb, a in ra
+        (a == a1 && b == b1 && q == q1) || (s += f(a, b, q))
+    end
+    return s
+end
+"The cells next to the node p of n along an axis (`c`: the point lies between two nodes, the cell p)."
+@inline ss3_adj(c, p, n) = c ? (p:p) : (max(p - 1, 1):min(p, n - 1))
+"The weights (below, above) of `ss_hmean` at the row k: the volumes `W` of the points below and above (or a function of the point)."
+@inline Base.@propagate_inbounds ss3_weights(W::AbstractArray, i, j, k) = (k > 1 ? W[i, j, k-1] : 0.0, k <= size(W, 3) ? W[i, j, k] : 0.0)
+@inline ss3_weights(w, i, j, k) = w(i, j, k)
+
+"""
+The material `D`, `U` (the sides of the nodes, `ss3_sides_moduli`) at the points of kind t: the mean of the adjacent nodes
+(cells in η: the upper side of the lower node and the lower side of the upper one); η on a node row: the mean of both sides,
+or with weights `w` (`ss3_weights`) their harmonic mean.
+"""
+function ss3_mat(D, U, t, w=nothing)
+    A = similar(D, size(D) .- t)
+    Threads.@threads for k in axes(A, 3)
+        for j in axes(A, 2), i in axes(A, 1)
+            @inbounds A[i, j, k] = ss3_mat1(D, U, t, w, i, j, k)
+        end
+    end
+    return A
+end
+@inline Base.@propagate_inbounds function ss3_mat1(D, U, t, w, i, j, k)
+    n = (1 + t[1]) * (1 + t[2])
+    s(A, q) = ss3_fold((a, b, _) -> A[a, b, q], i:i+t[1], j:j+t[2], 1:1)
+    t[3] && return (s(U, k) + s(D, k + 1)) / 2n
+    d, u = s(D, k) / n, s(U, k) / n
+    return w === nothing ? (d + u) / 2 : ss_hmean(d, u, ss3_weights(w, i, j, k)...)
+end
+
+"The height at the point of kind u at (i, j, k): the mean of the nodes around it."
+@inline Base.@propagate_inbounds function ss3_zat(Zm, u, i, j, k)
+    s, c = 0.0, 0
+    for a in i:i+u[1], b in j:j+u[2], q in k:k+u[3]
+        s += Zm[a, b, q]
+        c += 1
+    end
+    return s / c
+end
+"z_ξ, z_ψ, z_η (d = 1, 2, 3) at the point (i, j, k) of kind t: exact differences between nodes, central on node lines."
+@inline Base.@propagate_inbounds function ss3_zder(Zm, t, d, i, j, k)
+    u = ntuple(e -> e != d && t[e], 3)
+    z(o) = ss3_zat(Zm, u, i + o * (d == 1), j + o * (d == 2), k + o * (d == 3))
+    t[d] && return z(1) - z(0)
+    p, n = (i, j, k)[d], size(Zm, d)
+    return p == 1 ? z(1) - z(0) : p == n ? z(0) - z(-1) : (z(1) - z(-1)) / 2
+end
+"The metric at the points of kind t (Bx, By, C; `xξ`, `yψ` along the axes there)."
+function ss3_metric(Zm, xξ, yψ, t)
+    sz = size(Zm) .- t
+    Bx, By, C = zeros(sz), zeros(sz), zeros(sz)
+    fold = zeros(Bool, sz[3])
+    Threads.@threads for k in 1:sz[3]
+        for j in 1:sz[2], i in 1:sz[1]
+            @inbounds begin
+                zη = ss3_zder(Zm, t, 3, i, j, k)
+                zη > 0 || (fold[k] = true)
+                Bx[i, j, k] = -ss3_zder(Zm, t, 1, i, j, k) / (xξ[i] * zη)
+                By[i, j, k] = -ss3_zder(Zm, t, 2, i, j, k) / (yψ[j] * zη)
+                C[i, j, k] = 1 / zη
+            end
+        end
+    end
+    any(fold) && error("curvilinear grid: the mesh folds")
+    return Bx, By, C
+end
+"The cell volumes J = x_ξ y_ψ z_η."
+function ss3_cells(Zm, xξc, yψc)
+    J = zeros(size(Zm) .- 1)
+    Threads.@threads for k in axes(J, 3)
+        for j in axes(J, 2), i in axes(J, 1)
+            @inbounds J[i, j, k] = xξc[i] * yψc[j] * ss3_zder(Zm, (true, true, true), 3, i, j, k)
+        end
+    end
+    return J
+end
+"The dual volumes of the points of kind t: the adjacent cells `Jc` / 2 per node direction."
+function ss3_dual(Jc, t)
+    n = size(Jc) .+ 1
+    W = zeros(n .- t)
+    f = 2^(3 - sum(t))
+    Threads.@threads for k in axes(W, 3)
+        for j in axes(W, 2), i in axes(W, 1)
+            @inbounds W[i, j, k] = ss3_fold((a, b, q) -> Jc[a, b, q], ss3_adj(t[1], i, n[1]), ss3_adj(t[2], j, n[2]), ss3_adj(t[3], k, n[3])) / f
+        end
+    end
+    return W
+end
+"""
+TTI: the rotated diagonal shear moduli (yz, xz, xy) of the cells from their moduli `x` (θ, φ, wx, wz, s13, C55, C66), split
+into the parts relaxing with Qp (`Kp`) and Qs (`Ks`); `coupled[c]`: the shear strain c couples to the other components.
+"""
+function ss3_tti_shear(x)
+    E = eltype(x[1])
+    Kp, Ks = ntuple(_ -> zeros(E, size(x[1])), 3), ntuple(_ -> zeros(E, size(x[1])), 3)
+    coupled = ntuple(_ -> zeros(Bool, size(x[1])), 3)
+    Threads.@threads for k in axes(x[1], 3)
+        for I in CartesianIndices((axes(x[1], 1), axes(x[1], 2), k:k)), c in 1:3
+            P, S = ss_tti3(map(X -> @inbounds(X[I]), x)..., ntuple(q -> q == 3 + c ? 1.0 : 0.0, 6))
+            @inbounds Kp[c][I], Ks[c][I] = P[3+c], S[3+c]
+            @inbounds coupled[c][I] = any(q -> q != 3 + c && !(iszero(value(P[q])) && iszero(value(S[q]))), 1:6)  # (Born: at the background)
+        end
+    end
+    return Kp, Ks, coupled
+end
+"""
+The J-weighted mean of `w(cell)` over the adjacent cells of the edges of kind t (`J4` = J/4, `W` their dual volumes); edges
+whose cells all have no coupling (`coupled`) take `m0`.
+"""
+function ss3_cbar(t, coupled, J4, W, m0, w::F) where {F}
+    n = size(J4) .+ 1
+    A = similar(m0)
+    Threads.@threads for k in axes(A, 3)
+        for j in axes(A, 2), i in axes(A, 1)
+            ra, rb, rq = ss3_adj(t[1], i, n[1]), ss3_adj(t[2], j, n[2]), ss3_adj(t[3], k, n[3])
+            cpl = false
+            for q in rq, b in rb, a in ra
+                cpl |= @inbounds coupled[a, b, q]
+            end
+            @inbounds A[i, j, k] = cpl ? ss3_fold((a, b, q) -> J4[a, b, q] * w(a, b, q), ra, rb, rq) / W[i, j, k] : m0[i, j, k]
+        end
+    end
+    return A
+end
+
 """
     ops = ssbp3_operators(model; absorber=:impedance, fq_min=0.05, fq_max=5.0, fq_ref=1.0, density_unit=:kg_m3, backend=CPU(), T=Float64, jump=0.05, par=nothing)
 
@@ -318,21 +478,21 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     ss_absorber_check(absorber)
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
+    # (every variable assigned once: closures capture them unboxed)
+    nxg, nyg, nz = model isa CartData ? size(model.x.val) : (length(model.x), length(model.y), model.nzc)
     if model isa CartData
         X, Y = model.x.val, model.y.val
-        nx, ny, nz = size(X)
         all(k -> view(X, :, :, k) == view(X, :, :, 1), 1:nz) && all(k -> view(Y, :, :, k) == view(Y, :, :, 1), 1:nz) ||
             error("curvilinear grid: the columns of the mesh must be vertical")
-        all(j -> view(X, :, j, 1) == view(X, :, 1, 1), 1:ny) && all(i -> view(Y, i, :, 1) == view(Y, 1, :, 1), 1:nx) ||
+        all(j -> view(X, :, j, 1) == view(X, :, 1, 1), 1:nyg) && all(i -> view(Y, i, :, 1) == view(Y, 1, :, 1), 1:nxg) ||
             error("curvilinear grid: x must not depend on y and y not on x")
         gxg, gyg = 1e3 .* X[:, 1, 1], 1e3 .* Y[1, :, 1]
     else
-        nx, ny, nz = length(model.x), length(model.y), model.nzc
         gxg, gyg = 1e3 .* collect(Float64, model.x), 1e3 .* collect(Float64, model.y)
     end
-    min(nx, ny, nz) >= 3 || error("sbp = :staggered: at least 3 × 3 × 3 nodes")
+    min(nxg, nyg, nz) >= 3 || error("sbp = :staggered: at least 3 × 3 × 3 nodes")
     all(>(0), diff(gxg)) && all(>(0), diff(gyg)) || error("curvilinear grid: x and y must increase with the column indices")
-    part = ss_part(par, (nx, ny, nz))
+    part = ss_part(par, (nxg, nyg, nz))
     gx, gy = gxg[part.win[1]], gyg[part.win[2]]
     nx, ny = length(gx), length(gy)                          # (the local nodes)
     Zw, f = model_columns(model, part.win[1], part.win[2], 3)
@@ -357,14 +517,6 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     flat(A) = reshape(A, nx * ny, nz)
     own = part.ownr === nothing ? (1:nx*ny) : vec(LinearIndices((nx, ny))[part.ownr[1], part.ownr[2]])     # (the own columns)
     rows, below = find_blocks(flat(Zm), flat(vpn), flat(vsn); jump, own, red=block_reducer(par))
-    function sides(A)
-        Dn, Up = copy(A), copy(A)
-        for (r, bl) in zip(rows, below), c in 1:nx*ny
-            i, j = mod1(c, nx), fld1(c, nx)
-            bl[c] ? (Up[i, j, r] = A[i, j, r+1]) : (Dn[i, j, r] = A[i, j, r-1])
-        end
-        return Dn, Up
-    end
     # 1 ρ, 2 vp, 3 vs, 4 wx, 5 wz, 6 s13, 7 C55, 8 C66, 9 τp, 10 τs, 11 horizontal qP, 12 SH (C66) speed, 13 θ, 14 φ
     function moduli(ρ, vp, vs, qp, qs, ε, δ, γ, θ, φ)
         tp = NM * zeta / qp
@@ -374,77 +526,24 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     end
     # (Born: the node fields carry the perturbation δm as tangents, `ss_tangents`; everything below is generic in their type)
     nodes = ss_tangents((ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn, φn), δm, f -> model_columns(f, part.win[1], part.win[2], 3)[2], density_unit, sz)
-    MD = moduli.(map(A -> sides(A)[1], nodes)...)
-    MU = moduli.(map(A -> sides(A)[2], nodes)...)
-    DN = ntuple(q -> getindex.(MD, q), 14)
-    UP = ntuple(q -> getindex.(MU, q), 14)
+    DN, UP = ss3_sides_moduli(moduli, nodes, rows, below)
     nodemed() = ss_nodemed(q -> DN[q], q -> UP[q])
     E = eltype(DN[1])                                        # (the node moduli: Float64, or Tan (Born))
     # a location kind t = (ξ, ψ, η), true: between two nodes; `rng`: the nodes around index i along an axis
     rng(c, i) = c ? (i:i+1) : (i:i)
-    dims(t) = (nx - t[1], ny - t[2], nz - t[3])
-    "the material q at the points of kind t: the mean of the adjacent nodes (cells in η: the upper side of the lower node and the
-    lower side of the upper one); η on a node row: the mean of both sides, or their harmonic mean weighted with the volumes
-    `w(i, j, k)` (below, above)"
-    function mat(q, t; w=nothing)
-        D, U = DN[q], UP[q]
-        A = zeros(E, dims(t))
-        for I in CartesianIndices(A)
-            i, j, k = Tuple(I)
-            pts = [(a, b) for a in rng(t[1], i), b in rng(t[2], j)]
-            if t[3]
-                A[I] = (sum(U[a, b, k] for (a, b) in pts) + sum(D[a, b, k+1] for (a, b) in pts)) / 2length(pts)
-            else
-                d, u = sum(D[a, b, k] for (a, b) in pts) / length(pts), sum(U[a, b, k] for (a, b) in pts) / length(pts)
-                A[I] = w === nothing ? (d + u) / 2 : ss_hmean(d, u, w(i, j, k)...)
-            end
-        end
-        return A
-    end
+    dims(t) = sz .- t
+    # the material q at the points of kind t (`w`: the weights of the harmonic mean on node rows, `ss3_mat`)
+    mat(q, t; w=nothing) = ss3_mat(DN[q], UP[q], t, w)
     # the metric at the points of kind t: z_ξ, z_ψ, z_η (exact differences between nodes, central on node lines)
-    zat(t, i, j, k) = (s = 0.0; c = 0; for a in rng(t[1], i), b in rng(t[2], j), q in rng(t[3], k); s += Zm[a, b, q]; c += 1; end; s / c)
-    function zder(t, d, I)
-        n = sz[d]
-        e(o) = (J = collect(Tuple(I)); J[d] += o; J)
-        u = collect(t); u[d] = false; u = Tuple(u)
-        if t[d]
-            return zat(u, e(1)...) - zat(u, e(0)...)
-        end
-        p = Tuple(I)[d]
-        return p == 1 ? zat(u, e(1)...) - zat(u, e(0)...) : p == n ? zat(u, e(0)...) - zat(u, e(-1)...) :
-               (zat(u, e(1)...) - zat(u, e(-1)...)) / 2
-    end
     d1(g, i) = (n = length(g); i == 1 ? g[2] - g[1] : i == n ? g[n] - g[n-1] : (g[i+1] - g[i-1]) / 2)
     xξv, yψv = [d1(gx, i) for i in 1:nx], [d1(gy, j) for j in 1:ny]
     xξc, yψc = diff(gx), diff(gy)
-    xξ(t, i) = t[1] ? xξc[i] : xξv[i]
-    yψ(t, j) = t[2] ? yψc[j] : yψv[j]
-    function metric(t)
-        Bx, By, C = zeros(dims(t)), zeros(dims(t)), zeros(dims(t))
-        for I in CartesianIndices(C)
-            i, j, _ = Tuple(I)
-            zη = zder(t, 3, I)
-            zη > 0 || error("curvilinear grid: the mesh folds")
-            Bx[I] = -zder(t, 1, I) / (xξ(t, i) * zη)
-            By[I] = -zder(t, 2, I) / (yψ(t, j) * zη)
-            C[I] = 1 / zη
-        end
-        return Bx, By, C
-    end
+    metric(t) = ss3_metric(Zm, t[1] ? xξc : xξv, t[2] ? yψc : yψv, t)
     tc, tx, ty, tz = (true, true, true), (true, false, false), (false, true, false), (false, false, true)
     tvx, tvy, tvz = (false, true, true), (true, false, true), (true, true, false)
-    Jc = [xξc[i] * yψc[j] * zder(tc, 3, CartesianIndex(i, j, k)) for i in 1:nx-1, j in 1:ny-1, k in 1:nz-1]
+    Jc = ss3_cells(Zm, xξc, yψc)
     ss_collective(() -> minimum(Jc) > 0 || error("curvilinear grid: the mesh folds"), par)
-    "the dual volumes of the points of kind t: the adjacent cells / 2 per node direction"
-    function dual(t)
-        W = zeros(dims(t))
-        for I in CartesianIndices(W)
-            i, j, k = Tuple(I)
-            r(c, p, n) = c ? (p:p) : (max(p - 1, 1):min(p, n - 1))
-            W[I] = sum(Jc[a, b, q] for a in r(t[1], i, nx), b in r(t[2], j, ny), q in r(t[3], k, nz)) / 2^(3 - sum(t))
-        end
-        return W
-    end
+    dual(t) = ss3_dual(Jc, t)
     Wx, Wy, Wz, WVx, WVy, WVz = dual(tx), dual(ty), dual(tz), dual(tvx), dual(tvy), dual(tvz)
     Bxc, Byc, Cc = metric(tc)
     _, Byx, Cx = metric(tx)
@@ -454,9 +553,11 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     ax, ay, az = zeros(E, dims(tvx)), zeros(E, dims(tvy)), zeros(E, dims(tvz))
     if absorber !== :none
         Imp = (; ax, ay, az)
-        Spd = (; vh_x=mat(11, tvx), vsh_y=mat(12, tvy), vs_z=mat(3, tvz), vsh_x=mat(12, tvx), vh_y=mat(11, tvy), vs_x=mat(3, tvx),
-             vs_y=mat(3, tvy), vp_z=mat(2, tvz))
-        ss_impedance3d((a, v, I, f) -> (getfield(Imp, a)[I...] += f(getfield(Spd, v)[I...]); nothing), part, gx, gy, Zm, WVx, WVy, WVz)
+        # (the speeds at the points of the sides and the bottom only, not on the whole grid)
+        spd(q, t) = (i, j, k) -> ss3_mat1(DN[q], UP[q], t, nothing, i, j, k)
+        Spd = (; vh_x=spd(11, tvx), vsh_y=spd(12, tvy), vs_z=spd(3, tvz), vsh_x=spd(12, tvx), vh_y=spd(11, tvy), vs_x=spd(3, tvx),
+             vs_y=spd(3, tvy), vp_z=spd(2, tvz))
+        ss_impedance3d((a, v, I, f) -> (getfield(Imp, a)[I...] += f(getfield(Spd, v)(I...)); nothing), part, gx, gy, Zm, WVx, WVy, WVz)
     end
     iMx, iMy, iMz = 1 ./ (mat(1, tvx) .* WVx), 1 ./ (mat(1, tvy) .* WVy), 1 ./ (mat(1, tvz) .* WVz)
     wxc, wzc, s13c, mu55c, mu66c, tpc, tsc = mat(4, tc), mat(5, tc), mat(6, tc), mat(7, tc), mat(8, tc), mat(9, tc), mat(10, tc)
@@ -467,9 +568,8 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     att(A) = attenuation ? loc(A) : nothing
     vti = (; wx=loc(wxc), wz=loc(wzc), s13=loc(s13c), mu66=loc(mu66c), tp=att(tpc), ts=att(tsc))
     # C55 on the x- and y-edges: at an interface row the harmonic mean of both sides weighted with the volumes of the cells
-    # below and above (those of the vy and vx points there)
-    below_above(W) = (i, j, k) -> (k > 1 ? W[i, j, k-1] : 0.0, k < nz ? W[i, j, k] : 0.0)
-    mux, muy, muz = mat(7, tx; w=below_above(WVy)), mat(7, ty; w=below_above(WVx)), mat(8, tz)
+    # below and above (those of the vy and vx points there, `ss3_weights`)
+    mux, muy, muz = mat(7, tx; w=WVy), mat(7, ty; w=WVx), mat(8, tz)
     tsx, tsy, tsz = mat(10, tx), mat(10, ty), mat(10, tz)
     Gs = merge(metricG, vti, (; mux=loc(mux), muy=loc(muy), muz=loc(muz), tsx=att(tsx), tsy=att(tsy), tsz=att(tsz)))
     z(s...) = KernelAbstractions.zeros(backend, FT, s...)
@@ -477,34 +577,19 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     if tti
         θc, φc = mat(13, tc), mat(14, tc)
         # the rotated diagonal shear moduli (yz, xz, xy) of the cells, split into the parts relaxing with Qp and Qs
-        # (`coupled[c]`: the shear strain c couples to the other components in the cell)
-        unit(c) = ntuple(q -> q == 3 + c ? 1.0 : 0.0, 6)
-        Kp, Ks = ntuple(_ -> zeros(E, dc), 3), ntuple(_ -> zeros(E, dc), 3)
-        coupled = ntuple(_ -> falses(dc), 3)
-        for I in CartesianIndices(θc), c in 1:3
-            P, S = ss_tti3(θc[I], φc[I], wxc[I], wzc[I], s13c[I], mu55c[I], mu66c[I], unit(c))
-            Kp[c][I], Ks[c][I] = P[3+c], S[3+c]
-            coupled[c][I] = any(q -> q != 3 + c && !(iszero(value(P[q])) && iszero(value(S[q]))), 1:6)     # (Born: at the background)
-        end
+        Kp, Ks, coupled = ss3_tti_shear((θc, φc, wxc, wzc, s13c, mu55c, mu66c))
         J4 = Jc ./ 4
-        "the J-weighted mean over the adjacent cells of the edges of kind t (component c); edges whose cells all have no
-        coupling of c (e.g. no tilt) take `m0` (the modulus of the VTI form: see curvilinear_staggered.jl)"
-        function cbar(t, c, w, m0)
-            A = zeros(E, dims(t))
-            W = dual(t)
-            for I in CartesianIndices(A)
-                i, j, k = Tuple(I)
-                r(cc, p, n) = cc ? (p:p) : (max(p - 1, 1):min(p, n - 1))
-                cs = ((a, b, q) for a in r(t[1], i, nx), b in r(t[2], j, ny), q in r(t[3], k, nz))
-                A[I] = any(a -> coupled[c][a...], cs) ? sum(J4[a...] * w(a...) for a in cs) / W[I] : m0[I]
-            end
-            return A
+        # the J-weighted means over the adjacent cells of the edges of kind t (component c, their dual volumes W); edges whose
+        # cells all have no coupling of c (e.g. no tilt) take `m0` (the modulus of the VTI form: see curvilinear_staggered.jl)
+        Cb(t, c, W, m0) = let P = Kp[c], S = Ks[c]
+            ss3_cbar(t, coupled[c], J4, W, m0, (a, b, q) -> P[a, b, q] + S[a, b, q])
         end
-        Cb(t, c, m0) = cbar(t, c, (a, b, q) -> Kp[c][a, b, q] + Ks[c][a, b, q], m0)
-        Cbt(t, c, m0, τ) = attenuation ? loc(cbar(t, c, (a, b, q) -> tpc[a, b, q] * Kp[c][a, b, q] + tsc[a, b, q] * Ks[c][a, b, q], τ .* m0)) : nothing
+        Cbt(t, c, W, m0, τ) = !attenuation ? nothing : let P = Kp[c], S = Ks[c]
+            loc(ss3_cbar(t, coupled[c], J4, W, τ .* m0, (a, b, q) -> tpc[a, b, q] * P[a, b, q] + tsc[a, b, q] * S[a, b, q]))
+        end
         Gt = merge(vti, (; mu=loc(mu55c), tilt=loc(θc), azim=loc(φc), Kp=map(loc, Kp), Ks=map(loc, Ks), J4=loc(J4)))
-        Ge = (; C44=loc(Cb(tx, 1, mux)), C55=loc(Cb(ty, 2, muy)), C66=loc(Cb(tz, 3, muz)), C44t=Cbt(tx, 1, mux, tsx),
-              C55t=Cbt(ty, 2, muy, tsy), C66t=Cbt(tz, 3, muz, tsz), iWx=loc(1 ./ Wx), iWy=loc(1 ./ Wy), iWz=loc(1 ./ Wz))
+        Ge = (; C44=loc(Cb(tx, 1, Wx, mux)), C55=loc(Cb(ty, 2, Wy, muy)), C66=loc(Cb(tz, 3, Wz, muz)), C44t=Cbt(tx, 1, Wx, mux, tsx),
+              C55t=Cbt(ty, 2, Wy, muy, tsy), C66t=Cbt(tz, 3, Wz, muz, tsz), iWx=loc(1 ./ Wx), iWy=loc(1 ./ Wy), iWz=loc(1 ./ Wz))
         tfields = merge((; Exx=z(dc...), Eyy=z(dc...), Ezz=z(dc...), Eyz=z(dims(tx)...), Exz=z(dims(ty)...), Exy=z(dims(tz)...),
                            Yyz=z(dc...), Yxz=z(dc...), Yxy=z(dc...)), attenuation ? (; Hyz=z(dc...), Hxz=z(dc...), Hxy=z(dc...)) : (;))
     else

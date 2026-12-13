@@ -253,14 +253,16 @@ GB for long simulations.)
 """
 function time_table(G::Matrix{ComplexF64}, keep, N, nτ, scale, undamp, ::Type{T})::Matrix{T} where {T}
     A = Matrix{T}(undef, nτ, size(G, 2))
-    spec = zeros(ComplexF64, N ÷ 2 + 1)
-    buf = Vector{Float64}(undef, N)
-    P = plan_irfft(spec, N)                               # (one plan and buffer: no GB of garbage from long tables)
-    for k in axes(G, 2)
-        fill!(spec, 0)                                    # (a c2r transform may overwrite its input)
-        spec[keep] .= view(G, :, k)
-        LinearAlgebra.mul!(buf, P, spec)
-        A[:, k] .= T.(view(buf, 1:nτ) .* view(undamp, 1:nτ) ./ scale)
+    P = plan_irfft(zeros(ComplexF64, N ÷ 2 + 1), N)
+    # (the depths in parallel, a chunk per thread: one plan and a buffer per chunk, no GB of garbage from long tables)
+    Threads.@threads for ks in collect(Iterators.partition(axes(G, 2), max(1, cld(size(G, 2), Threads.nthreads()))))
+        spec, buf = zeros(ComplexF64, N ÷ 2 + 1), Vector{Float64}(undef, N)
+        for k in ks
+            fill!(spec, 0)                                # (a c2r transform may overwrite its input)
+            spec[keep] .= view(G, :, k)
+            LinearAlgebra.mul!(buf, P, spec)
+            A[:, k] .= T.(view(buf, 1:nτ) .* view(undamp, 1:nτ) ./ scale)
+        end
     end
     return A
 end

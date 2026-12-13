@@ -234,7 +234,8 @@ function teleseismic_tables_cv(w, fk::Val{m}, rot, p, L, zt, names, τ0, τ1, d�
     S, ω, ωc, undamp = source_spectrum(w, stf, τ0, N, dτ)
     keep = table_band(S, ω, fcap)
     G = Dict(n => zeros(ComplexF64, length(keep), length(zt)) for n in names)
-    for (iq, q) in enumerate(keep)
+    Threads.@threads for iq in eachindex(keep)        # (frequencies independent: a global matrix each)
+        q = keep[iq]
         amp, Wl = layer_amplitudes(L, p, wave, ωc[q], fk)
         for (kz, z) in enumerate(zt)
             f = layer_field(L, amp, Wl, ωc[q], z, fk)

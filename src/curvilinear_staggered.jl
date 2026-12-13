@@ -694,13 +694,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     kdims(t) = ntuple(d -> sz[d] - t[d], N)
     # Cerjan sponge (node distances to the sides and the bottom (global indices); half a node for the points between nodes)
     cf(x, d) = cerjan_factor(x, d == N ? typemax(Int) : gsz[d], na)
-    function sponge_of(t)
-        A = zeros(kdims(t))
-        for I in CartesianIndices(A)
-            A[I] = prod(cf(I[d] + off[d] + 0.5t[d], d) for d in 1:N)
-        end
-        return O.loc(A)
-    end
+    sponge_of(t) = O.dev(ss_sponge(FT, kdims(t), t, off, gsz, na))
     # (operators with `ksponge` apply it in their kernels, as factors per axis (the same product); else per point after them)
     sponge1(t) = ntuple(d -> O.loc([cf(j + off[d] + 0.5t[d], d) for j in 1:kdims(t)[d]]), N)
     cerjan = absorber === :cerjan
@@ -845,6 +839,19 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
 end
 
 """
+The factors of the Cerjan sponge (`na` nodes, `cerjan_factor`) at the points of kind t (`sz` of them) of the window at the
+offset `off` of a grid of `gsz` nodes (the top does not absorb), in the number type `FT`: per point, threaded.
+"""
+function ss_sponge(::Type{FT}, sz, t, off, gsz, na) where {FT}
+    N = length(sz)
+    A = zeros(FT, sz)
+    Threads.@threads for I in CartesianIndices(A)
+        @inbounds A[I] = FT(prod(cerjan_factor(I[d] + off[d] + 0.5t[d], d == N ? typemax(Int) : gsz[d], na) for d in 1:N))
+    end
+    return A
+end
+
+"""
     ssbp_steps!(P, its)
 
 The time steps `its` of the staggered SBP solvers (`P`: `ssbp_setup`): the leapfrog of v and σ, the source terms of a
@@ -934,19 +941,18 @@ and the dual areas `Wv` of the nodes. With MPI (`par`) those of the window of th
 node coordinates).
 """
 function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=nothing, δm=nothing, tilted=false)
-    # the mesh: nodes = the vertices of the staggered grid
+    # the mesh: nodes = the vertices of the staggered grid (every variable assigned once: closures capture them unboxed)
+    nxg, nz = model isa CartData ? (size(model.x.val, 1), size(model.x.val, 3)) : (length(model.x), model.nzc)
     if model isa CartData
         X3 = model.x.val
-        nx, nz = size(X3, 1), size(X3, 3)
         all(k -> view(X3, :, 1, k) == view(X3, :, 1, 1), 1:nz) || error("curvilinear grid: the columns of the mesh must be vertical")
         gxg = 1e3 .* X3[:, 1, 1]
     else
-        nx, nz = length(model.x), model.nzc
         gxg = 1e3 .* collect(Float64, model.x)
     end
-    nx >= 3 && nz >= 3 || error("sbp = :staggered: at least 3 × 3 nodes")
+    nxg >= 3 && nz >= 3 || error("sbp = :staggered: at least 3 × 3 nodes")
     all(>(0), diff(gxg)) || error("curvilinear grid: x must increase with the column index")
-    part = ss_part(par, (nx, nz))
+    part = ss_part(par, (nxg, nz))
     gx = gxg[part.win[1]]
     nx = length(gx)                                           # (the local nodes)
     Zw, f = model_columns(model, part.win[1], 1:1, 2)

@@ -172,6 +172,10 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   (-dt ⟨W 𝔅 M⁻¹ λ, σ_inc / C̄66⟩ in the gradient). 3D: the forward run of the gradient takes the scratch fields of the
   source terms on the whole grid (`scratch = :full`, the same results as the windows to rounding), on which the adjoint
   terms are full-grid launches; that costs about 2.5 times the memory of the wavefield arrays more than the windows.
+- **Setup.** The coefficients (the means of the material, the metric, the volumes, C̄ of TTI, the sponge) are computed on
+  the host point by point, the tables of a teleseismic wave frequency by frequency and depth by depth, threaded
+  (`Threads.@threads`; each on its own, so the results do not depend on the number of threads): in 3D about 2 µs per node
+  on one thread, 0.5 µs with 8.
 - **MPI** (`nproc` processes along x, `(npx, npy)` in 3D, as the collocated solver; also with a `DistributedModel`). A
   process owns the nodes of its part of the columns and every unknown whose indices along x (and y) are among them (the
   points between two nodes: the node on their left). Its arrays hold a window of 4 nodes more towards other processes and none at the sides of the mesh, so

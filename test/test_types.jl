@@ -175,6 +175,22 @@ end
             @test isempty(reports)
         end
     end
+    # the setup of 3D (host, threaded per point, `ssbp3_operators`): the functions and the helpers of a point
+    H = SW.ssbp3_operators(t3).host
+    tc, tx = (true, true, true), (true, false, false)
+    x7 = map(q -> SW.ss3_mat(H.DN[q], H.UP[q], tc), (13, 14, 4, 5, 6, 7, 8))
+    Kp, Ks, cpl = SW.ss3_tti_shear(x7)
+    xξ, yψ = diff(H.gx), diff(H.gy)
+    D, U = H.DN[7], H.UP[7]
+    for (f, args) in ((SW.ss3_sides_moduli, (H.moduli, H.nodes, H.rows, H.below)), (SW.ss3_mat, (D, U, tx, H.WVy)), (SW.ss3_mat, (D, U, tc, nothing)),
+                      (SW.ss3_mat1, (D, U, tx, H.WVy, 2, 2, 2)), (SW.ss3_metric, (H.Zm, xξ, yψ, tx)), (SW.ss3_zder, (H.Zm, tx, 1, 2, 2, 2)),
+                      (SW.ss3_cells, (H.Zm, xξ, yψ)), (SW.ss3_dual, (H.Jc, tx)), (SW.ss3_tti_shear, (x7,)),
+                      (SW.ss3_cbar, (tx, cpl[1], H.Jc ./ 4, H.Wx, SW.ss3_mat(D, U, tx), (a, b, q) -> Kp[1][a, b, q] + Ks[1][a, b, q])),
+                      (SW.ss_sponge, (Float32, size(H.Wx), tx, (0, 0, 0), size(H.Zm), 3)))
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+        foreach(r -> println(sprint(show, r)), reports)
+        @test isempty(reports)
+    end
     # snapshot planes: a point of a plane (with the divergence and rotation, P-SV and 3D), and their update
     for T in (Float32, Float64), O in (SW.ssbp_operators(tti; T), SW.ssbp_sh_operators(m; T), SW.ssbp3_operators(t3; T))
         nv, ps = length(O.vel), O.divrot !== nothing
