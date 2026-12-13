@@ -18,10 +18,34 @@ function read_netcdf end
 const NETCDF_HINT = "netCDF files need the optional package NCDatasets: add it and load it with `using NCDatasets`"
 read_netcdf(file::Any...) = error(NETCDF_HINT)
 
+# ------------------------------------------------------------------ SAC
+
 const SAC_UNDEF = -12345
+# The header of SAC files (version 6) in file order: 70 floats, 40 integers (and logicals), 23 strings (8 characters, kevnm
+# 16); `nothing`: internal or unused words
+const SAC_FLOATS = (:delta, :depmin, :depmax, :scale, :odelta, :b, :e, :o, :a, nothing,
+                    :t0, :t1, :t2, :t3, :t4, :t5, :t6, :t7, :t8, :t9,
+                    :f, :resp0, :resp1, :resp2, :resp3, :resp4, :resp5, :resp6, :resp7, :resp8, :resp9,
+                    :stla, :stlo, :stel, :stdp, :evla, :evlo, :evel, :evdp, :mag,
+                    :user0, :user1, :user2, :user3, :user4, :user5, :user6, :user7, :user8, :user9,
+                    :dist, :az, :baz, :gcarc, nothing, nothing, :depmen, :cmpaz, :cmpinc, :xminimum,
+                    :xmaximum, :yminimum, :ymaximum, nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+const SAC_INTS = (:nzyear, :nzjday, :nzhour, :nzmin, :nzsec, :nzmsec, :nvhdr, :norid, :nevid, :npts,
+                  nothing, :nwfid, :nxsize, :nysize, nothing, :iftype, :idep, :iztype, nothing, :iinst,
+                  :istreg, :ievreg, :ievtyp, :iqual, :isynth, :imagtyp, :imagsrc, nothing, nothing, nothing,
+                  nothing, nothing, nothing, nothing, nothing, :leven, :lpspol, :lovrok, :lcalda, nothing)
+const SAC_LOGICALS = (:leven, :lpspol, :lovrok, :lcalda)
+const SAC_STRINGS = (:kstnm, :kevnm, :khole, :ko, :ka, :kt0, :kt1, :kt2, :kt3, :kt4, :kt5, :kt6, :kt7, :kt8, :kt9,
+                     :kf, :kuser0, :kuser1, :kuser2, :kcmpnm, :knetwk, :kdatrd, :kinst)
+const SAC_TIME = (:nzyear, :nzjday, :nzhour, :nzmin, :nzsec, :nzmsec)
+"The names of the header of [`read_sac`](@ref): every named header word and `reftime`."
+const SAC_NAMES = (Tuple(n for n in SAC_FLOATS if n !== nothing)..., Tuple(n for n in SAC_INTS if n !== nothing)..., SAC_STRINGS...,
+                   :reftime)
+sac_width(m) = m == 2 ? 16 : 8                     # (characters of the string header m)
 
 """
-    write_sac(result::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,))
+    write_sac(result::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,), rotate=:none, channels=nothing,
+              proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, headers=(;))
 
 Write the seismograms as SAC files, one per station and component, as OpenSWPC does:
 `dir/<title>.<solver>.<station>.<component>.sac` with solver `psv`, `sh` or `3d`. `quantities` are any of
@@ -30,72 +54,367 @@ Write the seismograms as SAC files, one per station and component, as OpenSWPC d
 - `:stress`: `Sxx`, `Syy`, `Szz`, `Syz`, `Sxz`, `Sxy` [Pa]
 - `:strain`: `Exx`, …, `Exy`
 with the units of OpenSWPC. Unlike OpenSWPC, `x` points east (`cmpaz = 90`), `y` north and `z` up, also for the stress and
-strain components. With a `source` (`MomentTensorSource`), its depth, the distance and azimuths, and the moment tensor
-(`user0`–`user5`: xx, yy, zz, yz, xz, xy [N m]) are added to the headers. Returns the file names.
+strain components. Returns the file names.
+
+- `source`: a `MomentTensorSource` or `ForceSource` adds its depth (`evdp` [km]), `dist` [km], `gcarc` (`dist`/111.195 km),
+  `az`, `baz`, origin time `o` and the moment tensor (`user0`–`user5`: xx, yy, zz, yz, xz, xy [N m]) or force (`user0`–`user2`
+  [N]). A [`TeleseismicWave`](@ref) adds `baz`, the angle of incidence `user1` [°] and the wave (`kuser0` = `P`, `SV`, `SH`);
+  with the `model` of the simulation also the ray parameter `user0` [s/km] (see [`ray_parameter`](@ref)), with `gcarc` [°]
+  the epicentral distance (`gcarc`, `dist`, `evdp = 0`: only a label, the wave is a plane wave).
+- `rotate = :zrt`: velocities and displacements as radial (`R`, away from the source), transverse (`T`) and vertical (`Z`)
+  components (`Vr`, `Vt`, `Vz`), with ObsPy's convention: `T` is `R` turned 90° clockwise (seen from above), `cmpaz` of R
+  is `baz + 180`, of T `baz + 270`. In 2D: R and Z (P-SV) or T (SH). Needs a `source`.
+- `channels`: e.g. `"BH"`: SEED-like component names `BHE`, `BHN`, `BHZ` (x, y, z) or `BHR`, `BHT`, `BHZ`, for one of
+  `quantities = (:v,)` or `(:u,)`.
+- `proj`: the `ProjectionPoint` of the model: station (`stla`, `stlo`) and event (`evla`, `evlo`) coordinates, and true
+  azimuths (the model's `y` axis is UTM grid north, a few degrees off true north away from the central meridian). With a
+  `TeleseismicWave` and `gcarc`, every station gets its own event at `gcarc` along its backazimuth.
+- `reftime`: a `DateTime`: the reference time of the files (time 0 of the simulation); `b` is the first time.
+- `headers`: further headers for all files, applied last, e.g. `(; knetwk="XX", a=12.3)`.
 """
-function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,))
+function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,), rotate=:none, channels=nothing,
+                   proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, headers=(;))
     solver = r.components == (:x, :z) ? "psv" : r.components == (:y,) ? "sh" : "3d"
     all(in((:v, :u, :stress, :strain)), quantities) || error("quantities must be :v, :u, :stress or :strain, got $quantities")
+    rotate in (:none, :zrt) || error("write_sac: rotate must be :none or :zrt, got :$rotate")
+    rotate === :zrt && source === nothing && error("write_sac: rotate = :zrt needs the source (for the backazimuth)")
+    channels === nothing || quantities in ((:v,), (:u,)) || error("write_sac: with channels, quantities must be (:v,) or (:u,)")
+    (gcarc === nothing && model === nothing) || source isa TeleseismicWave ||
+        error("write_sac: gcarc and model are for a TeleseismicWave source")
+    dt = length(r.t) > 1 ? r.t[2] - r.t[1] : 1.0
+    abs(1e6dt - round(1e6dt)) > 1e-3 && @warn "write_sac: the sample interval $dt s is not a whole number of µs (SAC stores it in single precision)"
+    p = model === nothing ? nothing : ray_parameter(source, model)
+    is2d = length(r.components) < 3
     mkpath(dir)
     files = String[]
-    for q in quantities, (n, st) in enumerate(r.stations)
-        data3, comps, prefix, unit, idep = q === :v ? (r.v, r.components, "V", 1.0e9, 7) : q === :u ? (r.u, r.components, "U", 1.0e9, 6) :
-                                           q === :stress ? (r.stress, r.tensor_components, "S", 1.0, 5) : (r.strain, r.tensor_components, "E", 1.0, 5)
-        for (c, comp) in enumerate(comps)
-            name = prefix * string(comp)
-            file = joinpath(dir, "$title.$solver.$(st.name).$name.sac")
-            write_sac_file(file, Float32.(data3[:, c, n] .* unit), r.t, st, name, title, idep,
-                           comp === :x ? (90, 90) : comp === :y ? (0, 90) : comp === :z ? (0, 0) : (SAC_UNDEF, SAC_UNDEF), source)
-            push!(files, file)
+    for (n, st) in enumerate(r.stations)
+        geo = station_geography(st, proj)
+        src, bazm = sac_source(source, st, is2d, proj, geo, gcarc, p)
+        rotate === :zrt && bazm === nothing && error("write_sac: station $(st.name) is at the epicentre: no radial direction")
+        stah = (; kstnm=st.name, kevnm=title, stdp=st.surface ? 0.0 : -st.z * 1.0e3, reftime, Base.structdiff(geo, (; γ=0))...)
+        for q in quantities
+            unit, idep = q === :v ? (1.0e9, 7) : q === :u ? (1.0e9, 6) : (1.0, 5)
+            for (comp, y, cmpaz, cmpinc) in sac_traces(r, q, n, rotate, bazm, geo.γ)
+                name = sac_channel(q, comp, channels)
+                file = joinpath(dir, "$title.$solver.$(st.name).$name.sac")
+                write_sac(file, r.t, y .* unit; merge(stah, src, (; kcmpnm=name, idep, cmpaz, cmpinc), headers)...)
+                push!(files, file)
+            end
         end
     end
     return files
 end
 
-function write_sac_file(file, data, t, st, kcmpnm, kevnm, idep, (cmpaz, cmpinc), source)
-    f = zeros(Float32, 70) .+ SAC_UNDEF
-    i = zeros(Int32, 40) .+ Int32(SAC_UNDEF)
-    k = fill("-12345", 23)
-    f[1], f[6], f[7] = length(t) > 1 ? t[2] - t[1] : 1.0, t[1], t[end]           # delta, b, e
-    f[2], f[3], f[57] = minimum(data), maximum(data), sum(data) / length(data)   # depmin, depmax, depmen
-    f[35] = st.surface ? 0.0 : -st.z * 1.0e3                                     # stdp [m]
-    f[58], f[59] = cmpaz, cmpinc
-    if source !== nothing
-        f[39] = -source.z                                                        # evdp [km]
-        f[51] = hypot(st.x - source.x, st.y - source.y)                         # dist [km]
-        f[52] = mod(atand(st.x - source.x, st.y - source.y), 360)                # az (from north)
-        f[53] = mod(f[52] + 180, 360)                                            # baz
-        source isa MomentTensorSource && (f[41:46] .= source.M0 .* collect(source.M))  # user0-5
+"""
+The traces of quantity `q` at station `n`: (component, data, cmpaz, cmpinc). `rotate = :zrt`: R, T, Z for the backazimuth
+`bazm` in the model frame (R = -sin(baz) x - cos(baz) y, T = -cos(baz) x + sin(baz) y); `γ`: the true azimuth of the model's
+y axis.
+"""
+function sac_traces(r, q, n, rotate, bazm, γ)
+    if q in (:stress, :strain)
+        A = q === :stress ? r.stress : r.strain
+        return [(c, A[:, k, n], nothing, nothing) for (k, c) in enumerate(r.tensor_components)]
     end
-    i[7], i[10], i[16], i[17], i[18] = 6, length(data), 1, idep, 9   # nvhdr, npts, iftype = time series, idep, iztype = b
-    i[31], i[34] = 1, 0                                              # leven, lcalda
-    k[1], k[2], k[20] = st.name, kevnm, kcmpnm                       # kstnm, kevnm (16 characters), kcmpnm
+    A = q === :v ? r.v : r.u
+    if rotate === :none
+        orientation = (x=(90.0 + γ, 90.0), y=(γ, 90.0), z=(0.0, 0.0))
+        return [(c, A[:, k, n], mod(orientation[c][1], 360), orientation[c][2]) for (k, c) in enumerate(r.components)]
+    end
+    comp(c) = (k = findfirst(==(c), r.components); k === nothing ? zeros(length(r.t)) : A[:, k, n])
+    s, c = sind(bazm), cosd(bazm)
+    traces = Tuple{Symbol,Vector{Float64},Float64,Float64}[]
+    :x in r.components && push!(traces, (:r, -s .* comp(:x) .- c .* comp(:y), mod(bazm + γ + 180, 360), 90.0))
+    :y in r.components && push!(traces, (:t, -c .* comp(:x) .+ s .* comp(:y), mod(bazm + γ + 270, 360), 90.0))
+    :z in r.components && push!(traces, (:z, comp(:z), 0.0, 0.0))
+    return traces
+end
+
+const SAC_CHANNEL = (x="E", y="N", z="Z", r="R", t="T")
+"The component name of quantity `q`, component `c`: OpenSWPC's (`Vx`, `Vr`, `Sxy`, …) or `channels` * E, N, Z, R, T."
+sac_channel(q, c, ::Nothing) = (q === :v ? "V" : q === :u ? "U" : q === :stress ? "S" : "E") * string(c)
+sac_channel(q, c, channels::AbstractString) = channels * SAC_CHANNEL[c]
+
+"Station coordinates (`stla`, `stlo`) with a projection, and `γ`, the true azimuth of the model's y axis there (0 without)."
+station_geography(st, ::Nothing) = (; γ=0.0)
+function station_geography(st, proj::ProjectionPoint)
+    lon, lat, _ = unproject(st.x, st.y, 0.0, proj)
+    return (; stla=lat, stlo=lon, γ=convergence(st.x, st.y, proj))
+end
+
+"""
+The SAC headers of the source of the seismograms at the station `st` and the backazimuth in the model frame for the
+rotation (`nothing`: none). `geo`: of the station (`station_geography`), `p`: the ray parameter of a TeleseismicWave.
+"""
+sac_source(::Nothing, st, is2d, proj, geo, gcarc, p) = ((;), nothing)
+function sac_source(s::Union{MomentTensorSource,ForceSource}, st, is2d, proj, geo, gcarc, p)
+    dx, dy = st.x - s.x, st.y - s.y
+    dist = hypot(dx, dy)
+    az = mod(atand(dx, dy) + geo.γ, 360)
+    h = (; evdp=-s.z, dist, az, baz=mod(az + 180, 360), gcarc=dist / KM_PER_DEGREE, o=s.t0)     # evdp [km], az from north
+    h = merge(h, s isa MomentTensorSource ? NamedTuple{(:user0, :user1, :user2, :user3, :user4, :user5)}(s.M0 .* s.M) :
+                                            NamedTuple{(:user0, :user1, :user2)}(s.F))
+    if proj !== nothing
+        evlo, evla, _ = unproject(s.x, s.y, s.z, proj)
+        h = merge(h, (; evla, evlo))
+    end
+    bazm = is2d ? (dx == 0 ? nothing : dx < 0 ? 90.0 : 270.0) : (dist == 0 ? nothing : mod(atand(-dx, -dy), 360))
+    return h, bazm
+end
+function sac_source(w::TeleseismicWave, st, is2d, proj, geo, gcarc, p)
+    bazm = is2d ? (sind(w.backazimuth) > 0 ? 90.0 : 270.0) : mod(w.backazimuth, 360)
+    baz = mod(bazm + geo.γ, 360)
+    h = (; baz, user1=w.angle, kuser0=uppercase(string(w.wave)))
+    p === nothing || (h = merge(h, (; user0=p)))
+    if gcarc !== nothing
+        h = merge(h, (; gcarc, dist=gcarc * KM_PER_DEGREE, evdp=0.0))
+        if proj !== nothing                                     # (an event per station, at gcarc along its backazimuth)
+            evla, evlo = sphere_reach(geo.stla, geo.stlo, baz, gcarc)
+            h = merge(h, (; evla, evlo, az=sphere_azimuth(evla, evlo, geo.stla, geo.stlo)))
+        end
+    end
+    return h, bazm
+end
+sac_source(s, args...) = error("write_sac: no SAC headers for a source of type $(typeof(s)); give one MomentTensorSource, ForceSource or TeleseismicWave")
+
+"""
+    p = ray_parameter(wave::TeleseismicWave, model::CartData)
+
+The ray parameter (horizontal slowness) [s/km] of a teleseismic plane wave: `sin(angle) / v` with `v` the P (`:p`) or S
+(`:sv`, `:sh`) velocity at the bottom of the model below the corner of its box (the half-space of the layered background,
+as in the simulation). Isotropic half-spaces only.
+"""
+function ray_parameter(w::TeleseismicWave, model::CartData)
+    X, Y, Z = model.x.val, model.y.val, model.z.val
+    x0, y0 = w.box[1], length(w.box) == 5 ? w.box[3] : 0.0
+    I = argmin(@. (X - x0)^2 + (Y - y0)^2)
+    i, j = I[1], I[2]
+    k = argmin(view(Z, i, j, :))
+    any(f -> haskey(model.fields, f) && model.fields[f][i, j, k] != 0, (:epsilon, :delta, :gamma)) &&
+        error("ray_parameter: the half-space is anisotropic; give the ray parameter yourself, e.g. write_sac(...; headers = (; user0 = p)) [s/km]")
+    return sind(w.angle) / model.fields[w.wave === :p ? :vp : :vs][i, j, k]
+end
+
+# ------------------------------------------------------------------ geography (spherical Earth)
+
+const KM_PER_DEGREE = 111.195                          # (6371 km)
+
+"Azimuth [° from north] of the point (`lat2`, `lon2`) seen from (`lat1`, `lon1`) on a sphere."
+sphere_azimuth(lat1, lon1, lat2, lon2) =
+    mod(atand(sind(lon2 - lon1) * cosd(lat2), cosd(lat1) * sind(lat2) - sind(lat1) * cosd(lat2) * cosd(lon2 - lon1)), 360)
+
+"The point (latitude, longitude in [-180, 180)) at the angular distance `Δ` [°] in the direction `az` from (`lat`, `lon`)."
+function sphere_reach(lat, lon, az, Δ)
+    la = asind(sind(lat) * cosd(Δ) + cosd(lat) * sind(Δ) * cosd(az))
+    return la, mod(lon + atand(sind(az) * sind(Δ) * cosd(lat), cosd(Δ) - sind(lat) * sind(la)) + 180, 360) - 180
+end
+
+"Geographic coordinates (longitude, latitude, z) of the model point `x, y, z` [km] (the inverse of `project`)."
+function unproject(x, y, z, proj::ProjectionPoint)
+    A(v) = fill(Float64(v), 2, 1, 1)    # two copies: GeophysicalModelGenerator 0.10 fails on single-point data
+    g = convert(GeoData, convert2UTMzone(CartData(A(x), A(y), A(z), (z=A(z),)), proj))
+    return g.lon.val[1], g.lat.val[1], g.depth.val[1]
+end
+
+"The true azimuth [°] of the model's y axis (UTM grid north) at `x, y` [km]: the meridian convergence."
+function convergence(x, y, proj::ProjectionPoint; h=0.5)
+    lon1, lat1, _ = unproject(x, y - h, 0.0, proj)
+    lon2, lat2, _ = unproject(x, y + h, 0.0, proj)
+    return mod(sphere_azimuth(lat1, lon1, lat2, lon2) + 180, 360) - 180
+end
+
+"""
+    write_sac(file, t, data; headers...)
+
+Write one evenly sampled time series to the SAC file `file` (little endian, header version 6): the times `t` [s] give
+`delta`, `b`, `e` and `npts`; `depmin`, `depmax`, `depmen` come from `data`. Any other SAC header is set by name, e.g.
+`write_sac("st.BHZ.sac", t, v; kstnm="ST01", kcmpnm="BHZ", cmpaz=0, cmpinc=0, idep=7, stla=-2.76, stlo=35.91)`;
+`nothing` leaves a header undefined, `reftime = DateTime(…)` sets the reference time (`nzyear`, …, `nzmsec`). Strings are
+ASCII, cut to 8 characters (`kevnm` 16). Always written: `iftype = 1` (time series), `leven = 1`, `lpspol = 1`, `lovrok = 1`,
+`lcalda = 0`, and `iztype = 9` (reference time at `b`) when `b = 0`. Returns `file`.
+"""
+function write_sac(file::AbstractString, t::AbstractVector{<:Real}, data::AbstractVector{<:Real}; headers...)
+    n = length(data)
+    n == length(t) && n >= 1 || error("write_sac: t and data must have the same length (at least 1)")
+    dt = n > 1 ? (t[end] - t[1]) / (n - 1) : 1.0
+    n <= 2 || all(d -> isapprox(d, dt; rtol=1e-4), diff(t)) || error("write_sac: the samples must be evenly spaced in time")
+    y = Float32.(data)
+    f, i, k = fill(Float32(SAC_UNDEF), 70), fill(Int32(SAC_UNDEF), 40), [rpad("-12345", sac_width(m)) for m in 1:23]
+    defaults = (; delta=dt, depmin=minimum(y), depmax=maximum(y), depmen=sum(y) / n, b=t[1], e=t[end], nvhdr=6, npts=n,
+                iftype=1, iztype=t[1] == 0 ? 9 : 5, leven=true, lpspol=true, lovrok=true, lcalda=false)
+    for (name, v) in pairs(merge(defaults, (; headers...)))
+        set_sac_header!(f, i, k, name, v)
+    end
     open(file, "w") do io
         write(io, htol.(f), htol.(i))
-        for (m, s) in enumerate(k)
-            w = m == 2 ? 16 : 8
-            write(io, rpad(first(s, w), w))
-        end
-        write(io, htol.(data))
+        foreach(s -> write(io, s), k)
+        write(io, htol.(y))
     end
+    return file
+end
+
+function set_sac_header!(f, i, k, name, v)
+    if name === :reftime
+        v === nothing && return nothing
+        v isa DateTime || error("write_sac: reftime must be a DateTime, got $v")
+        times = (Dates.year(v), Dates.dayofyear(v), Dates.hour(v), Dates.minute(v), Dates.second(v), Dates.millisecond(v))
+        foreach((n, x) -> set_sac_header!(f, i, k, n, x), SAC_TIME, times)
+        return nothing
+    end
+    m = findfirst(==(name), SAC_FLOATS)
+    m === nothing || return (f[m] = v === nothing ? SAC_UNDEF : v; nothing)
+    m = findfirst(==(name), SAC_INTS)
+    m === nothing || return (i[m] = v === nothing ? SAC_UNDEF : v; nothing)
+    m = findfirst(==(name), SAC_STRINGS)
+    m === nothing && error("write_sac: unknown SAC header $name")
+    s = v === nothing ? "-12345" : string(v)
+    isascii(s) || error("write_sac: the SAC header $name must be ASCII, got \"$s\"")
+    k[m] = rpad(first(s, sac_width(m)), sac_width(m))
+    return nothing
 end
 
 """
     t, v, header = read_sac(file)
 
-Read a SAC file (for example an OpenSWPC seismogram): times `t` [s], data `v` and a `NamedTuple` with some header values
-(`delta`, `b`, `kstnm`, `kcmpnm`, `kevnm`, `stdp`, `evdp`, `dist`, `az`).
+Read a SAC file (evenly sampled time series, either byte order; for example an OpenSWPC seismogram): times `t` [s], data
+`v` (`Float32`) and a `NamedTuple` with every named header of SAC version 6 (`delta`, `b`, `stla`, `cmpaz`, `kstnm`,
+`kcmpnm`, …: single-precision floats, integers, `Bool` for `leven`, `lpspol`, `lovrok`, `lcalda`, and strings) and
+`reftime`, the reference time as a `DateTime`. Undefined headers (-12345) are `nothing`.
 """
 function read_sac(file)
-    open(file) do io
-        f = ltoh.(read!(io, Vector{Float32}(undef, 70)))
-        i = ltoh.(read!(io, Vector{Int32}(undef, 40)))
-        k = String(read(io, 192))
-        v = ltoh.(read!(io, Vector{Float32}(undef, i[10])))
-        str(a, b) = strip(k[a:b])
-        t = f[6] .+ (0:i[10]-1) .* f[1]
-        return t, v, (; delta=f[1], b=f[6], kstnm=str(1, 8), kevnm=str(9, 24), kcmpnm=str(161, 168), stdp=f[35],
-                        evdp=f[39], dist=f[51], az=f[52])
+    bytes = read(file)
+    length(bytes) >= 632 || error("read_sac: $file is too short for a SAC file")
+    for conv in (ltoh, ntoh)                                 # (little, then big endian)
+        i = Int.(conv.(reinterpret(Int32, bytes[281:440])))
+        1 <= i[7] <= 7 || continue                           # nvhdr
+        f = conv.(reinterpret(Float32, bytes[1:280]))
+        npts = i[10]
+        npts >= 0 && length(bytes) >= 632 + 4npts || error("read_sac: $file is shorter than its $npts samples")
+        i[16] == 1 || error("read_sac: $file is not a time series (iftype = $(i[16]))")
+        i[36] == 0 && error("read_sac: $file is not evenly sampled (leven = 0)")
+        v = conv.(reinterpret(Float32, bytes[633:632+4npts]))
+        k = String(bytes[441:632])
+        value(x) = x == SAC_UNDEF ? nothing : x
+        floats = (value(f[m]) for (m, n) in enumerate(SAC_FLOATS) if n !== nothing)
+        ints = (n in SAC_LOGICALS && i[m] != SAC_UNDEF ? i[m] != 0 : value(i[m]) for (m, n) in enumerate(SAC_INTS) if n !== nothing)
+        offsets = cumsum((0, (sac_width(m) for m in 1:22)...))
+        strings = map(1:23) do m
+            s = strip(k[offsets[m]+1:offsets[m]+sac_width(m)])
+            s == "-12345" ? nothing : String(s)
+        end
+        nz = value.(i[1:6])
+        reftime = any(isnothing, nz) ? nothing : DateTime(nz[1]) + Dates.Day(nz[2] - 1) + Dates.Hour(nz[3]) + Dates.Minute(nz[4]) +
+                                                 Dates.Second(nz[5]) + Dates.Millisecond(nz[6])
+        header = NamedTuple{SAC_NAMES,NTuple{length(SAC_NAMES),Any}}((floats..., ints..., strings..., reftime))
+        delta, b = parse(Float64, string(f[1])), parse(Float64, string(f[6]))    # (the shortest decimals of the floats)
+        return b .+ delta .* (0:npts-1), v, header
+    end
+    error("read_sac: $file is not a SAC file (header version not found)")
+end
+
+"""
+    observed = read_seismograms(files; stations=nothing, components=(:x, :y, :z), t=nothing, unit=1e-9, reftime=nothing,
+                                proj=nothing, xazimuth=nothing)
+
+Read recorded (or synthetic) SAC files as [`Seismograms`](@ref) of the velocity, e.g. the observed data of
+[`misfit_gradient`](@ref). `files`: the file names, or a directory (all its `.sac` files). The traces are grouped by
+station (`kstnm`) and projected onto the model components `components` (`(:x, :z)` or `(:y,)` for 2D simulations) by
+least squares, from their orientation (`cmpaz`, `cmpinc`; without them from the last letter of the channel name: `Z`, `N`,
+`E`): any set of components that spans the model axes works (x, y, z; E, N, Z; R, T, Z). Velocity traces (`idep` 7) and
+traces of unknown type are used; displacement and acceleration traces are left out.
+
+- `stations`: the `Station`s (their names are the `kstnm` of the files; others are left out); without them the stations
+  are placed from `stla`, `stlo` (and `stdp`) with `proj`.
+- `t`: the times of the samples [s]; the traces are resampled to them (Kaiser-windowed sinc, low-pass filtered when `t` is
+  coarser; zero outside the records). `nothing`: the times of the files, which must then all be the same.
+- `reftime`: a `DateTime` for time 0; the times of every file are shifted by its own reference time. `nothing`: the times
+  in the files (`b`, `delta`).
+- `unit`: of the data in SI units (`1e-9`: nm/s, as written by [`write_sac`](@ref)).
+- `xazimuth`: the true azimuth [°] of the model's x axis (90: east); default 90, or with `proj` the azimuth of UTM grid east
+  at every station.
+
+The displacements of the result are `NaN` and it has no stress or strain. No instrument response or filter is applied.
+"""
+function read_seismograms(files; stations=nothing, components=(:x, :y, :z), t=nothing, unit=1e-9, reftime=nothing,
+                          proj=nothing, xazimuth=nothing)
+    components in ((:x, :y, :z), (:x, :z), (:y,)) || error("read_seismograms: components must be (:x, :y, :z), (:x, :z) or (:y,)")
+    paths = files isa AbstractString ? (isdir(files) ? filter(f -> lowercase(splitext(f)[2]) == ".sac", readdir(files; join=true)) : [files]) :
+            collect(files)
+    traces, skipped = [], String[]
+    for file in paths
+        tf, v, h = read_sac(file)
+        h.idep in (nothing, 5, 7) || continue
+        o = sac_orientation(h)
+        o === nothing && (push!(skipped, file); continue)
+        h.kstnm === nothing && error("read_seismograms: $file has no station name (kstnm)")
+        if reftime !== nothing
+            h.reftime === nothing && error("read_seismograms: $file has no reference time")
+            tf = tf .+ Dates.value(h.reftime - reftime) / 1000
+        end
+        push!(traces, (; name=h.kstnm, t=tf, v, az=o[1], inc=o[2], h))
+    end
+    isempty(skipped) || @warn "read_seismograms: $(length(skipped)) file(s) without orientation (cmpaz, cmpinc, or a channel name ending in Z, N or E) left out: $(join(basename.(skipped), ", "))"
+    sts = if stations !== nothing
+        collect(Station, stations)
+    else
+        proj === nothing && error("read_seismograms: give the stations, or proj to place them from stla and stlo")
+        map(unique(tr.name for tr in traces)) do name
+            h = first(tr.h for tr in traces if tr.name == name)
+            (h.stla === nothing || h.stlo === nothing) && error("read_seismograms: station $name has no stla, stlo")
+            depth = h.stdp === nothing ? 0.0 : h.stdp / 1e3
+            Station(name, Float64(h.stlo), Float64(h.stla), -depth, proj; surface=depth == 0)
+        end
+    end
+    traces = [tr for tr in traces if any(s -> s.name == tr.name, sts)]
+    isempty(traces) && error("read_seismograms: no velocity traces of the stations")
+    tq = if t === nothing
+        t1 = first(traces).t
+        all(tr -> length(tr.t) == length(t1) && isapprox(tr.t, t1; atol=1e-6 * max(step(t1), 1e-12)), traces) ||
+            error("read_seismograms: the files have different times; give t to resample them")
+        collect(Float64, t1)
+    else
+        collect(Float64, t)
+    end
+    v = zeros(length(tq), length(components), length(sts))
+    axis = (x=1, y=2, z=3)
+    for (n, st) in enumerate(sts)
+        trs = [tr for tr in traces if tr.name == st.name]
+        isempty(trs) && error("read_seismograms: no traces of station $(st.name)")
+        xaz = xazimuth !== nothing ? xazimuth : proj === nothing ? 90.0 : 90.0 + convergence(st.x, st.y, proj)
+        D = zeros(length(trs), length(components))                  # the model components of every trace
+        for (k, tr) in enumerate(trs)
+            a = tr.az - (xaz - 90)                                     # (azimuth from the model's y axis)
+            d = (sind(tr.inc) * sind(a), sind(tr.inc) * cosd(a), cosd(tr.inc))
+            D[k, :] .= [d[axis[c]] for c in components]
+        end
+        LinearAlgebra.rank(D; rtol=1e-6) == length(components) ||
+            error("read_seismograms: the traces of station $(st.name) do not span the components $components")
+        S = reduce(hcat, (t === nothing ? Float64.(tr.v) : sinc_resample(tr.t, tr.v, tq) for tr in trs))
+        v[:, :, n] .= unit .* (S * transpose(LinearAlgebra.pinv(D)))
+    end
+    nt, ns = length(tq), length(sts)
+    return Seismograms(tq, v, fill(NaN, size(v)), zeros(nt, 0, ns), zeros(nt, 0, ns), sts, components, (), nothing)
+end
+
+"The orientation (cmpaz, cmpinc) [°] of a trace from its header, or from the last letter of its channel name; or `nothing`."
+function sac_orientation(h)
+    h.cmpaz !== nothing && h.cmpinc !== nothing && return (Float64(h.cmpaz), Float64(h.cmpinc))
+    c = h.kcmpnm === nothing ? ' ' : uppercase(last(h.kcmpnm))
+    return c == 'Z' ? (0.0, 0.0) : c == 'N' ? (0.0, 90.0) : c == 'E' ? (90.0, 90.0) : nothing
+end
+
+"""
+The samples `y` at the times `ts` (evenly spaced) resampled to the times `tq` with the Kaiser-windowed sinc, stretched to
+the coarser of both sample intervals (low-pass); zero outside the record.
+"""
+function sinc_resample(ts, y, tq)
+    n = length(ts)
+    Δ = n > 1 ? (ts[end] - ts[1]) / (n - 1) : 1.0
+    s = length(tq) > 1 ? max(1.0, (tq[end] - tq[1]) / (length(tq) - 1) / Δ) : 1.0
+    return map(tq) do τ
+        ts[1] <= τ <= ts[end] || return 0.0
+        u = (τ - ts[1]) / Δ
+        lo, hi = max(0, ceil(Int, u - SINC_R * s)), min(n - 1, floor(Int, u + SINC_R * s))
+        sum((y[k+1] * kaiser_sinc((u - k) / s) for k in lo:hi); init=0.0) / s
     end
 end
 

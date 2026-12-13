@@ -57,6 +57,8 @@ grid_spacing
 ```@docs
 write_sac
 read_sac
+read_seismograms
+ray_parameter
 write_su
 read_su
 ReciprocalGreen

@@ -10,7 +10,7 @@ model  = read_lhm("layers.dat", x, y, z)       # or a layered model (lhm; read_l
 model  = read_grd("grd.lst", x, y, z, proj)    # or layer boundaries from GMT grids (grd), placed with a GMG ProjectionPoint
 result = simulate(model; dt, nt, sources=source, stations)
 write_sac(result, "out/wav"; title="swpc", source, quantities=(:v, :u, :stress, :strain))   # swpc.psv.<station>.Vx.sac, …
-t, v, header = read_sac("old_run/wav/swpc.psv.ST01.Vz.sac")   # e.g. to compare with an earlier OpenSWPC run
+t, v, header = read_sac("old_run/wav/swpc.psv.ST01.Vz.sac")   # e.g. to compare with an earlier OpenSWPC run (whole header)
 ```
 
 Compared with the Fortran code:
@@ -40,7 +40,7 @@ How OpenSWPC's options map to SeismicWavePC.jl:
 | random media (`gen_rmed3d`, `gen_rmed2d`, `*_rmed` models) | `perturb(model, random_medium(x, y, z; spectrum, a, epsilon, kappa))`; `read_random_medium(file)` for existing files |
 | `vcut`, `munk_profile`, `earth_flattening` | keywords of `read_lhm`, `read_lgm`, `read_grd`; `flatten_earth(model)` for any model, `flatten_depth` for sources |
 | seismograms (`sw_wav_v`, `_u`, `_stress`, `_strain`) | always recorded: `result.v` [m/s], `result.u` [m], `result.stress` [Pa], `result.strain` |
-| SAC files in `odir/wav` | `write_sac(result, dir; quantities)`: same file names and units (nm/s, nm, Pa), z positive up |
+| SAC files in `odir/wav` | `write_sac(result, dir; quantities)`: same file names and units (nm/s, nm, Pa), z positive up; the logical headers (`leven`, …) at their SAC words; options for receiver functions (see [Output](output.md)) |
 | snapshots (netCDF, `xy_v_sw`, `fs_ps_sw`, …) | `snapshots=Snapshots(xy, xz, yz, fs, ob; quantities=(:v, :u, :ps))`: same files (needs `using NCDatasets`); or a ParaView movie, or your own plots (`callback`) |
 | x north, y east, z down | x east, y north, z up (as in GMG) |
 | density in g/cm³ | kg/m³ (`density_unit=:g_cm3` for g/cm³) |

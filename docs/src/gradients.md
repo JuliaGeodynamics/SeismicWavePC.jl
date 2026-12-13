@@ -3,6 +3,7 @@
 ```julia
 using SeismicWavePC, GeophysicalModelGenerator
 observed = simulate(true_model; dt, nt, sources=source, stations)      # or recorded data, as Seismograms
+# observed = read_seismograms("data/"; stations, t=simulated_times)    # e.g. from SAC files
 J, grad, sgrad = misfit_gradient(start_model, observed; dt, nt, sources=source)
 grad.fields.vs                                                          # ∂J/∂vs on the grid of the model (per km/s)
 sgrad[1].M, sgrad[1].t0                                                 # ∂J/∂(moment tensor), ∂J/∂(origin time)
