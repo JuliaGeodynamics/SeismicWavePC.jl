@@ -8,16 +8,6 @@ function model_dx(model)
     return (x[end] - x[1]) / (length(x) - 1)
 end
 
-"The height [km] of the surface of `model` at (x, y): the highest node (cell) with vp > 0 in the nearest column."
-function surface_height(model::CartData, x, y)
-    i, j = argmin(abs.(model.x.val[:, 1, 1] .- x)), argmin(abs.(model.y.val[1, :, 1] .- y))
-    zc, vp = view(model.z.val, i, j, :), view(model.fields.vp, i, j, :)
-    k = findall(>(0), vp)
-    isempty(k) && error("derivatives: no rock or water below the station at ($x, $y)")
-    return maximum(zc[k])
-end
-surface_height(::DistributedModel, x, y) = error("derivatives = true: stations at the surface need a CartData model (its surface height)")
-
 function simulate_derivatives(model, dh; wave, kwargs...)
     stations = collect(Station, get(kwargs, :stations, Station[]))
     isempty(stations) && error("derivatives = true needs stations")
@@ -26,8 +16,12 @@ function simulate_derivatives(model, dh; wave, kwargs...)
     # per station and axis: the points of the difference (0: the station; else the index of an auxiliary station) and weights
     central, onesided = (1, -8, 8, -1) ./ 12h, (25, -48, 36, -16, 3) ./ 12h          # (at -2h, -h, h, 2h; at 0, -h, …, -4h)
     aux = Station[]
-    plan = map(stations) do st
-        z0 = st.surface ? surface_height(model, st.x, st.y) : st.z
+    top = surface_heights(model, stations; na=get(kwargs, :na, 20), periodic=get(kwargs, :periodic, false))
+    bad = [st.name for (st, z) in zip(stations, top) if st.surface && z === nothing]
+    isempty(bad) || error("derivatives = true: no surface in the model at the station(s) $(join(bad, ", ")) (a column of air, or outside)")
+    plan = map(eachindex(stations)) do n
+        st = stations[n]
+        z0 = something(top[n], st.z)
         add(dx, dy, dz) = (push!(aux, Station("$(st.name)#$(length(aux))", st.x + dx, st.y + dy, z0 + dz;
                                                surface=st.surface && dz == 0)); length(aux))
         line(e) = (Tuple(add((k .* h .* e)...) for k in (-2, -1, 1, 2)), central)

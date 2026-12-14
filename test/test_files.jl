@@ -210,12 +210,12 @@ end
     γ = SeismicWavePC.convergence(F[1].x, F[1].y, projS)
     @test γ < 0 && isapprox(γ, atand(tand(179.8 - 177) * sind(-20.3)); rtol=0.01)
     wS = TeleseismicWave(:p; angle=20.0, box=(-50.0, 50.0, -50.0, 50.0, -30.0), backazimuth=80.0, trise=1.0)
-    write_sac(sac_test_seismograms((:x, :y, :z), F), dir; title="fiji", source=wS, proj=projS, gcarc=30.0, rotate=:zrt)
+    @test_logs (:warn, r"left undefined") write_sac(sac_test_seismograms((:x, :y, :z), F), dir; title="fiji", source=wS, proj=projS, gcarc=30.0, rotate=:zrt)
     _, _, h = sac_trace(dir, "fiji.3d.F.Vr.sac")
     @test isapprox(h.stlo, 179.8; atol=1e-4) && isapprox(h.stla, -20.3; atol=1e-4) && h.baz ≈ 80 + γ && -180 <= h.evlo < -150
     @test SeismicWavePC.sphere_azimuth(h.stla, h.stlo, h.evla, h.evlo) ≈ h.baz atol = 1e-3
     @test acosd(sind(h.stla) * sind(h.evla) + cosd(h.stla) * cosd(h.evla) * cosd(h.evlo - h.stlo)) ≈ 30 atol = 1e-3
-    @test h.stel == 0 && h.stdp == 0                                              # (a surface station at z = 0)
+    @test h.stel === nothing && h.stdp == 0                                       # (a surface station, no model: no elevation)
     aniso = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, (; epsilon=fill(0.1, 7, 7, 5))))
     @test_throws ErrorException ray_parameter(w, aniso)
 end
@@ -233,6 +233,7 @@ end
     write_sac(r, dir; source=w, model=hs, rotate=:zrt, gcarc=40.0, channels="BH")
     _, R, h = sac_trace(dir, "swpc.psv.S.BHR.sac")
     _, Zc, _ = sac_trace(dir, "swpc.psv.S.BHZ.sac")
+    @test h.stel ≈ -50 && h.stdp == 0                                # (the top solid cell: its centre at z = -0.05 km)
     @test h.baz == 270 && h.cmpaz == 90 && h.user0 ≈ sind(30) / α && h.user1 == 30 && h.kuser0 == "P" && h.gcarc == 40
     @test maximum(abs, R) / maximum(abs, Zc) ≈ tan(2asin(β * sind(30) / α)) rtol = 1e-2
     @test R[argmax(abs.(R))] > 0                                     # radial: away from the source
@@ -241,6 +242,130 @@ end
     write_sac(rsh, dir; source=wsh, model=hs, rotate=:zrt)
     _, T, h = sac_trace(dir, "swpc.sh.S.Vt.sac")
     @test T[argmax(abs.(T))] < 0 && h.user0 ≈ sind(20) / β && h.kuser0 == "SH"   # (SH: 90° counterclockwise, T: clockwise)
+end
+
+@testset "SAC elevation of surface stations" begin
+    S = SeismicWavePC
+    elevation(r, name; kw...) = (dir = mktempdir(); write_sac(r, dir; kw...); h = sac_trace(dir, "swpc.$(length(r.components) == 3 ? "3d" : "psv").$name.Vz.sac")[3]; (h.stel, h.stdp))
+    twin(s, h) = Station(s.name * "b", s.x, s.y, h)              # a buried station at the height of a surface station
+    # grid of cells with air: the surface steps down from z = -0.05 (x > 1) to -0.25 km (x ≤ 1); the station sits at the
+    # centre of the top solid cell of the solver's column (nodes at multiples of 0.05 km). x = 1.6 lies in the side
+    # absorbing layer (na = 20 cells), which continues the column at x = 0.975 (low): with na = 5 it is high.
+    m = test_model(:p3d)
+    st = [Station("hi", 1.6, 0.3, 0.0; surface=true), Station("lo", -1.0, -0.4, 7.0; surface=true), Station("b", 0.5, 0.0, -0.8),
+          Station("mid", 0.5, 0.1, 0.0; surface=true)]
+    r = sac_test_seismograms((:x, :y, :z), st)
+    @test all(isapprox.(elevation(r, "hi"; model=m), (-250, 0); atol=1e-3)) && all(isapprox.(elevation(r, "lo"; model=m), (-250, 0); atol=1e-3))
+    @test all(isapprox.(elevation(r, "hi"; model=m, na=5), (-50, 0); atol=1e-3))
+    @test all(elevation(r, "b"; model=m) .≈ (0, 800))                                         # (buried: as before)
+    st1 = (@test_logs (:warn, r"surface \(hi, lo, mid\) is left undefined") elevation(r, "hi"))
+    @test st1 == (nothing, 0)                                                                  # (no model: undefined, not 0)
+    @test (@test_logs elevation(r, "hi"; headers=(; stel=123.0))) == (123, 0)                  # (given by hand: no warning)
+    dm = DistributedModel(m.x.val[:, 1, 1], m.y.val[1, :, 1], m.z.val[1, 1, :]; attenuation=false) do ix, iy
+        (; rho=m.fields.rho[ix, iy, :], vp=m.fields.vp[ix, iy, :], vs=m.fields.vs[ix, iy, :])
+    end
+    hs = S.surface_heights(dm, st)
+    @test hs == S.surface_heights(m, st) && hs[1] ≈ -0.25 && hs[2] ≈ -0.25 && hs[3] === nothing && hs[4] ≈ -0.25
+    # a flat model without air: the top cell (z = 0), as before
+    flat = CartData(xyz_grid(-2:0.1:2, -2:0.1:2, -2:0.1:0)..., (; vp=fill(5.0, 41, 41, 21), vs=fill(3.0, 41, 41, 21)))
+    @test elevation(r, "mid"; model=flat) == (0, 0)
+    # 3D: the solver records the surface stations where buried stations at their heights record (the same cell); one at a
+    # cell face at the step (x = 1.0: the solver's cell_index decides, here by rounding the one west of it; thinner absorbing
+    # layers, to reach it)
+    s3 = [Station("F", 1.0, 0.1, 0.0; surface=true), Station("L", -0.8, -0.3, 0.0; surface=true)]
+    h3 = S.surface_heights(m, s3; na=10)
+    @test any(≈(h3[1]), (-0.05, -0.25)) && h3[2] ≈ -0.25
+    r3 = simulate(m; dt=DT, nt=300, na=10, sources=test_source(), stations=[s3; twin.(s3, h3)], verbose=false)
+    @test r3.v[:, :, 1:2] == r3.v[:, :, 3:4] && all(n -> maximum(abs, r3.v[:, :, n]) > 0, 1:2)
+    # 2D, with a cave (air at -0.5 to -0.4 km below x = -2): the solver takes the lowest air above material (its kfs)
+    m2 = test_model(:psv; step=true)
+    X2, Z2 = m2.x.val, m2.z.val
+    void = (abs.(X2 .+ 2) .< 0.06) .& (-0.53 .< Z2 .< -0.37)
+    m2 = CartData(X2, m2.y.val, Z2, merge(m2.fields, (; vp=ifelse.(void, 0.0, m2.fields.vp), vs=ifelse.(void, 0.0, m2.fields.vs))))
+    s2 = [Station("S", 2.0, 0.0, 0.0; surface=true), Station("L", -1.0, 0.0, 0.0; surface=true), Station("F", 1.0, 0.0, 0.0; surface=true),
+          Station("C", -2.0, 0.0, 0.0; surface=true)]
+    h2 = S.surface_heights(m2, s2)
+    @test h2 ≈ [-0.05, -0.25, -0.05, -0.55]
+    rs = simulate(m2; dt=DT, nt=400, sources=test_source(), stations=[s2; twin.(s2, h2)], verbose=false)
+    @test rs.v[:, :, 1:4] == rs.v[:, :, 5:8] && all(n -> maximum(abs, rs.v[:, :, n]) > 0, 1:4)
+    # derivatives = true at the step and in the cave column: the same with a DistributedModel
+    dm2 = DistributedModel(m2.x.val[:, 1, 1], [0.0], m2.z.val[1, 1, :]) do ix, iy
+        map(A -> A[ix, iy, :], m2.fields)
+    end
+    kw = (; dt=DT, nt=250, sources=test_source(), stations=s2[3:4], verbose=false, derivatives=true)
+    d1, d2 = simulate(m2; kw...), simulate(dm2; kw...)
+    @test d1.div == d2.div && all(n -> maximum(abs, d1.div[:, n]) > 0, 1:2)
+    # a column of air only: no surface, stel undefined (with a warning)
+    vpa, vsa = copy(m2.fields.vp), copy(m2.fields.vs)
+    vpa[50, 1, :] .= 0; vsa[50, 1, :] .= 0
+    air = CartData(X2, m2.y.val, Z2, merge(m2.fields, (; vp=vpa, vs=vsa)))
+    ra = sac_test_seismograms((:x, :z), [Station("A", X2[50, 1, 1], 0.0, 0.0; surface=true)])
+    @test (@test_logs (:warn, r"no surface in the model") elevation(ra, "A"; model=air)) == (nothing, 0)
+    # a point source with the model; the Seismic Unix receiver elevation (gelev, cm); a reciprocal Green's function
+    r2 = sac_test_seismograms((:x, :z), s2)
+    @test all(isapprox.(elevation(r2, "C"; model=m2, source=ForceSource(0.0, 0.0, -1.0)), (-550, 0); atol=1e-3))
+    file = first(write_su(r2, mktempdir(); model=m2))
+    gelev = [ltoh(reinterpret(Int32, read(file)[(n-1)*(240+400)+41:(n-1)*(240+400)+44])[1]) for n in 1:4]
+    @test gelev == round.(Int32, 1e5 .* h2)
+    @test_logs (:warn, r"gelev is their z") write_su(r2, mktempdir())
+    g = reciprocal_green(m2, (0.0, 0.0, -1.0), [Station("p", -1.0, 0.0, 0.0; surface=true), Station("q", 1.5, 0.0, -1.0)]; dt=DT, nt=20,
+                         verbose=false)
+    hg = [read_sac(f)[3] for f in write_sac(g, mktempdir(); model=m2)[[1, end]]]
+    @test hg[1].stel ≈ -250 && hg[1].stdp == 0 && hg[2].stel == 0 && hg[2].stdp ≈ 1000
+    # curvilinear grids: the top row of nodes where the solver records: with its 6-point Lagrange weights on the collocated
+    # SBP grid, linearly on the staggered one (exact); also the topography to 0.01 m
+    topo2(x) = 1.2 * exp(-x^2 / 12)
+    c2 = curvilinear_test_model(2)
+    sc = [Station("a", 3.1, 0.0, 0.0; surface=true), Station("e", -6.37, 0.0, 5.0; surface=true), Station("d", -2.0, 0.0, -7.0)]
+    rc = sac_test_seismograms((:x, :z), sc)
+    for s in sc[1:2]
+        stel, stdp = elevation(rc, s.name; model=c2)
+        @test isapprox(stel, 1e3 * topo2(s.x); atol=0.01) && stdp == 0
+    end
+    @test all(elevation(rc, "d"; model=c2) .≈ (0, 7000))
+    rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
+    hc = S.surface_heights(c2, sc[1:2])
+    src2 = curvilinear_test_source(2)
+    rcol = simulate(c2; tmax=1.5, sources=src2, stations=[sc[1:2]; twin.(sc[1:2], hc)], verbose=false, T=Float64)
+    @test all(n -> rel(rcol.v[:, :, n+2], rcol.v[:, :, n]) < 1e-6, 1:2)
+    moho(x) = -4.0 + 0.6 * sin(2π * x / 10)
+    ms = curvilinear_mesh(range(-10, 10, length=81), [topo2, moho]; dz=0.25, bottom=-14, sbp=:staggered)
+    low = ms.z.val .< moho.(ms.x.val)
+    ms = addfield(ms, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2)))
+    hst = S.surface_heights(ms, sc[1:2])
+    rst = simulate(ms; grid=:curvilinear, sbp=:staggered, tmax=1.5, sources=src2, stations=[sc[1:2]; twin.(sc[1:2], hst)], verbose=false, T=Float64)
+    @test rst.v[:, :, 1:2] == rst.v[:, :, 3:4] && all(n -> maximum(abs, rst.v[:, :, n]) > 0, 1:2)
+    topo3(x, y) = exp(-(x^2 + (y - 1)^2) / 18)
+    c3 = curvilinear_test_model(3)
+    s3c = [Station("a", 3.0, 2.0, 0.0; surface=true), Station("f", -1.3, 4.4, 0.0; surface=true), Station("g", 0.25, 1.25, 0.0; surface=true)]
+    @test S.surface_heights(c3, s3c) ≈ [topo3(s.x, s.y) for s in s3c] atol = 1e-5
+    # a curvilinear DistributedModel: the same heights; with a TeleseismicWave also its ray parameter
+    dmc = DistributedModel(c2.x.val[:, 1, 1], [0.0], size(c2.z.val, 3); attenuation=false) do ix, iy
+        CartData(c2.x.val[ix, iy, :], c2.y.val[ix, iy, :], c2.z.val[ix, iy, :], map(A -> A[ix, iy, :], c2.fields))
+    end
+    @test S.surface_heights(dmc, sc) == S.surface_heights(c2, sc)
+    w = TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=1.0, trise=2.0)
+    dir = mktempdir()
+    write_sac(rc, dir; source=w, model=dmc)
+    h = sac_trace(dir, "swpc.psv.a.Vz.sac")[3]
+    @test h.stel ≈ 1e3 * hc[1] && h.user0 ≈ ray_parameter(w, c2) ≈ sind(20) / 6.5
+    # an anisotropic half-space: the ray parameter given by hand, stel still from the model
+    av = addfield(c2, (; epsilon=fill(0.1, size(c2.z.val))))
+    @test_throws "anisotropic" write_sac(rc, mktempdir(); source=w, model=av)
+    write_sac(rc, dir; source=w, model=av, headers=(; user0=0.05), title="an")
+    h = sac_trace(dir, "an.psv.a.Vz.sac")[3]
+    @test h.user0 ≈ 0.05 && h.stel ≈ 1e3 * hc[1]
+    # read back: a surface station keeps its elevation, as z; without a model at z = 0
+    proj = ProjectionPoint(Lon=36.0, Lat=40.0)
+    for (kw, z) in (((; model=c2), topo2(3.1)), ((;), 0.0))
+        dir = mktempdir()
+        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            write_sac(rc, dir; proj, kw...)
+        end
+        obs = read_seismograms(dir; proj, components=(:x, :z))
+        a = obs.stations[findfirst(s -> s.name == "a", obs.stations)]
+        @test a.surface && isapprox(a.z, z; atol=2e-3)
+    end
 end
 
 @testset "read_seismograms" begin

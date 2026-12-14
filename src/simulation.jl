@@ -6,7 +6,8 @@
 
 Receiver at model coordinates `x, y, z` [km] (z up, as in the `CartData`), or at a geographic location that is projected
 with the same `ProjectionPoint` that was used to create the model (see `GeophysicalModelGenerator.convert2CartData`).
-With `surface=true` the station is placed in the first solid cell below the free surface of its column and `z` is ignored.
+With `surface=true` the station is placed in the first solid cell below the free surface of its column (on a curvilinear
+grid: on the surface) and `z` is ignored; [`write_sac`](@ref) takes its elevation from the `model`.
 In 2D models `y` is ignored.
 """
 struct Station
