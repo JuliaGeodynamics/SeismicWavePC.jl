@@ -55,14 +55,17 @@ Write the seismograms as SAC files, one per station and component, as OpenSWPC d
 - `:strain`: `Exx`, …, `Exy`
 with the units of OpenSWPC. Unlike OpenSWPC, `x` points east (`cmpaz = 90`), `y` north and `z` up, also for the stress and
 strain components. The station name is `kstnm` (cut to 8 characters, with a warning; an error if two names become equal), its
-height `stel - stdp = 1000 z` [m]: `stel` = 1000 z, `stdp = 0` for a surface station, `stel = 0` (the model's z = 0),
-`stdp` = -1000 z for others. Returns the file names.
+height `stel - stdp` [m]: for a station with `surface = true`, `stdp = 0` and `stel` the height of the surface where the
+solver records it, from the `model` (undefined without it, with a warning: the solvers ignore the `z` of such stations); for
+others `stel = 0` (the model's z = 0) and `stdp` = -1000 z. Returns the file names.
 
 - `source`: a `MomentTensorSource` or `ForceSource` adds its depth (`evdp` [km]), `dist` [km], `gcarc` (`dist`/111.195 km),
   `az`, `baz` (in 2D in the x-z plane of the model), origin time `o` and the moment tensor (`user0`–`user5`: xx, yy, zz, yz, xz, xy [N m]) or force (`user0`–`user2`
   [N]). A [`TeleseismicWave`](@ref) adds `baz`, the angle of incidence `user1` [°] and the wave (`kuser0` = `P`, `SV`, `SH`);
   with the `model` of the simulation also the ray parameter `user0` [s/km] (see [`ray_parameter`](@ref)), with `gcarc` [°]
   the epicentral distance (`gcarc`, `dist`, `evdp = 0`: only a label, the wave is a plane wave).
+- `model`: the model of the simulation (`CartData` or `DistributedModel`): the elevation `stel` of the surface stations (and
+  the ray parameter of a `TeleseismicWave`).
 - `rotate = :zrt`: velocities and displacements as radial (`R`, away from the source), transverse (`T`) and vertical (`Z`)
   components (`Vr`, `Vt`, `Vz`), with ObsPy's convention: `T` is `R` turned 90° clockwise (seen from above), `cmpaz` of R
   is `baz + 180`, of T `baz + 270`. In 2D: R and Z (P-SV) or T (SH). Needs a `source`.
@@ -81,20 +84,20 @@ function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quanti
     rotate in (:none, :zrt) || error("write_sac: rotate must be :none or :zrt, got :$rotate")
     rotate === :zrt && source === nothing && error("write_sac: rotate = :zrt needs the source (for the backazimuth)")
     channels === nothing || Tuple(quantities) in ((:v,), (:u,)) || error("write_sac: with channels, quantities must be (:v,) or (:u,)")
-    (gcarc === nothing && model === nothing) || source isa TeleseismicWave ||
-        error("write_sac: gcarc and model are for a TeleseismicWave source")
+    gcarc === nothing || source isa TeleseismicWave || error("write_sac: gcarc is for a TeleseismicWave source")
     dt = length(r.t) > 1 ? r.t[2] - r.t[1] : 1.0
     abs(1e6dt - round(1e6dt)) > 1e-3 && @warn "write_sac: the sample interval $dt s is not a whole number of µs (SAC stores it in single precision)"
-    p = model === nothing ? nothing : ray_parameter(source, model)
+    p = model === nothing || !(source isa TeleseismicWave) ? nothing : ray_parameter(source, model)
     is2d = length(r.components) < 3
     check_sac_station_names(r.stations)
+    elevation = sac_elevations(r.stations, model)
     mkpath(dir)
     files = String[]
     for (n, st) in enumerate(r.stations)
         geo = station_geography(st, proj)
         src, bazm = sac_source(source, st, is2d, proj, geo, gcarc, p)
         rotate === :zrt && bazm === nothing && error("write_sac: station $(st.name) is at the epicentre: no radial direction")
-        stah = (; kstnm=st.name, kevnm=title, sac_elevation(st)..., reftime, Base.structdiff(geo, (; γ=0))...)
+        stah = (; kstnm=st.name, kevnm=title, elevation[n]..., reftime, Base.structdiff(geo, (; γ=0))...)
         for q in quantities
             unit, idep = q === :v ? (1.0e9, 7) : q === :u ? (1.0e9, 6) : (1.0, 5)
             for (comp, y, cmpaz, cmpinc) in sac_traces(r, q, n, rotate, bazm, geo.γ)
@@ -133,11 +136,19 @@ function sac_traces(r, q, n, rotate, bazm, γ)
 end
 
 """
-The station elevation headers: `stel` [m], the elevation of the surface, and `stdp` [m], the depth of the station below it,
-with `stel - stdp = 1000 z`. A surface station: `stel = 1000 z`, `stdp = 0`; a buried one: `stel = 0` (the model's z = 0),
-`stdp = -1000 z`.
+The station elevation headers of the `stations`: `stel` [m], the elevation of the surface, and `stdp` [m], the depth of the
+station below it, with `stel - stdp` the height of the station. A surface station: `stel` the height of the surface of
+the `model` where the solver records it, `stdp = 0`; without a model `stel` is undefined (with a warning), as the solvers
+ignore its `z`. A buried one: `stel = 0` (the model's z = 0), `stdp = -1000 z`.
 """
-sac_elevation(st) = st.surface ? (; stel=1.0e3 * st.z, stdp=0.0) : (; stel=0.0, stdp=-1.0e3 * st.z)
+function sac_elevations(stations, model)
+    surface = [st.name for st in stations if st.surface]
+    model === nothing && !isempty(surface) &&
+        @warn "write_sac: without the `model`, the elevation `stel` of the station(s) at the surface ($(join(first(surface, 5), ", "))$(length(surface) > 5 ? ", …" : "")) is left undefined: give the model of the simulation"
+    top = model === nothing ? fill(nothing, length(stations)) : surface_heights(model, stations)
+    return [st.surface ? (; stel=top[n] === nothing ? nothing : 1.0e3 * top[n], stdp=0.0) : (; stel=0.0, stdp=-1.0e3 * st.z)
+            for (n, st) in enumerate(stations)]
+end
 
 "SAC station names (`kstnm`) have 8 characters: stop when longer names become equal, warn when they are cut."
 function check_sac_station_names(stations)

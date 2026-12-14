@@ -9,7 +9,7 @@ model  = read_lhm("layers.dat", x, y, z)       # or a layered model (lhm; read_l
                                                # options vcut, munk (sea water) and earth_flattening, as in OpenSWPC
 model  = read_grd("grd.lst", x, y, z, proj)    # or layer boundaries from GMT grids (grd), placed with a GMG ProjectionPoint
 result = simulate(model; dt, nt, sources=source, stations)
-write_sac(result, "out/wav"; title="swpc", source, quantities=(:v, :u, :stress, :strain))   # swpc.psv.<station>.Vx.sac, …
+write_sac(result, "out/wav"; title="swpc", source, model, quantities=(:v, :u, :stress, :strain))   # swpc.psv.<station>.Vx.sac, …
 t, v, header = read_sac("old_run/wav/swpc.psv.ST01.Vz.sac")   # e.g. to compare with an earlier OpenSWPC run (whole header)
 ```
 

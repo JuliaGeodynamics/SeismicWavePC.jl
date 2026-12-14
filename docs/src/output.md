@@ -13,7 +13,7 @@ add what they need:
 | keyword | effect |
 |---|---|
 | `source` | `evdp` [km], `dist` [km], `gcarc`, `az`, `baz`, `o`, the moment tensor or force (`user0`, …) of a point source; `baz`, the angle of incidence (`user1` [°]) and the wave (`kuser0`) of a [`TeleseismicWave`](@ref) |
-| `model` | with a `TeleseismicWave`: its ray parameter `user0` [s/km] (from the half-space of the model, [`ray_parameter`](@ref)) |
+| `model` | the model of the simulation: the elevation `stel` of the stations at the surface; with a `TeleseismicWave` also its ray parameter `user0` [s/km] (from the half-space of the model, [`ray_parameter`](@ref)) |
 | `gcarc` | with a `TeleseismicWave`: the epicentral distance [°] (`gcarc`, `dist`, `evdp = 0`); a label, the wave is a plane wave |
 | `rotate = :zrt` | radial, transverse and vertical components (`Vr`, `Vt`, `Vz`) instead of x, y, z; 2D: R and Z (P-SV) or T (SH) |
 | `channels = "BH"` | the component names `BHE`, `BHN`, `BHZ` (or `BHR`, `BHT`, `BHZ`) |
@@ -29,7 +29,10 @@ about 2° at the edge of a UTM zone). `evdp` is in km (as SAC and OpenSWPC; ObsP
 `gcarc`, every station gets its own event at `gcarc` along its backazimuth (on a sphere), so that great-circle codes find
 the same backazimuth everywhere (ObsPy's ellipsoidal `gps2dist_azimuth` differs by up to about 0.2°). In 2D, `dist`, `az` and
 `baz` of a point source are those in the x-z plane of the model (as the rotation). `stel - stdp` is the height of the
-station (1000 z [m]); SAC station names have 8 characters. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
+station [m]: a buried station has `stel = 0` and `stdp = -1000 z`; a station with `surface = true` has `stdp = 0` and `stel`
+the height of the surface where the solver records it (on a grid of cells the centre of the top solid cell of its column,
+on a curvilinear grid the topography), which needs the `model`: without it `stel` is left undefined (with a warning), as
+the solvers ignore the `z` of surface stations. SAC station names have 8 characters. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
 (harmless). [`read_sac`](@ref) reads SAC files of either byte order with their whole header, and
 [`read_seismograms`](@ref) reads a set of them (recorded data, files of `write_sac` or of OpenSWPC) as `Seismograms` in
 the model components, from any orientation (E, N, Z; R, T, Z; …), resampled to the times of a simulation: the observed

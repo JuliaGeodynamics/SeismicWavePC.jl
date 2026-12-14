@@ -98,6 +98,44 @@ is_curvilinear(m::DistributedModel) = m.nzc > 0
 Base.size(m::DistributedModel) = (length(m.x), length(m.y), is_curvilinear(m) ? m.nzc : length(m.z))
 model_axes(m::DistributedModel) = (; x=m.x, y=m.y, z=m.z)
 
+"""
+The heights [km] of the free surface of `model` at the `stations` with `surface = true` (`nothing` at the others): where the
+solvers record them. Grid of cells: the centre of the cell that the solver takes in the column of the station, the first
+one with `vp > 0` below the lowest air cell (vp = 0), or the top cell if there is no air. Curvilinear grid: the top row of
+nodes, interpolated linearly between the columns around the station.
+"""
+function surface_heights(model::Union{CartData,DistributedModel}, stations)
+    ax = model_axes(model)
+    curvilinear = is_curvilinear(model)
+    return map(stations) do st
+        st.surface || return nothing
+        if curvilinear
+            (ix, wx), (iy, wy) = linear_weights(ax.x, st.x), linear_weights(ax.y, st.y)
+            Z = first(model_columns(model, ix, iy, 3))
+            return sum(wx[a] * wy[b] * Z[a, b, end] for a in eachindex(wx), b in eachindex(wy))
+        end
+        z, vp = column_vp(model, argmin(abs.(ax.x .- st.x)), argmin(abs.(ax.y .- st.y)))
+        top = sortperm(z; rev=true)                                  # (top first)
+        z, vp = z[top], vp[top]
+        k = findlast(k -> vp[k] == 0 && vp[k+1] > 0, 1:length(vp)-1)   # (as the solver's kfs: the lowest air above material)
+        k === nothing && vp[1] == 0 && error("station $(st.name): no rock or water in its column")
+        return z[k === nothing ? 1 : k + 1]
+    end
+end
+"The two nodes of the sorted axis `v` around `c` and their weights of linear interpolation (one node of a 2D model's y)."
+function linear_weights(v, c)
+    length(v) == 1 && return 1:1, (1.0,)
+    i = clamp(searchsortedlast(v, c), 1, length(v) - 1)
+    t = clamp((c - v[i]) / (v[i+1] - v[i]), 0, 1)
+    return i:i+1, (1 - t, t)
+end
+"Heights [km] and vp of the column (i, j) of a model on a grid of cells."
+column_vp(m::CartData, i, j) = (m.z.val[i, j, :], m.fields.vp[i, j, :])
+function column_vp(m::DistributedModel, i, j)
+    b = m.f(i:i, j:j)
+    return m.z, vec((b isa CartData ? b.fields : b).vp)
+end
+
 function Base.show(io::IO, m::DistributedModel)
     print(io, "DistributedModel of ", join(size(m), "×"), is_curvilinear(m) ? " nodes (curvilinear)" : " cells", m.attenuation ? "" : ", no attenuation", m.anisotropy ? ", VTI" : "")
 end
