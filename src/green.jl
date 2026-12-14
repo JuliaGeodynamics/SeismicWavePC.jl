@@ -69,15 +69,15 @@ function seismogram(g::ReciprocalGreen, n::Integer, s::ForceSource)
 end
 
 """
-    write_sac(green::ReciprocalGreen, dir="."; title="swpc", station="RCV", model=nothing)
+    write_sac(green::ReciprocalGreen, dir="."; title="swpc", station="RCV", model=nothing, na=20, periodic=false)
 
 Write the Green's functions as SAC files with OpenSWPC's names and units:
 `dir/<title>__<point>__<station>__<component>__<m>__.sac` (`m` = `mxx`, …, `fx_`, …) in nm/s (nm for the forces); the
 point number is its index in `points`. The elevation headers `stel`, `stdp` of the points are those of
-[`write_sac`](@ref)`(::Seismograms, …)`: points with `surface = true` need the `model` for `stel`. Returns the file names.
+[`write_sac`](@ref)`(::Seismograms, …)`: points with `surface = true` need the `model` (and `na`, `periodic` of the simulation if not the defaults) for `stel`. Returns the file names.
 """
-function write_sac(g::ReciprocalGreen, dir="."; title="swpc", station="RCV", model=nothing)
-    elevation = sac_elevations(g.points, model)
+function write_sac(g::ReciprocalGreen, dir="."; title="swpc", station="RCV", model=nothing, na=20, periodic=false)
+    elevation = sac_elevations(g.points, model; na, periodic)
     mkpath(dir)
     files = String[]
     for (n, p) in enumerate(g.points), (m, c) in enumerate(g.components)

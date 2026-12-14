@@ -45,7 +45,7 @@ sac_width(m) = m == 2 ? 16 : 8                     # (characters of the string h
 
 """
     write_sac(result::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,), rotate=:none, channels=nothing,
-              proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, headers=(;))
+              proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, na=20, periodic=false, headers=(;))
 
 Write the seismograms as SAC files, one per station and component, as OpenSWPC does:
 `dir/<title>.<solver>.<station>.<component>.sac` with solver `psv`, `sh` or `3d`. `quantities` are any of
@@ -64,8 +64,10 @@ others `stel = 0` (the model's z = 0) and `stdp` = -1000 z. Returns the file nam
   [N]). A [`TeleseismicWave`](@ref) adds `baz`, the angle of incidence `user1` [°] and the wave (`kuser0` = `P`, `SV`, `SH`);
   with the `model` of the simulation also the ray parameter `user0` [s/km] (see [`ray_parameter`](@ref)), with `gcarc` [°]
   the epicentral distance (`gcarc`, `dist`, `evdp = 0`: only a label, the wave is a plane wave).
-- `model`: the model of the simulation (`CartData` or `DistributedModel`): the elevation `stel` of the surface stations (and
-  the ray parameter of a `TeleseismicWave`).
+- `model`: the model of the simulation (`CartData` or `DistributedModel`): the elevation `stel` of the surface stations (where
+  the solver records them, `SeismicWavePC.surface_heights`; with `na`, `periodic` as given to `simulate` if not the defaults),
+  and the ray parameter of a `TeleseismicWave` (unless `headers` has `user0`). Where the model has no surface at a station
+  (a column of air), `stel` is undefined, with a warning.
 - `rotate = :zrt`: velocities and displacements as radial (`R`, away from the source), transverse (`T`) and vertical (`Z`)
   components (`Vr`, `Vt`, `Vz`), with ObsPy's convention: `T` is `R` turned 90° clockwise (seen from above), `cmpaz` of R
   is `baz + 180`, of T `baz + 270`. In 2D: R and Z (P-SV) or T (SH). Needs a `source`.
@@ -78,7 +80,7 @@ others `stel = 0` (the model's z = 0) and `stdp` = -1000 z. Returns the file nam
 - `headers`: further headers for all files, applied last, e.g. `(; knetwk="XX", a=12.3)`.
 """
 function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,), rotate=:none, channels=nothing,
-                   proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, headers=(;))
+                   proj=nothing, reftime=nothing, gcarc=nothing, model=nothing, na=20, periodic=false, headers=(;))
     solver = r.components == (:x, :z) ? "psv" : r.components == (:y,) ? "sh" : "3d"
     all(in((:v, :u, :stress, :strain)), quantities) || error("quantities must be :v, :u, :stress or :strain, got $quantities")
     rotate in (:none, :zrt) || error("write_sac: rotate must be :none or :zrt, got :$rotate")
@@ -87,10 +89,11 @@ function write_sac(r::Seismograms, dir="."; title="swpc", source=nothing, quanti
     gcarc === nothing || source isa TeleseismicWave || error("write_sac: gcarc is for a TeleseismicWave source")
     dt = length(r.t) > 1 ? r.t[2] - r.t[1] : 1.0
     abs(1e6dt - round(1e6dt)) > 1e-3 && @warn "write_sac: the sample interval $dt s is not a whole number of µs (SAC stores it in single precision)"
-    p = model === nothing || !(source isa TeleseismicWave) ? nothing : ray_parameter(source, model)
+    # (the ray parameter: not when given in the headers)
+    p = model === nothing || !(source isa TeleseismicWave) || haskey(headers, :user0) ? nothing : ray_parameter(source, model)
     is2d = length(r.components) < 3
     check_sac_station_names(r.stations)
-    elevation = sac_elevations(r.stations, model)
+    elevation = sac_elevations(r.stations, model; warn=!haskey(headers, :stel), na, periodic)
     mkpath(dir)
     files = String[]
     for (n, st) in enumerate(r.stations)
@@ -141,13 +144,16 @@ station below it, with `stel - stdp` the height of the station. A surface statio
 the `model` where the solver records it, `stdp = 0`; without a model `stel` is undefined (with a warning), as the solvers
 ignore its `z`. A buried one: `stel = 0` (the model's z = 0), `stdp = -1000 z`.
 """
-function sac_elevations(stations, model)
-    surface = [st.name for st in stations if st.surface]
-    model === nothing && !isempty(surface) &&
-        @warn "write_sac: without the `model`, the elevation `stel` of the station(s) at the surface ($(join(first(surface, 5), ", "))$(length(surface) > 5 ? ", …" : "")) is left undefined: give the model of the simulation"
-    top = model === nothing ? fill(nothing, length(stations)) : surface_heights(model, stations)
-    return [st.surface ? (; stel=top[n] === nothing ? nothing : 1.0e3 * top[n], stdp=0.0) : (; stel=0.0, stdp=-1.0e3 * st.z)
-            for (n, st) in enumerate(stations)]
+function sac_elevations(stations, model; warn=true, na=20, periodic=false)
+    top = model === nothing ? fill(nothing, length(stations)) : surface_heights(model, stations; na, periodic)
+    unknown = [st.name for (st, h) in zip(stations, top) if st.surface && h === nothing]
+    if warn && !isempty(unknown)
+        list = join(first(unknown, 5), ", ") * (length(unknown) > 5 ? ", …" : "")
+        @warn model === nothing ? "write_sac: without the `model`, the elevation `stel` of the station(s) at the surface ($list) is left undefined: give the model of the simulation" :
+                                  "write_sac: the station(s) $list have no surface in the model (a column of air, or outside): their elevation `stel` is left undefined"
+    end
+    return [st.surface ? (; stel=h === nothing ? nothing : 1.0e3 * h, stdp=0.0) : (; stel=0.0, stdp=-1.0e3 * st.z)
+            for (st, h) in zip(stations, top)]
 end
 
 "SAC station names (`kstnm`) have 8 characters: stop when longer names become equal, warn when they are cut."
@@ -207,21 +213,20 @@ end
 sac_source(s, args...) = error("write_sac: no SAC headers for a source of type $(typeof(s)); give one MomentTensorSource, ForceSource or TeleseismicWave")
 
 """
-    p = ray_parameter(wave::TeleseismicWave, model::CartData)
+    p = ray_parameter(wave::TeleseismicWave, model)
 
 The ray parameter (horizontal slowness) [s/km] of a teleseismic plane wave: `sin(angle) / v` with `v` the P (`:p`) or S
 (`:sv`, `:sh`) velocity at the bottom of the model below the corner of its box (the half-space of the layered background,
-as in the simulation). Isotropic half-spaces only.
+as in the simulation). Isotropic half-spaces only. `model`: a `CartData` or `DistributedModel`.
 """
-function ray_parameter(w::TeleseismicWave, model::CartData)
-    X, Y, Z = model.x.val, model.y.val, model.z.val
+function ray_parameter(w::TeleseismicWave, model::Union{CartData,DistributedModel})
+    ax = model_axes(model)
     x0, y0 = w.box[1], length(w.box) == 5 ? w.box[3] : 0.0
-    I = argmin(@. (X - x0)^2 + (Y - y0)^2)
-    i, j = I[1], I[2]
-    k = argmin(view(Z, i, j, :))
-    any(f -> haskey(model.fields, f) && model.fields[f][i, j, k] != 0, (:epsilon, :delta, :gamma)) &&
+    c = column_fields(model, argmin(abs.(ax.x .- x0)), argmin(abs.(ax.y .- y0)))
+    k = argmin(c.z)
+    any(f -> haskey(c, f) && c[f][k] != 0, (:epsilon, :delta, :gamma)) &&
         error("ray_parameter: the half-space is anisotropic; give the ray parameter yourself, e.g. write_sac(...; headers = (; user0 = p)) [s/km]")
-    return sind(w.angle) / model.fields[w.wave === :p ? :vp : :vs][i, j, k]
+    return sind(w.angle) / c[w.wave === :p ? :vp : :vs][k]
 end
 
 # ------------------------------------------------------------------ geography (spherical Earth)
@@ -511,16 +516,19 @@ end
 # ------------------------------------------------------------------ Seismic Unix (SU)
 
 """
-    write_su(result, dir="."; title="swpc", source=nothing, quantities=(:v,))
+    write_su(result, dir="."; title="swpc", source=nothing, quantities=(:v,), model=nothing, na=20, periodic=false)
 
 Write the seismograms of [`Seismograms`](@ref) `result` as Seismic Unix (SU) files (as SOFI): one file per quantity and
 component with one trace per station, `dir/title.solver.<quantity><component>.su` (e.g. `swpc.psv.vx.su`). `quantities`:
 `:v`, `:u` (m/s, m), `:stress` (Pa), `:strain`, `:p` (pressure: minus the mean normal stress, Pa), `:div` and `:curl` (of the
 velocity, 1/s: needs `simulate(...; derivatives = true)`). Trace headers: station and (with `source`) source positions in m
-(scaler -100: cm), receiver and source elevation, offset, sample interval (µs) and delay (ms). Samples: 32-bit floats,
+(scaler -100: cm), receiver and source elevation, offset, sample interval (µs) and delay (ms). The receiver elevation `gelev`
+of a station with `surface = true` is the height of the surface of the `model` where the solver records it (as `stel` of
+[`write_sac`](@ref)); without the model (or a column of air) it is the station's `z`, with a warning (SU has no undefined
+value). Samples: 32-bit floats,
 little endian (as Seismic Unix on x86 and ARM). Returns the file names.
 """
-function write_su(r::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,))
+function write_su(r::Seismograms, dir="."; title="swpc", source=nothing, quantities=(:v,), model=nothing, na=20, periodic=false)
     solver = r.components == (:x, :z) ? "psv" : r.components == (:y,) ? "sh" : "3d"
     all(in((:v, :u, :stress, :strain, :p, :div, :curl)), quantities) ||
         error("quantities must be :v, :u, :stress, :strain, :p, :div or :curl, got $quantities")
@@ -528,6 +536,10 @@ function write_su(r::Seismograms, dir="."; title="swpc", source=nothing, quantit
     dtus = round(Int, 1e6dt)
     abs(dtus - 1e6dt) > 1e-3 * 1e6dt && @warn "write_su: the sample interval $dt s is rounded to $dtus µs (SU headers)"
     (dtus <= typemax(UInt16) && length(r.t) <= typemax(UInt16)) || error("write_su: SU allows at most 65535 samples and a sample interval of 65.535 ms")
+    top = model === nothing ? fill(nothing, length(r.stations)) : surface_heights(model, r.stations; na, periodic)
+    unknown = [st.name for (st, h) in zip(r.stations, top) if st.surface && h === nothing]
+    isempty(unknown) || @warn "write_su: no surface height for the station(s) at the surface $(join(first(unknown, 5), ", "))$(length(unknown) > 5 ? ", …" : "") ($(model === nothing ? "no `model`" : "no surface in the model")): their gelev is their z"
+    gelev = [something(h, st.z) for (st, h) in zip(r.stations, top)]
     mkpath(dir)
     files = String[]
     for q in quantities
@@ -549,7 +561,7 @@ function write_su(r::Seismograms, dir="."; title="swpc", source=nothing, quantit
             file = joinpath(dir, "$title.$solver.$name.su")
             open(file, "w") do io
                 for (n, st) in enumerate(r.stations)
-                    write(io, su_header(n, st, source, length(r.t), dtus, r.t[1]))
+                    write(io, su_header(n, st, gelev[n], source, length(r.t), dtus, r.t[1]))
                     write(io, htol.(Float32.(data[:, n])))
                 end
             end
@@ -559,7 +571,7 @@ function write_su(r::Seismograms, dir="."; title="swpc", source=nothing, quantit
     return files
 end
 
-function su_header(n, st, source, ns, dtus, t0)
+function su_header(n, st, gelev, source, ns, dtus, t0)
     h = zeros(UInt8, 240)
     i32!(o, v) = (h[o+1:o+4] .= reinterpret(UInt8, [htol(Int32(v))]))
     i16!(o, v) = (h[o+1:o+2] .= reinterpret(UInt8, [htol(Int16(v))]))
@@ -567,7 +579,7 @@ function su_header(n, st, source, ns, dtus, t0)
     cm(x) = round(Int32, 1e5x)                              # [km] -> [cm] (scaler -100)
     i32!(0, n); i32!(4, n); i32!(12, n)                     # tracl, tracr, tracf
     i16!(28, 1)                                             # trid: seismic data
-    i32!(40, cm(st.z)); i16!(68, -100); i16!(70, -100)      # gelev; scalel, scalco
+    i32!(40, cm(gelev)); i16!(68, -100); i16!(70, -100)      # gelev; scalel, scalco
     i32!(80, cm(st.x)); i32!(84, cm(st.y))                  # gx, gy
     if source !== nothing
         i32!(36, round(Int32, 1e3hypot(st.x - source.x, st.y - source.y)))    # offset [m]

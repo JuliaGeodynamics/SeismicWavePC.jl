@@ -16,7 +16,9 @@ function simulate_derivatives(model, dh; wave, kwargs...)
     # per station and axis: the points of the difference (0: the station; else the index of an auxiliary station) and weights
     central, onesided = (1, -8, 8, -1) ./ 12h, (25, -48, 36, -16, 3) ./ 12h          # (at -2h, -h, h, 2h; at 0, -h, …, -4h)
     aux = Station[]
-    top = surface_heights(model, stations)
+    top = surface_heights(model, stations; na=get(kwargs, :na, 20), periodic=get(kwargs, :periodic, false))
+    bad = [st.name for (st, z) in zip(stations, top) if st.surface && z === nothing]
+    isempty(bad) || error("derivatives = true: no surface in the model at the station(s) $(join(bad, ", ")) (a column of air, or outside)")
     plan = map(eachindex(stations)) do n
         st = stations[n]
         z0 = something(top[n], st.z)

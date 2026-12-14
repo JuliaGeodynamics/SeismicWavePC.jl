@@ -30,9 +30,11 @@ about 2° at the edge of a UTM zone). `evdp` is in km (as SAC and OpenSWPC; ObsP
 the same backazimuth everywhere (ObsPy's ellipsoidal `gps2dist_azimuth` differs by up to about 0.2°). In 2D, `dist`, `az` and
 `baz` of a point source are those in the x-z plane of the model (as the rotation). `stel - stdp` is the height of the
 station [m]: a buried station has `stel = 0` and `stdp = -1000 z`; a station with `surface = true` has `stdp = 0` and `stel`
-the height of the surface where the solver records it (on a grid of cells the centre of the top solid cell of its column,
-on a curvilinear grid the topography), which needs the `model`: without it `stel` is left undefined (with a warning), as
-the solvers ignore the `z` of surface stations. SAC station names have 8 characters. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
+the height of the surface where the solver records it, which needs the `model` (and `na`, `periodic` if the simulation did
+not use the defaults): on a grid of cells the centre of the solid cell below the free surface of the station's column (as
+the solver: the side absorbing layers continue the column next to them), on a curvilinear grid the topography (exact for
+both SBP operators). Without the model, or where the model has no surface (a column of air), `stel` is left undefined
+(with a warning), as the solvers ignore the `z` of surface stations. SAC station names have 8 characters. SAC stores the sample interval in single precision: for `dt = 0.004` s ObsPy warns that it rounds it
 (harmless). [`read_sac`](@ref) reads SAC files of either byte order with their whole header, and
 [`read_seismograms`](@ref) reads a set of them (recorded data, files of `write_sac` or of OpenSWPC) as `Seismograms` in
 the model components, from any orientation (E, N, Z; R, T, Z; …), resampled to the times of a simulation: the observed
@@ -66,7 +68,7 @@ tr.stats.sac.baz, tr.stats.sac.gcarc, tr.stats.sac.user0      # backazimuth, dis
 
 **Seismic Unix.** [`write_su`](@ref)`(result, dir; quantities)` writes SU files as SOFI does: one file per quantity and
 component (`swpc.psv.vx.su`, …), one trace per station, with the station (and source) positions, offset, sample interval
-and delay in the trace headers. Quantities: `:v`, `:u`, `:stress`, `:strain`, `:p` (pressure, minus the mean normal
+and delay in the trace headers (the receiver elevation of surface stations from the `model`, as `stel` of SAC files). Quantities: `:v`, `:u`, `:stress`, `:strain`, `:p` (pressure, minus the mean normal
 stress) and `:div`, `:curl`. [`read_su`](@ref) reads SU files (of either byte order), e.g. a recorded source wavelet:
 `su = read_su("wavelet.su"); stf = SampledSTF(su.t, su.data[:, 1])`.
 

@@ -99,27 +99,57 @@ Base.size(m::DistributedModel) = (length(m.x), length(m.y), is_curvilinear(m) ? 
 model_axes(m::DistributedModel) = (; x=m.x, y=m.y, z=m.z)
 
 """
-The heights [km] of the free surface of `model` at the `stations` with `surface = true` (`nothing` at the others): where the
-solvers record them. Grid of cells: the centre of the cell that the solver takes in the column of the station, the first
-one with `vp > 0` below the lowest air cell (vp = 0), or the top cell if there is no air. Curvilinear grid: the top row of
-nodes, interpolated linearly between the columns around the station.
+    surface_heights(model, stations; na=20, periodic=false)
+
+The heights [km] of the free surface of `model` (`CartData` or `DistributedModel`) at the `stations` with `surface = true`
+(`nothing` at the others, and where it is not defined): where the solvers record them.
+
+- Grid of cells: the centre of the cell where the solver puts the station, with its own functions: the column of the cell
+  that contains the station (its side absorbing layers, `na` cells, continue the column next to them; `periodic` as in
+  [`simulate`](@ref)), and in it the first cell below the lowest air cell (vp = 0) above material, or the top cell if there
+  is no air (also the bottom absorbing layer continues the cell above it). A column of air only, or a station outside the
+  model: `nothing`.
+- Curvilinear grid (a deformed mesh, or columns that are not equally spaced: the nodes of the SBP grid): the top row of nodes, interpolated as the solver does: with its 6-point Lagrange weights when the
+  columns are the nodes of the collocated SBP grid (`sbp = :collocated`), linearly otherwise (`sbp = :staggered`, uniform
+  columns). Outside the columns: `nothing`.
 """
-function surface_heights(model::Union{CartData,DistributedModel}, stations)
+function surface_heights(model::Union{CartData,DistributedModel}, stations; na=20, periodic=false)
     ax = model_axes(model)
-    curvilinear = is_curvilinear(model)
+    regular(v) = length(v) == 1 || all(≈(v[2] - v[1]), diff(v))
+    # (a flat curvilinear mesh, on the nodes of the SBP grid, is not regular: grid = :curvilinear)
+    (is_curvilinear(model) || !(regular(ax.x) && regular(ax.y))) && return curvilinear_surface_heights(model, stations)
+    N = size(model)[2] == 1 ? 2 : 3
+    g = Grid(ax, Val(N))
+    per = periodic isa Bool ? ntuple(_ -> periodic, Val(N - 1)) : ntuple(a -> Bool(periodic[a]), Val(N - 1))
+    nz = g.n[N]
     return map(stations) do st
         st.surface || return nothing
-        if curvilinear
-            (ix, wx), (iy, wy) = linear_weights(ax.x, st.x), linear_weights(ax.y, st.y)
-            Z = first(model_columns(model, ix, iy, 3))
-            return sum(wx[a] * wy[b] * Z[a, b, end] for a in eachindex(wx), b in eachindex(wy))
-        end
-        z, vp = column_vp(model, argmin(abs.(ax.x .- st.x)), argmin(abs.(ax.y .- st.y)))
-        top = sortperm(z; rev=true)                                  # (top first)
-        z, vp = z[top], vp[top]
-        k = findlast(k -> vp[k] == 0 && vp[k+1] > 0, 1:length(vp)-1)   # (as the solver's kfs: the lowest air above material)
-        k === nothing && vp[1] == 0 && error("station $(st.name): no rock or water in its column")
-        return z[k === nothing ? 1 : k + 1]
+        c = Base.front(cell_position(g, st.x, st.y, 0.0)) .- H            # (the solver's cell; its depth is not used)
+        all(1 .<= c .<= Base.front(g.n)) || return nothing
+        c = ntuple(a -> per[a] ? c[a] : clamp(c[a], na + 1, g.n[a] - na), Val(N - 1))   # (as setup_medium)
+        vp = reverse(column_fields(model, c[1], N == 3 ? c[2] : 1).vp)  # (top first: the cells of the grid in depth)
+        vp = [vp[min(k, nz - na)] for k in 1:nz]                         # (the bottom absorbing layer)
+        all(iszero, vp) && return nothing
+        kfs = something(findlast(k -> vp[k] == 0 && vp[k+1] > 0, 1:nz-1), 0)   # (as the solver's kfs: vacuum above material)
+        return -g.zc[kfs+1+H]
+    end
+end
+function curvilinear_surface_heights(model, stations)
+    ax = model_axes(model)
+    function weights(v, c)
+        (length(v) == 1 || v[1] - 1e-9 * abs(v[end] - v[1]) <= c <= v[end] + 1e-9 * abs(v[end] - v[1])) || return nothing
+        length(v) >= SBP_NMIN && maximum(abs, sbp_grid(v[1], v[end], length(v))[1] .- v) < 1e-6 * (v[end] - v[1]) ||
+            return linear_weights(v, c)
+        i0, w = lagrange_weights(v, c)
+        return i0:i0+length(w)-1, w
+    end
+    return map(stations) do st
+        st.surface || return nothing
+        wx, wy = weights(ax.x, st.x), weights(ax.y, st.y)
+        (wx === nothing || wy === nothing) && return nothing
+        (ix, ax_w), (iy, ay_w) = wx, wy
+        Z = first(model_columns(model, ix, iy, 3))
+        return sum(ax_w[a] * ay_w[b] * Z[a, b, end] for a in eachindex(ax_w), b in eachindex(ay_w))
     end
 end
 "The two nodes of the sorted axis `v` around `c` and their weights of linear interpolation (one node of a 2D model's y)."
@@ -129,11 +159,20 @@ function linear_weights(v, c)
     t = clamp((c - v[i]) / (v[i+1] - v[i]), 0, 1)
     return i:i+1, (1 - t, t)
 end
-"Heights [km] and vp of the column (i, j) of a model on a grid of cells."
-column_vp(m::CartData, i, j) = (m.z.val[i, j, :], m.fields.vp[i, j, :])
-function column_vp(m::DistributedModel, i, j)
+"""
+The column (i, j) of a model: its heights `z` [km] (increasing as in the model) and fields as vectors. A curvilinear
+`DistributedModel` gives the heights of its nodes, one on a grid of cells those of its cells.
+"""
+function column_fields(m::CartData, i, j)
+    return (; z=m.z.val[i, j, :], (k => A[i, j, :] for (k, A) in pairs(m.fields) if A isa AbstractArray{<:Real,3})...)
+end
+function column_fields(m::DistributedModel, i, j)
+    if is_curvilinear(m)
+        Z, f = model_columns(m, i:i, j:j, 3)
+        return merge((; z=vec(Z)), map(vec, f))
+    end
     b = m.f(i:i, j:j)
-    return m.z, vec((b isa CartData ? b.fields : b).vp)
+    return (; z=m.z, (k => vec(A) for (k, A) in pairs(b isa CartData ? b.fields : b) if A isa AbstractArray{<:Real})...)
 end
 
 function Base.show(io::IO, m::DistributedModel)
