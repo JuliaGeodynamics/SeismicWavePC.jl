@@ -367,8 +367,14 @@ cij_names(v) = Tuple(Symbol(:c, minmax(v[a], v[b])...) for b in eachindex(v) for
 const CIJ = cij_names(1:6)
 const CIJ_PSV = cij_names((1, 3, 5))        # for e = (exx, ezz, γxz)
 const CIJ_SH = cij_names((6, 4))            # for e = (γxy, γyz)
-"Does the NamedTuple of fields hold any of the 21 constants?"
-has_cij(fields) = any(k -> haskey(fields, k), CIJ)
+"Does the NamedTuple of fields hold any of the 21 constants? (Error on any other name `c` + two digits: a misspelt constant.)"
+function has_cij(fields)
+    odd = filter(k -> occursin(r"^c[0-9][0-9]$", String(k)) && !(k in CIJ), collect(keys(fields)))
+    lower = filter(k -> occursin(r"^c[1-6][1-6]$", String(k)), odd)
+    isempty(lower) || error("give the upper triangle of the elastic tensor (c11, c12, …, c66), not $(join(lower, ", "))")
+    isempty(odd) || error("$(join(odd, ", ")): not a constant of the elastic tensor (c11, c12, …, c66: Voigt indices 1 to 6)")
+    return any(k -> haskey(fields, k), CIJ)
+end
 "Does the coefficient set hold a general tensor (`cij`)? (`Val`: a compile-time constant)"
 @generated isgeneral(::NamedTuple{K}) where {K} = :cij in K ? :(Val(true)) : :(Val(false))
 "The Voigt indices (a, b) of the name `cab`."
@@ -413,8 +419,6 @@ pipelines of the solvers: P-SV, 3D vp = √(c33/ρ), vs = √(c55/ρ), epsilon =
 vp = √(c66/ρ), vs = √(c44/ρ), gamma = (c66 - c44)/2c44 (the impedance terms then take √(c11/ρ) and √(c66/ρ) exactly).
 """
 function cij_columns(f, Zw, names, density_unit, aniso)
-    lower = filter(k -> occursin(r"^c[1-6][1-6]$", String(k)) && cij_pair(k)[1] > cij_pair(k)[2], collect(keys(f)))
-    isempty(lower) || error("give the upper triangle of the elastic tensor (c11, c12, …, c66), not $(join(lower, ", "))")
     has_cij(f) || return f, nothing
     any(k -> haskey(f, k), (:epsilon, :delta, :gamma, :tilt, :azimuth)) &&
         error("c11 … c66 (a general elastic tensor) cannot be combined with epsilon, delta, gamma, tilt or azimuth")

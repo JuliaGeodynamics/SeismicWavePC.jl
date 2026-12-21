@@ -249,6 +249,7 @@ end
     @test_throws "cannot be combined with epsilon" simulate(with2((; gamma=0.1 .* o2)); ek...)
     @test_throws "replace vp and vs" simulate(with2((; vp=iso2.vp)); ek...)
     @test_throws "upper triangle" simulate(with2((; c31=o2)); ek...)
+    @test_throws "c77: not a constant" simulate(with2((; c77=o2)); ek...)
     @test_throws "no Qp, Qs" simulate(with2((; Qp=100 .* o2)); ek...)
     @test_throws "symmetry plane" simulate(with2((; c16=o2)); ek...)
     @test_throws "symmetry plane" simulate(with2((; c16=o2)); ek..., sbp=:staggered)
