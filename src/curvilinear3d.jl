@@ -320,7 +320,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     isempty(kwargs) || error("simulate on a curvilinear grid: not (yet) supported: $(join(keys(kwargs), ", "))")
     sbp in (:collocated, :staggered) || error("curvilinear grids: sbp = :collocated or :staggered, got :$sbp")
     if sbp === :staggered
-        return simulate_ssbp(model; dims=3, nproc, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
+        return simulate_ssbp(model; dims=3, wave, nproc, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
                                density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump, driver, mpml_ratio)
     end
     absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||

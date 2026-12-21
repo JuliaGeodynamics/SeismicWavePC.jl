@@ -33,10 +33,12 @@ end
 
 # ------------------------------------------------------------------ kernels (one point (i, j, k) of the node range nx × ny × nz)
 
+"The nodes (nx, ny, nz) of the fields `F` (from the arrays of the elastic and the acoustic layout)."
+@inline ss3_nodes(F) = (size(F.Gx, 1), size(F.Gy, 2), size(F.Gx, 3))
 "∂η vx on the y-edges (`Gx`), ∂η vy on the x-edges (`Gy`), ∂η vz in the cells (`Gz`)."
 @inline Base.@propagate_inbounds function ssbp3_grad!(F, i, j, k)
     (; Vx, Vy, Vz, Gx, Gy, Gz) = F
-    nx, ny, nz = size(F.Sxy, 1), size(F.Sxy, 2), size(F.Sxz, 3)
+    nx, ny, nz = ss3_nodes(F)
     j < ny && (Gx[i, j, k] = ss_dvc(q -> @inbounds(Vx[i, j, q]), k, nz))
     i < nx && (Gy[i, j, k] = ss_dvc(q -> @inbounds(Vy[i, j, q]), k, nz))
     i < nx && j < ny && k < nz && (Gz[i, j, k] = Vz[i, j, k+1] - Vz[i, j, k])
@@ -257,6 +259,60 @@ end
              ss_dcvT(b -> @inbounds(Qz[i, j, b]), k, nz, T))
 end
 
+# Acoustic (wave = :acoustic): the 3D layout with μ = 0, the pressure P in the cells (σxx = σyy = σzz = -P), no shear
+# stresses; Ṗ = -K (exx + eyy + ezz), M v̇ = 𝔅ₙᵀ W P (as 2D, curvilinear_staggered.jl).
+"The pressure update P -= dt K (exx + eyy + ezz) in the cell (i, j, k) (after `ssbp3_grad!`)."
+@inline Base.@propagate_inbounds function ssac3_pressure!(F, G, dt, i, j, k)
+    exx, eyy, ezz = ss3_normal_strain(F, G, i, j, k)
+    F.P[i, j, k] -= G.K[i, j, k] * (exx + eyy + ezz) * dt
+    return nothing
+end
+"The loads of the W-weighted pressure on Gx (`Qx`, y-edges) and Gy (`Qy`, x-edges): as `ssbp3_q!` with σxx = σyy = -P."
+@inline Base.@propagate_inbounds function ssac3_q!(F, G, i, j, k)
+    (; P, Qx, Qy) = F
+    nx, ny, nz = ss3_nodes(F)
+    T = eltype(Qx)
+    ks = max(k - 1, 1):min(k, nz - 1)
+    if j < ny
+        s = zero(T)
+        for b in ks, a in max(i - 1, 1):min(i, nx - 1)
+            s += G.BxWc[a, j, b] * P[a, j, b]
+        end
+        Qx[i, j, k] = s / 4
+    end
+    if i < nx
+        s = zero(T)
+        for b in ks, a in max(j - 1, 1):min(j, ny - 1)
+            s += G.ByWc[i, a, b] * P[i, a, b]
+        end
+        Qy[i, j, k] = s / 4
+    end
+    return nothing
+end
+"The momentum update M v̇ = 𝔅ₙᵀ W P with the impedance damping implicit (as `ssbp3_momentum!`)."
+@inline Base.@propagate_inbounds function ssac3_momentum!(F, G, dt, damp, i, j, k)
+    (; Vx, Vy, Vz, P, Qx, Qy) = F
+    nx, ny, nz = ss3_nodes(F)
+    T = eltype(Vx)
+    I = CartesianIndex(i, j, k)
+    if j < ny && k < nz
+        r = ss_dcvT(a -> @inbounds(G.AxWc[a, j, k] * P[a, j, k]), i, nx, T) + ss_dvcT(q -> @inbounds(Qx[i, j, q]), k, nz, T)
+        d = damp ? G.ax[I] * dt / 2 : zero(T)
+        Vx[I] = ((1 - d) * Vx[I] + dt * G.iMx[I] * r) / (1 + d)
+    end
+    if i < nx && k < nz
+        r = ss_dcvT(a -> @inbounds(G.AyWc[i, a, k] * P[i, a, k]), j, ny, T) + ss_dvcT(q -> @inbounds(Qy[i, j, q]), k, nz, T)
+        d = damp ? G.ay[I] * dt / 2 : zero(T)
+        Vy[I] = ((1 - d) * Vy[I] + dt * G.iMy[I] * r) / (1 + d)
+    end
+    if i < nx && j < ny
+        r = ss_dcvT(q -> @inbounds(G.CWc[i, j, q] * P[i, j, q]), k, nz, T)
+        d = damp ? G.az[I] * dt / 2 : zero(T)
+        Vz[I] = ((1 - d) * Vz[I] + dt * G.iMz[I] * r) / (1 + d)
+    end
+    return nothing
+end
+
 # ------------------------------------------------------------------ the operators
 
 """
@@ -474,7 +530,8 @@ The staggered SBP 2/1 discretisation of a 3D curvilinear model (`simulate_ssbp`)
 (`ss_part`; the updates on its own nodes).
 """
 function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
-                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
+                         density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false,
+                         acoustic=false) where {FT}
     ss_absorber_check(absorber)
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
@@ -560,6 +617,9 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
         ss_impedance3d((a, v, I, f) -> (getfield(Imp, a)[I...] += f(getfield(Spd, v)(I...)); nothing), part, gx, gy, Zm, WVx, WVy, WVz)
     end
     iMx, iMy, iMz = 1 ./ (mat(1, tvx) .* WVx), 1 ./ (mat(1, tvy) .* WVy), 1 ./ (mat(1, tvz) .* WVz)
+    # (acoustic, `wave = :acoustic`: the model has vs = 0; the coefficients of the pressure and the velocities only)
+    acoustic && return ssbp3_acoustic((; nx, ny, nz, gxg, gyg, gx, gy, Zm, Zw, rows, ts, part, mat, dims, Jc, Bxc, Byc, Cc, xξc, yψc,
+                                         ax, ay, az, iMx, iMy, iMz, WVx, WVy, WVz, nodemed, dev, loc, absorber), backend, FT)
     wxc, wzc, s13c, mu55c, mu66c, tpc, tsc = mat(4, tc), mat(5, tc), mat(6, tc), mat(7, tc), mat(8, tc), mat(9, tc), mat(10, tc)
     Grec = (; lam=loc(wzc .^ 2 .- 2mu55c), mu=loc(mu55c))
     Axc, Ayc, Axv, Ayv = 1 ./ xξc, 1 ./ yψc, 1 ./ xξv, 1 ./ yψv
@@ -624,6 +684,43 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     return merge(layout, (; nx, ny, nz, gx, gy, Zm, Zw, rows, attenuation, tti, ts, F, G, nd, Grec, vel, str, ckfields, momentum!, ranges, pmlmem,
                           host=(; absorber, DN, UP, mat, dual, Jc, WVx, WVy, WVz, Wx, Wy, Wz, sz, rows, below, nodes, moduli, part, gx, gy, Zm, rng, dims),
                           stress!, iMx, iMy, iMz, Jc, Wx, Wy, Wz, divrot, nodemed, dev, loc, z), ss_layout(part))
+end
+
+"The acoustic operators of `ssbp3_operators` from its setup `S` (the layout of `ssbp_acoustic_operators` in 3D)."
+function ssbp3_acoustic(S, backend, ::Type{FT}) where {FT}
+    (; nx, ny, nz, Jc, Bxc, Byc, Cc, xξc, yψc, iMx, iMy, iMz, part, dims, loc) = S
+    tc, tx, ty, tvx, tvy, tvz = (true, true, true), (true, false, false), (false, true, false), (false, true, true), (true, false, true), (true, true, false)
+    K = S.mat(5, tc) .^ 2                                    # (λ = wz² of the cells, as the elastic kernels)
+    Axc, Ayc = 1 ./ xξc, 1 ./ yψc
+    z(s...) = KernelAbstractions.zeros(backend, FT, s...)
+    Gp = (; Axc=loc(Axc), Ayc=loc(Ayc), Bxc=loc(Bxc), Byc=loc(Byc), Cc=loc(Cc), K=loc(K))
+    Gq = (; BxWc=loc(Bxc .* Jc), ByWc=loc(Byc .* Jc))
+    Gm = (; AxWc=loc(Axc .* Jc), AyWc=loc(reshape(Ayc, 1, :) .* Jc), CWc=loc(Cc .* Jc), iMx=loc(iMx), iMy=loc(iMy), iMz=loc(iMz),
+          ax=loc(S.ax), ay=loc(S.ay), az=loc(S.az))
+    dc = dims(tc)
+    F = (; Vx=z(dims(tvx)...), Vy=z(dims(tvy)...), Vz=z(dims(tvz)...), P=z(dc...), Gx=z(dims(ty)...), Gy=z(dims(tx)...), Gz=z(dc...),
+         Qx=z(dims(ty)...), Qy=z(dims(tx)...))
+    vel, str = (F.Vx, F.Vy, F.Vz), (F.P,)
+    nd = (nx, ny, nz)
+    G = (; Gq, Gm, Gp)
+    ownR = part.own
+    momentum!(dtT, damp, sp=nothing) = ssac3_momentum_on!(backend, F, G, dtT, damp, nd, ownR)
+    stress!(vc, dtT, sp=nothing) = ssac3_stress_on!(backend, F, G, dtT, nd, ownR)
+    return merge((; N=3, gax=(S.gxg, S.gyg), velk=(tvx, tvy, tvz), strk=(tc,), fcol=(1, 2, 3), iM=(iMx, iMy, iMz), mcol=((1, 2, 3),),
+                  iW=(1 ./ Jc,), grec=(loc(K),), greck=(tc,), rec_strain=ss_strain_ac, vnames=(:x, :y, :z), snames=(:p,), ksponge=nothing,
+                  nx, ny, nz, gx=S.gx, gy=S.gy, Zm=S.Zm, Zw=S.Zw, rows=S.rows, attenuation=false, tti=false, ts=S.ts, F, G, nd, vel, str,
+                  ckfields=(:Vx, :Vy, :Vz, :P), momentum!, stress!, iMx, iMy, iMz, Jc, divrot=nothing, nodemed=S.nodemed, dev=S.dev, loc, z,
+                  host=(; absorber=S.absorber, Jc, WVx=S.WVx, WVy=S.WVy, WVz=S.WVz, part)), ss_layout(part))
+end
+"Acoustic: v += dt M⁻¹ 𝔅ₙᵀ W P (`damp`: with the impedance terms)."
+function ssac3_momentum_on!(backend, F, G, dtT, damp, nd, R)
+    ssbp_launch!(backend, ssac3_q!, (F, G.Gq), nd, R, false)
+    ssbp_launch!(backend, ssac3_momentum!, (F, G.Gm, dtT, damp), nd, R, false)
+end
+"Acoustic: P -= dt K 𝔅ₙ v."
+function ssac3_stress_on!(backend, F, G, dtT, nd, R)
+    ssbp_launch!(backend, ssbp3_grad!, (F,), nd, R, false)
+    ssbp_launch!(backend, ssac3_pressure!, (F, G.Gp, dtT), nd, R, true)
 end
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of

@@ -33,6 +33,11 @@ function halfspace_pressure(t, st; s=HS_SRC, c=1e3HS_VP)
     ṁ(τ) = (h = 1e-5; (moment_rate(:kupper, τ + h, s.t0, s.trise) - moment_rate(:kupper, τ - h, s.t0, s.trise)) / 2h)
     return s.M0 * (ṁ(t - r / c) / r - ṁ(t - ri / c) / ri) / (4π * c^2)
 end
+"The half-space on a flat curvilinear mesh for `sbp` (`n` nodes in x and y, spacing `dz` in depth)."
+function hs_mesh(sbp, n, dz)
+    m = curvilinear_mesh(range(-3, 3, length=n), range(-3, 3, length=n), [(x, y) -> 0.0]; dz, bottom=-4, sbp)
+    return addfield(m, (; rho=fill(HS_RHO, size(m.z.val)), vp=fill(HS_VP, size(m.z.val))))
+end
 "Largest relative L2 error of the pressure at the stations of `r` (the 3D half-space)."
 function halfspace_error(r)
     return maximum(eachindex(HS_ST)) do n
@@ -107,5 +112,14 @@ end
         err = halfspace_error(r)
         println("Cartesian 3D half-space: relative L2 error of the pressure ", err)
         @test err < 0.04                                    # (measured: 0.021)
+    end
+
+    @testset "staggered SBP 3D: half-space" begin
+        r = simulate(hs_mesh(:staggered, 61, 0.1); wave=:acoustic, grid=:curvilinear, sbp=:staggered, tmax=HS_TMAX, sources=HS_SRC,
+                     stations=HS_ST, verbose=false)
+        @test r.components == (:x, :y, :z) && r.tensor_components == (:p,) && size(r.stress, 2) == 1
+        err = halfspace_error(r)
+        println("staggered SBP 3D half-space: relative L2 error of the pressure ", err)
+        @test err < 0.05                                    # (measured: 0.028)
     end
 end

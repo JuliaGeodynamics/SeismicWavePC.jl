@@ -511,8 +511,8 @@ others (the gradients: TTI needs 2). Checked with random numbers in the stage ar
 terms on the whole grid): one level less for q, the gradients (TTI) or the TTI cells is no longer exact.
 """
 tfs_level(f) = TFS_H - 1
-tfs_level(::Union{typeof(ssbp3_momentum!),typeof(ssbp3_stress!),typeof(ssbp3_tti_edges!)}) = 0
-tfs_level(::Union{typeof(ssbp3_q!),typeof(ssbp3_strain!),typeof(ssbp3_tti_cells!)}) = 1
+tfs_level(::Union{typeof(ssbp3_momentum!),typeof(ssbp3_stress!),typeof(ssbp3_tti_edges!),typeof(ssac3_momentum!),typeof(ssac3_pressure!)}) = 0
+tfs_level(::Union{typeof(ssbp3_q!),typeof(ssbp3_strain!),typeof(ssbp3_tti_cells!),typeof(ssac3_q!)}) = 1
 # (2D: the regions are the same at all levels, `teleseismic_ssbp`; the levels for ranges that differ, as those of processes)
 tfs_level(::Union{typeof(ssbp_momentum!),typeof(ssbp_stress!),typeof(ssbp_tti_vertices!),typeof(sssh_momentum!),
                   typeof(sssh_stress!),typeof(sssh_tti_points!),typeof(ssac_momentum!),typeof(ssac_pressure!)}) = 0
