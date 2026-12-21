@@ -43,6 +43,18 @@ using Random: Xoshiro
     @test isempty(hot)
 end
 
+# The acoustic solver (wave = :acoustic): the staggered Cartesian grid
+@testset "type stability: acoustic" begin
+    m = test_model(:psv)
+    f = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
+    kw = (; dt=DT, nt=10, sources=ExplosionSource(0.0, 0.0, -1.0; M0=1e12, trise=0.3), stations=test_stations(:psv), verbose=false)
+    reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) simulate(f, Val(:ac), Val(:cell), Val(false); kw...))
+    boundary = ("convert(::Array{Float64, 3}", "axis(", "CartData(", "format(", "fill_row!(", (VERSION < v"1.11" ? ("failed to optimize due to recursion",) : ())...)
+    hot = filter(r -> !any(b -> occursin(b, sprint(show, r)), boundary), reports)
+    foreach(r -> println(sprint(show, r)), hot)
+    @test isempty(hot)
+end
+
 # The plane kernel of the curvilinear solver runs on GPUs, which cannot compile runtime dispatch (CUDA, Metal): SH, P-SV and
 # 3D, without and with the divergence and rotation (:ps)
 # (behind a function barrier: Julia 1.10's @allocated also counts the dynamic call with splatted arguments, 48 bytes)

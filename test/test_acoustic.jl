@@ -5,6 +5,25 @@ using SeismicWavePC, GeophysicalModelGenerator, Test
 "The fields `rho`, `vp` of `m`, with `vs = 0` and no Q: the same medium for the elastic solver (fluid)."
 fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
 
+# 3D: a homogeneous fluid half-space (free surface z = 0), an explosion below it; exact pressure from the direct wave and the
+# image source, p = M0 [ṁ(t - r/c)/r - ṁ(t - r'/c)/r'] / (4π c²) (ṁ: the time derivative of the moment rate)
+const HS_VP, HS_RHO = 2.0, 2000.0
+const HS_SRC = ExplosionSource(0.05, 0.05, -1.0; M0=1e15, trise=1.0)
+const HS_ST = [Station("a", 1.05, 0.55, -0.5), Station("b", -0.75, 0.85, -1.2), Station("c", 0.45, -1.05, -0.7)]
+const HS_TMAX = 2.3
+function halfspace_pressure(t, st; s=HS_SRC, c=1e3HS_VP)
+    r, ri = 1e3hypot(st.x - s.x, st.y - s.y, st.z - s.z), 1e3hypot(st.x - s.x, st.y - s.y, st.z + s.z)
+    ṁ(τ) = (h = 1e-5; (moment_rate(:kupper, τ + h, s.t0, s.trise) - moment_rate(:kupper, τ - h, s.t0, s.trise)) / 2h)
+    return s.M0 * (ṁ(t - r / c) / r - ṁ(t - ri / c) / ri) / (4π * c^2)
+end
+"Largest relative L2 error of the pressure at the stations of `r` (the 3D half-space)."
+function halfspace_error(r)
+    return maximum(eachindex(HS_ST)) do n
+        ex = halfspace_pressure.(r.t, Ref(HS_ST[n]))
+        sqrt(sum(abs2, r.stress[:, 1, n] .- ex) / sum(abs2, ex))
+    end
+end
+
 @testset verbose = true "acoustic" begin
     @testset "errors" begin
         m = test_model(:psv)
@@ -48,5 +67,20 @@ fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.
             late = compare(a, e)
             println("Cartesian 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
         end
+    end
+
+    @testset "staggered Cartesian 3D: half-space" begin
+        dx = 0.1
+        x = (-29.5:29.5) .* dx                              # cell centres; the top air row at z = 0: the free surface
+        z = (-39:1) .* dx
+        X, Y, Z = xyz_grid(x, x, z)
+        air = Z .> -dx / 2
+        m = CartData(X, Y, Z, (; rho=fill(HS_RHO, size(X)), vp=ifelse.(air, 0.0, HS_VP)))
+        dt = 0.01
+        r = simulate(m; wave=:acoustic, dt, nt=round(Int, HS_TMAX / dt), sources=HS_SRC, stations=HS_ST, na=10, verbose=false)
+        @test r.components == (:x, :y, :z) && r.tensor_components == (:p,) && size(r.stress, 2) == 1
+        err = halfspace_error(r)
+        println("Cartesian 3D half-space: relative L2 error of the pressure ", err)
+        @test err < 0.04                                    # (measured: 0.021)
     end
 end
