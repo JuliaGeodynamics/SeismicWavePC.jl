@@ -723,7 +723,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         hx, ox, oy, xr, yr, ia, ib, ja, jb, par, me, dt, dtT, nt, nrec, record_every, momentum!, stress!, step!, exchange_v!,
         exchange_s!, FS, forces, Hξ, Hψ, tbeg, attenuation, dev, model, all_traces, stations, density_unit, nsrc=length(allsrcs), st_all, sponge=absorber === :cerjan,
         seismograms, ts, fq_ref, vc, loc=A -> A[xr .- ow, yr .- owy, :], ftab=ft, mtab=mt, MS, moments, srcs=allsrcs, stf, tables, ow, owy, Wf, Wm, amp_f, amp_m,
-        TW, ntw, clock, tfkind=Val(:p3d)))
+        TW, ntw, clock, TWb, tfkind=Val(:p3d)))
     # checkpoints (one file per process): the wavefield and memory variables, the recording and the plane accumulators
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
     # (MPI: a missing or unreadable file of one process raises the error on all (`ss_collective`), and their steps must agree)
