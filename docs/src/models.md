@@ -200,9 +200,9 @@ tensor into the model axes.
 ```julia
 # San Carlos olivine (Abramson et al., 1997, J. Geophys. Res. 102, 12253; GPa, x y z = the crystal axes a b c),
 # its c axis tilted by 30° in the x-z plane
-C0 = [320.5  67.9  70.5   0    0    0
-       67.9 196.5  78.5   0    0    0
-       70.5  78.5 233.5   0    0    0
+C0 = [320.5  68.1  71.6   0    0    0
+       68.1 196.5  76.8   0    0    0
+       71.6  76.8 233.5   0    0    0
         0     0     0   64.0   0    0
         0     0     0     0  77.0   0
         0     0     0     0    0  78.7]
