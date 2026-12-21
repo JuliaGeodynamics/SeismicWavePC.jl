@@ -110,7 +110,8 @@ end
 
 # The gradient of the teleseismic stress corrections of the curvilinear solver (a kernel; P-SV, isotropic and TTI): no
 # captured variable boxed by a closure (Metal refuses the kernel), no runtime dispatch, no allocations. (A mock box: one
-# band node, its stencils across the box side.)
+# band node, its stencils across the box side.) Julia 1.10 does not specialise the closures of the corrections on the number
+# type they capture (runtime dispatch, on main too), so the checks need Julia ≥ 1.11.
 tf_grad_allocated(args) = (SeismicWavePC.tf_grad_stress!(args..., 1); @allocated SeismicWavePC.tf_grad_stress!(args..., 1))
 @testset "type stability: gradient of the teleseismic corrections of the curvilinear solver" begin
     for T in (Float32, Float64), tti in (false, true)
@@ -123,6 +124,7 @@ tf_grad_allocated(args) = (SeismicWavePC.tf_grad_stress!(args..., 1); @allocated
         G = ((; wx=z(), wz=z(), s13=z(), mu=z(), m66=z(), tilt=z(), azim=z()),)
         args = (G, A, (blk,), (ntuple(_ -> z(), 5),), W, (Int32(20), T(0.3)), T(0.01), Val(:psv))
         reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SeismicWavePC.tf_grad_stress!(args..., 1))
+        VERSION < v"1.11" && continue
         foreach(r -> println(sprint(show, r)), reports)
         @test isempty(reports)
         @test tf_grad_allocated(args) == 0
