@@ -91,3 +91,23 @@ and are the minimum of three runs. You can reproduce them with [`examples/benchm
 
 The laptop was also busy with other work, so single runs varied a lot; take the numbers as indicative.
 
+
+## Acoustic solver
+
+[`benchmark/acoustic.jl`](https://github.com/JuliaGeodynamics/SeismicWavePC.jl/blob/main/benchmark/acoustic.jl): the same
+model (two layers, 50 m spacing; a hill on the curvilinear grids) with the elastic solver (no Q) and with `wave = :acoustic`,
+Float32, an explosion, default absorbers (staggered grid: PML of 20 cells; curvilinear grids: impedance), on the Apple M4
+Max laptop (CPU: 12 threads). Milliseconds per time step of the time loop (from the times between wavefield frames of two
+runs with different frame intervals); "arrays": the device memory of the run on Metal in field-size arrays (bytes / 4 per
+node; the CPU allocates the same arrays). The timings vary between runs by up to a factor of two on the CPU in 3D (the
+elastic staggered-grid run took 11.2 ms/step and the acoustic one 1.26 ms/step when repeated); the staggered-grid rows on
+Metal come from runs with longer frame intervals (two runs each, both given).
+
+| Solver | Nodes | CPU elastic | CPU acoustic | Metal elastic | Metal acoustic | Arrays elastic | Arrays acoustic |
+|---|---|---:|---:|---:|---:|---:|---:|
+| staggered grid 2D | 801 × 401 | 0.12 | 0.06 | 0.07, 0.10 | 0.06, 0.06 | 11.0 | 5.5 |
+| staggered grid 3D | 161 × 161 × 81 | 23.3 | 1.65 | 1.91, 1.98 | 0.59, 0.88 | 25.9 | 10.1 |
+| collocated SBP 2D | 801 × 407 | 0.82 | 0.39 | 0.23 | 0.16 | 12.6 | 9.6 |
+| collocated SBP 3D | 161 × 161 × 87 | 21.9 | 9.7 | 4.59 | 1.04 | 21.5 | 12.3 |
+| staggered SBP 2D | 801 × 407 | 1.09 | 0.61 | 0.23 | 0.18 | 25.6 | 13.5 |
+| staggered SBP 3D | 161 × 161 × 87 | 32.1 | 6.67 | 3.07 | 1.46 | 53.4 | 24.7 |
