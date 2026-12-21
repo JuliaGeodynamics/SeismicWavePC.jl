@@ -4,7 +4,7 @@ include("setup.jl")
 
 # Pkg.test("SeismicWavePC"; test_args=["types", "gradient"]) runs only those files; "file:a,b" only those parts of a file
 # ("mpi:forward,born": parts of mpi_script.jl, "curvilinear:1": the first part of test_curvilinear.jl). MPI first: its 4 processes start while this process is still small (memory of the CI runners)
-const TESTS = ["mpi", "basics", "openswpc", "files", "types", "gradient", "born", "anisotropy", "inversion", "interpolation", "distributed", "rayleigh", "sources", "validation", "models", "curvilinear"]
+const TESTS = ["mpi", "basics", "openswpc", "files", "types", "gradient", "born", "anisotropy", "inversion", "interpolation", "distributed", "rayleigh", "sources", "validation", "models", "curvilinear", "acoustic"]
 # CI runs the groups as parallel jobs (environment variable SWPC_TEST_GROUP; unset: all tests)
 const GROUPS = Dict("mpi1" => ["mpi:forward,gradient,born"],
                     "mpi2" => ["mpi:vti,mpml,other,acoustic"],
@@ -18,7 +18,8 @@ const GROUPS = Dict("mpi1" => ["mpi:forward,gradient,born"],
                     "curvilinear4" => ["curvilinear:4"],
                     "curvilinear5" => ["curvilinear:5"],
                     "curvilinear6" => ["curvilinear:6"],
-                    "other" => ["born", "anisotropy", "distributed", "sources", "validation", "models"])
+                    "other" => ["born", "anisotropy", "distributed", "sources", "validation", "models"],
+                    "acoustic" => ["acoustic"])
 const TEST_PARTS = Ref(String[])            # the parts of the file being run (empty: all; read by the test files)
 group = get(ENV, "SWPC_TEST_GROUP", "")
 isempty(group) || haskey(GROUPS, group) || error("SWPC_TEST_GROUP: one of $(join(sort(collect(keys(GROUPS))), ", ")), got $group")
