@@ -381,7 +381,6 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
     general && attenuation && error("a general elastic tensor (c11 … c66) is elastic: no Qp, Qs (a DistributedModel: attenuation = false)")
     general && driver !== nothing && error("a general elastic tensor (c11 … c66): no misfit gradients or Born modelling (yet)")
-    general && !isempty(tws) && error("a general elastic tensor (c11 … c66): no TeleseismicWave (yet)")
     aniso = has_anisotropy(model) && !general                   # VTI: Thomsen ε, δ, γ
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(size(Zw))
     ε, δ, γ = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
@@ -624,11 +623,12 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     end
     # teleseismic wave: total-field / scattered-field corrections at the nodes near the box boundary
     column(ig, jg) = (cz = model_columns(model, ig:ig, jg:jg, 3); fz(k, q) = haskey(cz[2], k) ? Float64(cz[2][k][1, 1, q]) : 0.0;
-                      (vec(1e3 .* cz[1]), [(Float64(cz[2].rho[1, 1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, 1, q], 1e3cz[2].vs[1, 1, q],
+                      (vec(1e3 .* cz[1]), general ? [cij_material(cz[2], CartesianIndex(1, 1, q), density_unit) for q in axes(cz[1], 3)] :
+                                          [(Float64(cz[2].rho[1, 1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, 1, q], 1e3cz[2].vs[1, 1, q],
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), deg2rad(fz(:azimuth, q))) for q in axes(cz[1], 3)]))
-    TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
-              teleseismic_cv(tws[1], 3, false, (; hostblocks, gx, nx, ia, ib, ow, ox, gy, ny, ja, jb, owy, oy, dev, FT, dt, nt, tbeg, stf, aniso,
-                                                 blocks, na, pml, column, rows, par, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock)
+    TW, ntw, clock, TWb = isempty(tws) ? (nothing, 0, nothing, ()) :
+              teleseismic_cv(tws[1], 3, false, (; hostblocks, gx, nx, ia, ib, ow, ox, gy, ny, ja, jb, owy, oy, dev, FT, dt, nt, tbeg, stf, aniso=aniso || general,
+                                                 blocks, na, pml, column, rows, par, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock, r[3].perblock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     mine(t) = (q = findall(n -> ia <= t.i[n] <= ib && ja <= t.j[n] <= jb, eachindex(t.i));
@@ -697,14 +697,14 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         itw = record && n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, vprev3_cv!, (prev, recB, St), nst)
         momentum!(dtT, true)
-        ntw > 0 && foreach_item!(backend, tf_momentum3!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
+        ntw > 0 && foreach(((Wq, nq), B) -> nq > 0 && foreach_item!(backend, tf_momentum3!, ((B,), Wq, tf_time(clock, tbeg + n * dt, FT), dtT), nq), TWb, tfB)
         absorber === :cerjan && foreach(B -> (B.V1 .*= B.gs; B.V2 .*= B.gs; B.V3 .*= B.gs), blocks)
         length(FS.seg) > 1 && foreach_item!(backend, force3_cv!, (forceB, FS, window_step!(Wf, it), dtT), length(FS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
         exchange_v!()
         record && nst > 0 && foreach_item!(backend, record3_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
         stress!(vc, dtT)
-        ntw > 0 && foreach_item!(backend, tf_stress3!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
+        ntw > 0 && foreach(((Wq, nq), B) -> nq > 0 && foreach_item!(backend, tf_stress3!, ((B,), Wq, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), nq), TWb, updB)
         absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)), blocks)
         length(MS.seg) > 1 && foreach_item!(backend, moment3_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)

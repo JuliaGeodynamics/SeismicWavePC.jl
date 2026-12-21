@@ -690,7 +690,6 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
     # (gradients, 3D: the scratch fields on the whole grid, `scratch = :full`, which the adjoint of the source terms takes)
     tfk = N == 3 ? (; scratch=adjoint ? :full : :strips) : (;)
-    O.general && !isempty(tws) && error("a general elastic tensor (c11 … c66): no TeleseismicWave (yet)")
     TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt=Δt, nt, tbeg, stf, density_unit, T, tfk...)
     tfs_m!, tfs_s! = N == 3 ? (tfs3_momentum!, tfs3_stress!) : (tfs_momentum!, tfs_stress!)
     vc = O.attenuation ? memory_coefficients(O.ts, Δt, FT) : nothing

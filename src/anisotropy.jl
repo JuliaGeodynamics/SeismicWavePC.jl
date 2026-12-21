@@ -454,3 +454,10 @@ function cij_columns(f, Zw, names, density_unit, aniso)
     epsilon = sh ? zeros(size(ρ)) : (c(:c11) .- cp) ./ 2cp
     return merge(f, (; vp, vs, epsilon, gamma=(c6 .- cs) ./ 2cs)), C
 end
+
+"""
+The material of a general tensor at the node `I` of the model columns `f` (TeleseismicWave): ρ [kg/m³] and the 21 constants
+[Pa] (missing ones 0), z up, as a NamedTuple (`tf_background`, `tf_same`).
+"""
+cij_material(f, I, density_unit) = merge((; rho=Float64(f.rho[I]) * (density_unit === :g_cm3 ? 1e3 : 1.0)),
+                                         NamedTuple{CIJ}(map(k -> haskey(f, k) ? 1e9 * Float64(f[k][I]) : 0.0, CIJ)))

@@ -249,7 +249,7 @@ const CV_RECORD = (CV_VEL..., CV_STRESS..., :lam, :mu, :mu66)                   
 const CV_FORCE = (CV_VEL..., :iρJ)                                                  # (forces)
 const CV_METRIC = (:J, :Jx, :Jy, :hξ, :hψ, :hη, :ox, :oy)
 const CV_TF = (CV_FORCE..., CV_METRIC...)                                           # (teleseismic momentum)
-const CV_UPDATE = (CV_STRESS..., CV_METRIC..., :V1, :lam, :mu, :mu66, :tp, :ts, :wx, :wz, :s13, :tilt, :azim,
+const CV_UPDATE = (CV_STRESS..., CV_METRIC..., :V1, :lam, :mu, :mu66, :tp, :ts, :wx, :wz, :s13, :tilt, :azim, :cij,
                    :R11, :R22, :R33, :R23, :R13, :R12, :R1, :R2)                    # (the stress update: teleseismic stress)
 
 "The arrays of a neighbouring block that the interface terms read (small kernel arguments: Metal allows 4 kB)."
@@ -948,7 +948,6 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
     general && attenuation && error("a general elastic tensor (c11 … c66) is elastic: no Qp, Qs (a DistributedModel: attenuation = false)")
     general && driver !== nothing && error("a general elastic tensor (c11 … c66): no misfit gradients or Born modelling (yet)")
-    general && !isempty(tws) && error("a general elastic tensor (c11 … c66): no TeleseismicWave (yet)")
     aniso = has_anisotropy(model) && !general                   # VTI: Thomsen ε, δ, γ
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(nw, nzt)
     ε, δ, γ = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
@@ -1186,10 +1185,11 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     end
     # teleseismic wave: total-field / scattered-field corrections at the nodes near the box boundary
     column(ig, jg) = (cz = model_columns(model, ig:ig, 1:1, 2); fz(k, q) = haskey(cz[2], k) ? Float64(cz[2][k][1, q]) : 0.0;
-                      (vec(1e3 .* cz[1]), [(Float64(cz[2].rho[1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, q], 1e3cz[2].vs[1, q],
+                      (vec(1e3 .* cz[1]), general ? [cij_material(cz[2], CartesianIndex(1, q), density_unit) for q in axes(cz[1], 2)] :
+                                          [(Float64(cz[2].rho[1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, q], 1e3cz[2].vs[1, q],
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), 0.0) for q in axes(cz[1], 2)]))
     TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
-              teleseismic_cv(tws[1], 2, sh, (; hostblocks, gx, nx, ia, ib, ow, ox, dev, FT, dt, nt, tbeg, stf, blocks, na, pml, column, aniso,
+              teleseismic_cv(tws[1], 2, sh, (; hostblocks, gx, nx, ia, ib, ow, ox, dev, FT, dt, nt, tbeg, stf, blocks, na, pml, column, aniso=aniso || general,
                                               rows, par, loc=A -> A[xr .- ow, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)

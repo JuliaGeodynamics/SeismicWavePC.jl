@@ -17,9 +17,13 @@ const TFS_W = 5
 "Nodes between the strips and the sides or the bottom of the mesh (the impedance boundary; the sponge comes on top)."
 const TFS_GAP = 5
 
-"The model in the columns `ix` (× `jx` in 3D) of `N` dimensions: heights [m], (ρ, vp, vs, ε, δ, γ, θ, φ) (SI), elastic."
+"""
+The model in the columns `ix` (× `jx` in 3D) of `N` dimensions: heights [m], (ρ, vp, vs, ε, δ, γ, θ, φ) (SI; a general tensor:
+`cij_material`), elastic.
+"""
 function tfs_columns(model, ix, jx, N, density_unit)
     Zw, f = model_columns(model, ix, jx, N)
+    has_cij(f) && return 1e3 .* Zw, [cij_material(f, I, density_unit) for I in CartesianIndices(Zw)], trues(size(Zw))
     fz(k) = haskey(f, k) ? Float64.(f[k]) : zeros(size(Zw))
     ε, δ, γ, θ, φ = fz(:epsilon), fz(:delta), fz(:gamma), deg2rad.(fz(:tilt)), deg2rad.(fz(:azimuth))
     du = density_unit === :g_cm3 ? 1e3 : 1.0
@@ -75,7 +79,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
             mine(i) || continue
             q = i + o - first(cx) + 1
             elastic[q, k] || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
-            mat[q, k][3] > 0 || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
+            (mat[q, k] isa NamedTuple || mat[q, k][3] > 0) || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
             k == nz && abs(Zm[i, nz] - zs) > 1e-3 * hz &&
                 error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $ir outside it)")
             tf_layered(bg, mat[q, k], zs - Zm[i, k], hz) ||
@@ -91,7 +95,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     # cells below and above (the cross terms C46 eyz included): the two one-sided columns (upper, lower) blended with these
     # weights. With the value of either side the box leaks a scattered field of first order in the spacing, from these rows)
     tops = view(bg.L.top, 2:length(bg.L.top))
-    c66 = sh ? Array(ops.tti ? ops.Gp.Cxy : ops.Gs.m66) : nothing
+    c66 = sh ? Array(ops.tti || ops.general ? ops.Gp.Cxy : ops.Gs.m66) : nothing
     up66(q) = bg.L isa AnisoLayers ? bg.L.C[q][6, 6] : bg.L.mu[q]
     # (the factor C̄66 / C66 is a coefficient of the scheme: in Born modelling it carries its tangent (`Ta`), and the gradients
     # take its points, `c66at`)
@@ -341,7 +345,7 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
             for k in kB-W:nz, (q, i) in enumerate(cx)
                 inR((i, j, k)) || continue
                 elastic[q, 1, k] || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
-                mat[q, 1, k][3] > 0 || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
+                (mat[q, 1, k] isa NamedTuple || mat[q, 1, k][3] > 0) || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
                 k == nz && abs(Zm[i-off[1], j-off[2], nz] - zs) > 1e-3 * hz &&
                     error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $((ir, jr)) outside it)")
                 tf_layered(bg, mat[q, 1, k], zs - Zm[i-off[1], j-off[2], k], hz) ||

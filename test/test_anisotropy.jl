@@ -214,6 +214,32 @@ end
         @test norm(a - b) / norm(b) < 0.1
     end
 
+    # TeleseismicWave: Cij from TTI layers = the TTI run (both solvers; 2D P-SV, SH, 3D; no absorber, as above)
+    function tele(sbp, mesh, w, sts; kw...)
+        low = mesh.z.val .< -3.0 - 1e-9
+        iso = (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0), vs=ifelse.(low, 3.4, 2.3))
+        th = (; epsilon=ifelse.(low, 0.1, 0.2), delta=ifelse.(low, 0.03, 0.05), gamma=ifelse.(low, 0.08, 0.15), tilt=ifelse.(low, -20.0, 35.0),
+              (size(low, 2) > 1 ? (; azimuth=ifelse.(low, 60.0, -30.0)) : (;))...)
+        run(f; o...) = simulate(addfield(mesh, f); grid=:curvilinear, sbp, absorber=:none, T=Float64, verbose=false, sources=w, stations=sts, kw..., o...)
+        rt = run(merge(iso, th))
+        return rel(run(cijof(iso, th); dt=rt.t[2] - rt.t[1]).v, rt.v)
+    end
+    tst = [Station("in", 2.0, 0.0, 0.0; surface=true), Station("out", 14.0, 0.0, 0.0; surface=true)]
+    tst3 = [Station("in", 2.0, 1.5, 0.0; surface=true), Station("out", 7.5, -2.0, 0.0; surface=true)]
+    for sbp in (:collocated, :staggered)
+        mt = curvilinear_mesh(range(-20, 20, length=101), [x -> 0.0, x -> -3.0]; dz=0.4, bottom=-25, sbp)
+        for wave in (:p, :sh)
+            w = TeleseismicWave(wave; angle=20.0, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=1.0, trise=2.0)
+            e = tele(sbp, mt, w, tst; wave=wave === :sh ? :sh : :psv, tmax=6.0)
+            println("TeleseismicWave $sbp 2D $wave: Cij - TTI ", e)
+            @test e < 1e-9
+        end
+        mt3 = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-16, sbp)
+        e = tele(sbp, mt3, TeleseismicWave(:sv; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -9.0), backazimuth=240.0, t0=1.0, trise=3.0), tst3; tmax=4.0)
+        println("TeleseismicWave $sbp 3D sv: Cij - TTI ", e)
+        @test e < 1e-9
+    end
+
     # errors
     o2 = ones(size(m2.z.val))
     iso2, th2 = smooth(m2)
@@ -229,7 +255,8 @@ end
     @test_throws "not positive definite" simulate(with2((; c55=0 .* o2)); ek...)
     @test_throws "not positive definite" simulate(with2((; c46=10 .* cm.fields.c44)); ek..., wave=:sh, sources=fy2)
     @test_throws "are in GPa" simulate(with2(map(A -> 1e9 .* A, Base.structdiff(cm.fields, NamedTuple{(:rho, :Z)}))); ek...)
-    @test_throws "no TeleseismicWave" simulate(cm; ek..., sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0))
+    psv = CartData(cm.x.val, cm.y.val, cm.z.val, merge((; rho=cm.fields.rho), NamedTuple{SW.CIJ_PSV}(map(k -> cm.fields[k], SW.CIJ_PSV))))
+    @test_throws "background" simulate(psv; ek..., sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0))
     @test_throws "needs grid = :curvilinear" simulate(cm; ek..., grid=:staggered, dt=0.01, nt=1)
     @test_throws "no misfit gradients" misfit_gradient(cm, simulate(cm; ek..., stations=st2); grid=:curvilinear, tmax=0.1, sources=mt2)
     @test_throws "no Born" born(cm, cm; grid=:curvilinear, tmax=0.1, sources=mt2, stations=st2)
