@@ -385,7 +385,15 @@ end
             m = addfield(mesh, (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0)))
             kw = (; wave=:acoustic, grid=:curvilinear, sbp, sources=w, T=Float64, absorber=:impedance)
             r0 = simulate(m; kw..., tmax=0.05, verbose=false)
-            tf_check("$sbp SBP", m, (; kw..., dt=r0.t[2] - r0.t[1], tmax=4.0), [Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -4:2:4], box, 1e-6)
+            kt = (; kw..., dt=r0.t[2] - r0.t[1], tmax=4.0, stations=[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -4:2:4])
+            tf_check("$sbp SBP", m, Base.structdiff(kt, NamedTuple{(:stations,)}), kt.stations, box, 1e-6)
+            # Born with the wave (a bump on the bottom strip) against central differences
+            δ = (; rho=@. 50 * exp(-((mesh.x.val - 0.5)^2 + (mesh.z.val - box[3])^2) / 0.3))
+            δd = born(m, CartData(mesh.x.val, mesh.y.val, mesh.z.val, δ); kt...)[2]
+            fd = (simulate(moved(m, δ, 1e-6); kt..., verbose=false).v .- simulate(moved(m, δ, -1e-6); kt..., verbose=false).v) ./ 2e-6
+            eb = maximum(abs, fd .- δd.v) / maximum(abs, δd.v)
+            println("$sbp SBP Born with a teleseismic wave: relative error against the central difference ", eb)
+            @test eb < 1e-5                                 # (measured: 2.6e-6 collocated, 1.0e-6 staggered)
         end
     end
 
