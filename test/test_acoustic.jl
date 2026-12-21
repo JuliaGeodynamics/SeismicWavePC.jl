@@ -293,8 +293,8 @@ end
         end
         ge = misfit_gradient(m, obs; Base.structdiff(kw, NamedTuple{(:wave,)})...)[2]          # (the elastic solver, vs = 0)
         println("Cartesian gradient = elastic fluid: ", maximum(k -> maximum(abs, g.fields[k] .- ge.fields[k]) / maximum(abs, ge.fields[k]), (:rho, :vp)))
-        @test g.fields.rho ≈ ge.fields.rho rtol = 1e-6
-        @test g.fields.vp ≈ ge.fields.vp rtol = 1e-6
+        @test g.fields.rho ≈ ge.fields.rho rtol = 1e-10                                       # (measured: 3.5e-15)
+        @test g.fields.vp ≈ ge.fields.vp rtol = 1e-10
         fdM0 = (misfit(m; s=ExplosionSource(src.x, src.y, src.z; M0=src.M0 * (1 + 1e-4), trise=src.trise)) -
                 misfit(m; s=ExplosionSource(src.x, src.y, src.z; M0=src.M0 * (1 - 1e-4), trise=src.trise))) / (2e-4 * src.M0)
         fdx = (misfit(m; s=ExplosionSource(src.x + 0.05, src.y, src.z; M0=src.M0, trise=src.trise)) -
@@ -398,6 +398,34 @@ end
             eb = maximum(abs, fd .- δd.v) / maximum(abs, δd.v)
             println("$sbp SBP Born with a teleseismic wave: relative error against the central difference ", eb)
             @test eb < 1e-5                                 # (measured: 2.6e-6 collocated, 1.0e-6 staggered)
+        end
+    end
+
+    # 3D, staggered Cartesian (the 3D teleseismic kernels): a fluid half-space, P from the backazimuth 240°; at the surface in
+    # the box vz twice the vertical incoming velocity, outside only leakage; the gradient against central differences
+    @testset "teleseismic wave (staggered Cartesian 3D): leakage, gradient" begin
+        dx = 0.2
+        x = range(dx / 2, step=dx, length=60); z = range(-8 + dx / 2, step=dx, length=41)
+        X, Y, Z = xyz_grid(x, x, z); air = Z .> 0
+        m = CartData(X, Y, Z, (; rho=ifelse.(air, 1.0, 2000.0), vp=ifelse.(air, 0.0, 4.0)))
+        w = TeleseismicWave(:p; angle=20.0, box=(4.0, 8.0, 4.0, 8.0, -4.0), backazimuth=240.0, trise=1.0, t0=0.3)
+        st = [Station("in", 6.5, 5.7, 0.0; surface=true), Station("out", 1.5, 1.5, 0.0; surface=true), Station("deep", 6.0, 6.0, -6.0)]
+        kw = (; wave=:acoustic, dt=0.01, nt=400, sources=w, na=10, T=Float64)
+        r = simulate(m; kw..., stations=st, verbose=false)
+        peak = w.amplitude * maximum(t -> moment_rate(:kupper, t, 0.0, 1.0), range(0, 1, 1001))
+        az = maximum(abs, r.v[:, 3, 1])
+        println("teleseismic (Cartesian 3D): vz / (2 cos 20° v_inc) ", az / (2cosd(20) * peak), ", outside ", maximum(abs, r.v[:, :, 2:3]) / az)
+        @test az ≈ 2cosd(20) * peak rtol = 3e-2                                       # (measured: 0.983; 5 cells per km)
+        @test maximum(abs, r.v[:, :, 2:3]) < 3e-3 * az                                # (measured: 1.1e-3)
+        obs = simulate(slower(m); kw..., stations=st, verbose=false)
+        misfit(mm) = (rr = simulate(mm; kw..., stations=st, verbose=false); sum(abs2, rr.v .- obs.v) / 2)
+        J, g, _ = misfit_gradient(m, obs; kw...)
+        @test J ≈ misfit(m)
+        I = CartesianIndex(32, 30, 30)                                                # (in the box)
+        for (field, h) in ((:vp, 1e-4), (:rho, 1e-1))
+            fd = (misfit(perturbed(m, field, I, h)) - misfit(perturbed(m, field, I, -h))) / 2h
+            println("Cartesian 3D gradient with a teleseismic wave, $field: adjoint ", g.fields[field][I], ", central difference ", fd)
+            @test g.fields[field][I] ≈ fd rtol = 1e-6                                 # (measured: 7e-10, 1e-8)
         end
     end
 
