@@ -148,8 +148,7 @@ function tf_background(w::TeleseismicWave, Zcol, mat, rows, aniso)
     depth = zs .- Zcol
     tops, ρs, λs, μs, mats = Float64[], Float64[], Float64[], Float64[], eltype(mat)[]
     for q in length(depth):-1:1                        # from the surface down
-        ρ, vp, vs = mat[q]
-        λ, μ = ρ * (vp^2 - 2vs^2), ρ * vs^2
+        ρ, λ, μ = tf_lame(mat[q])
         if isempty(ρs) || !(aniso ? tf_same(mat[q], mats[end]) : (ρ ≈ ρs[end] && λ ≈ λs[end] && μ ≈ μs[end]))
             top = isempty(ρs) ? 0.0 : q + 1 in rows ? depth[q+1] : q in rows ? depth[q] : (depth[q] + depth[q+1]) / 2
             push!(tops, top); push!(ρs, ρ); push!(λs, λ); push!(μs, μ); push!(mats, mat[q])
@@ -169,6 +168,9 @@ function tf_same(a::NamedTuple, b::NamedTuple)
     ca, cb = map(q -> a[q], k), map(q -> b[q], k)
     return isapprox(a.rho, b.rho; rtol=1e-6) && maximum(abs, ca .- cb) <= 1e-6 * maximum(abs, cb)
 end
+"ρ, λ, μ of a material (ρ, vp, vs, …); a general tensor has no isotropic moduli (NaN: its layers are always `AnisoLayers`)."
+tf_lame(m) = (m[1], m[1] * (m[2]^2 - 2m[3]^2), m[1] * m[3]^2)
+tf_lame(m::NamedTuple) = (m.rho, NaN, NaN)
 "Isotropic (ε = δ = γ = 0)? (A general tensor: taken as anisotropic.)"
 tf_iso(m) = all(iszero, m[4:8])
 tf_iso(::NamedTuple) = false
@@ -187,7 +189,7 @@ function tf_layered(bg, m, dn, hz)
     jl = max(searchsortedlast(L.top, dn), 1)          # (a node above zs: the surface row below errors)
     all(t -> abs(dn - t) > 0.6 * hz, L.top[2:end]) || return true
     al && return tf_same(m, mats[jl])
-    ρ, λ, μ = m[1], m[1] * (m[2]^2 - 2m[3]^2), m[1] * m[3]^2
+    ρ, λ, μ = tf_lame(m)
     return (isapprox(ρ, L.rho[jl]; rtol=1e-6) && isapprox(λ, L.lam[jl]; rtol=1e-6) && isapprox(μ, L.mu[jl]; rtol=1e-6)) &&
            (!isobg || all(iszero, m[4:8]))
 end
