@@ -126,6 +126,22 @@ end
     println("collocated 3D: Cij - TTI ", e[1], ", isotropic Cij - isotropic ", e[2])
     @test all(<(1e-9), e)
 
+    # staggered: the TTI medium piecewise homogeneous (in TTI the cells average the moduli and the angle, in the general path
+    # the tensor) and no absorber (the impedance terms of TTI take the speeds of the axis frame)
+    function layered(lay)
+        return function (mesh)
+            iso, th = lay(mesh)
+            low = iso.rho .> 2700
+            return iso, merge(th, (; tilt=ifelse.(low, -15.0, 25.0), azimuth=ifelse.(low, 60.0, 30.0)))
+        end
+    end
+    ms2 = curvilinear_mesh(range(-10, 10, length=81), [hill, moho]; dz=0.25, bottom=-12, sbp=:staggered)
+    for (wave, src) in ((:psv, mt2), (:sh, fy2))
+        e = compare(ms2, layered(smooth), src, st2; wave, sbp=:staggered, absorber=:none, tmax=4.0)
+        println("staggered 2D $wave: Cij - TTI ", e[1], ", isotropic Cij - isotropic ", e[2])
+        @test all(<(1e-9), e)
+    end
+
     # errors
     o2 = ones(size(m2.z.val))
     iso2, th2 = smooth(m2)
@@ -137,6 +153,7 @@ end
     @test_throws "upper triangle" simulate(with2((; c31=o2)); ek...)
     @test_throws "no Qp, Qs" simulate(with2((; Qp=100 .* o2)); ek...)
     @test_throws "symmetry plane" simulate(with2((; c16=o2)); ek...)
+    @test_throws "symmetry plane" simulate(with2((; c16=o2)); ek..., sbp=:staggered)
     @test_throws "not positive definite" simulate(with2((; c55=0 .* o2)); ek...)
     @test_throws "not positive definite" simulate(with2((; c46=10 .* cm.fields.c44)); ek..., wave=:sh, sources=fy2)
     @test_throws "are in GPa" simulate(with2(map(A -> 1e9 .* A, Base.structdiff(cm.fields, NamedTuple{(:rho, :Z)}))); ek...)

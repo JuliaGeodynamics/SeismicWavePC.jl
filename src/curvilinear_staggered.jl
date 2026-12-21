@@ -175,18 +175,20 @@ end
     (; Exz) = F
     I = CartesianIndex(i, k)
     γ = (Exz[i, k] + Exz[i+1, k] + Exz[i, k+1] + Exz[i+1, k+1]) / 4
-    sn, cs = sincos(G.tilt[I])
     exx, ezz = ss_normal_strain(F, G, L, i, k)
-    P, S = ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], exx, ezz, γ)
+    P, S = ss_cell_rates(isgeneral(G), G, I, (exx, ezz, γ))
     tp, ts = orzero(G.tp, I), orzero(G.ts, I)
     g = ss_sponge(sp, 1, i, k)
     F.Sxx[I] = (F.Sxx[I] + ss_rate(memory(F, Val(:R11)), I, P[1], S[1], tp, ts, vc, dt) * dt) * g
     F.Szz[I] = (F.Szz[I] + ss_rate(memory(F, Val(:R22)), I, P[2], S[2], tp, ts, vc, dt) * dt) * g
-    kp, ks = G.Kp[I], G.Ks[I]
+    kp, ks = G.Kp[I], orzero(G.Ks, I)
     F.Yxz[I] = G.J4[I] * (P[3] + S[3] - (kp + ks) * γ)
     ss_cross!(memory(F, Val(:Hxz)), I, G.J4[I] * (tp * (P[3] - kp * γ) + ts * (S[3] - ks * γ)))
     return nothing
 end
+"The parts P, S of the stress rate of a cell for its strain rate e: TTI (rotated VTI moduli), or a general tensor (all in P)."
+@inline Base.@propagate_inbounds ss_cell_rates(::Val{false}, G, I, e) = ((sn, cs) = sincos(G.tilt[I]); ss_tti2(sn, cs, G.wx[I], G.wz[I], G.s13[I], G.mu[I], e...))
+@inline Base.@propagate_inbounds ss_cell_rates(::Val{true}, G, I, e) = (cij_rate(G.cij, I, e), map(zero, e))
 @inline Base.@propagate_inbounds ss_cross!(H, I, h) = (H[I] = h; nothing)
 @inline ss_cross!(::Nothing, I, h) = nothing
 "TTI, vertices: σxz = C̄55 γ + the cross terms of the adjacent cells / W."
@@ -688,6 +690,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     # teleseismic wave: total-field / scattered-field source terms along the box boundary (curvilinear_staggered_teleseismic.jl)
     # (gradients, 3D: the scratch fields on the whole grid, `scratch = :full`, which the adjoint of the source terms takes)
     tfk = N == 3 ? (; scratch=adjoint ? :full : :strips) : (;)
+    O.general && !isempty(tws) && error("a general elastic tensor (c11 … c66): no TeleseismicWave (yet)")
     TS = isempty(tws) ? nothing : (N == 3 ? teleseismic_ssbp3 : teleseismic_ssbp)(tws[1], O, model; absorber, na, dt=Δt, nt, tbeg, stf, density_unit, T, tfk...)
     tfs_m!, tfs_s! = N == 3 ? (tfs3_momentum!, tfs3_stress!) : (tfs_momentum!, tfs_stress!)
     vc = O.attenuation ? memory_coefficients(O.ts, Δt, FT) : nothing
@@ -809,7 +812,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
         @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s)%s, %d steps of %.4g s%s%s%s%s\n",
                 N == 3 ? "3D" : uppercase(string(wave)), join(gsz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "),
                 par === nothing ? "" : " on $(join(par.dims, " × ")) processes", nt, Δt,
-                O.attenuation ? ", attenuation" : "", O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
+                O.attenuation ? ", attenuation" : "", O.general ? ", general elastic tensor" : O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
                 absorber === :none ? "" :
                 absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" :
                 absorber in (:pml, :mpml) ? ", absorbing sides and bottom ($(absorber === :mpml ? "M-PML, ratio $mpml_ratio" : "PML") of $na nodes)" :
@@ -940,7 +943,7 @@ either side of every node (`dn(q)`, `up(q)`, q as in `moduli`) and its means on 
 and the dual areas `Wv` of the nodes. With MPI (`par`) those of the window of this process (`ss_part`; `gxg`: the global
 node coordinates).
 """
-function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=nothing, δm=nothing, tilted=false)
+function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=nothing, δm=nothing, tilted=false, names=CIJ_PSV)
     # the mesh: nodes = the vertices of the staggered grid (every variable assigned once: closures capture them unboxed)
     nxg, nz = model isa CartData ? (size(model.x.val, 1), size(model.x.val, 3)) : (length(model.x), model.nzc)
     if model isa CartData
@@ -955,7 +958,9 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     part = ss_part(par, (nxg, nz))
     gx = gxg[part.win[1]]
     nx = length(gx)                                           # (the local nodes)
-    Zw, f = model_columns(model, part.win[1], 1:1, 2)
+    Zw, f0 = model_columns(model, part.win[1], 1:1, 2)
+    f, cij = cij_columns(f0, Zw, names, density_unit, has_anisotropy(model))       # (a general tensor, anisotropy.jl)
+    general = cij !== nothing
     Zm = 1e3 .* Zw
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
     ρn = f.rho .* (density_unit === :g_cm3 ? 1e3 : 1.0)
@@ -964,6 +969,8 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     qpn = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, nx, nz)
     qsn = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, nx, nz)
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
+    general && attenuation && error("a general elastic tensor (c11 … c66) is elastic: no Qp, Qs (a DistributedModel: attenuation = false)")
+    general && tilted && error("a general elastic tensor (c11 … c66): no misfit gradients or Born modelling (yet)")
     # anisotropy: Thomsen ε, δ, γ (VTI) and the tilt θ of the symmetry axis in the x-z plane (TTI)
     haskey(f, :azimuth) && error("2D: the symmetry axis tilts in the x-z plane; give a signed `tilt` (positive towards +x), no `azimuth`")
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(nx, nz)
@@ -984,15 +991,15 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
         return Dn, Up
     end
     # (unrelaxed at fq_ref, as curvilinear.jl) 1 ρ, 2 vp, 3 vs, 4 wx, 5 wz, 6 s13, 7 C55, 8 C66, 9 τp, 10 τs, 11 the horizontal
-    # qP speed, 12 θ
-    function moduli(ρ, vp, vs, qp, qs, ε, δ, γ, θ)
+    # qP speed, 12 θ, then the constants of a general tensor (`names`)
+    function moduli(ρ, vp, vs, qp, qs, ε, δ, γ, θ, c...)
         tp = NM * zeta / qp
         tsv = iszero(value(vs)) ? zero(tp) : NM * zeta / qs
         V = vti_moduli(ρ, vp, vs, ε, δ, γ, visco_chi(ts, tp, fq_ref), visco_chi(ts, tsv, fq_ref))
-        return (ρ, vp, vs, V..., tp, tsv, vp * sqrt(1 + 2ε), θ)
+        return (ρ, vp, vs, V..., tp, tsv, vp * sqrt(1 + 2ε), θ, c...)
     end
     # (Born: the node fields carry the perturbation δm as tangents, `ss_tangents`; everything below is generic in their type)
-    nodes = ss_tangents((ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn), δm, f -> model_columns(f, part.win[1], 1:1, 2)[2], density_unit, (nx, nz))
+    nodes = ss_tangents((ρn, vpn, vsn, qpn, qsn, εn, δn, γn, θn, something(cij, ())...), δm, f -> model_columns(f, part.win[1], 1:1, 2)[2], density_unit, (nx, nz))
     MD = moduli.(map(A -> sides(A)[1], nodes)...)
     MU = moduli.(map(A -> sides(A)[2], nodes)...)
     dn(q) = getindex.(MD, q)
@@ -1024,7 +1031,7 @@ function ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par=not
     adj(i, k) = ((a, b) for a in max(i - 1, 1):min(i, nx - 1), b in max(k - 1, 1):min(k, nz - 1))
     Wv = [sum(Jc[a, b] for (a, b) in adj(i, k)) / 4 for i in 1:nx, k in 1:nz]
     nodemed() = ss_nodemed(dn, up)
-    return (; nx, nz, gx, gxg, Zw, Zm, f, rows, below, nodes, moduli, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv,
+    return (; nx, nz, gx, gxg, Zw, Zm, f, rows, below, nodes, moduli, attenuation, tti, general, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv,
             Jc, adj, Wv, nodemed, part)
 end
 
@@ -1068,7 +1075,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
     S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm, tilted)
-    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv, Jc, adj, Wv, nodemed, part) = S2
+    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, general, ts, dn, up, cellv, xptv, zptv, xξc, zξc, zηc, d1, xξv, zξv, zηv, Jc, adj, Wv, nodemed, part) = S2
     E = eltype(dn(1))                                         # (the node moduli: Float64, or Tan (Born))
     Wx = [sum(Jc[a, c] for a in max(i - 1, 1):min(i, nx - 1)) / 2 for i in 1:nx, c in 1:nz-1]
     Wz = [sum(Jc[c, b] for b in max(k - 1, 1):min(k, nz - 1)) / 2 for c in 1:nx-1, k in 1:nz]
@@ -1100,21 +1107,25 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
     tsv = (dn(10) .+ up(10)) ./ 2
     Gs = merge(metric, vti, (; muv=loc(muv), tsv=attenuation ? loc(tsv) : nothing))
     z(s...) = KernelAbstractions.zeros(backend, FT, s...)
-    if tti
+    if tti || general
         # the rotated C55 of the cells (the parts relaxing with Qp and Qs), their J-weighted means at the vertices (C̄55). A
         # vertex whose cells all have no tilt coupling (Ĉ15 = Ĉ35 = 0, e.g. no tilt) takes C55 of the VTI form: there the
         # Ĉ55 (Πγ)² of the cells cancels, any C̄55 ≥ 0 keeps the energy form, and tilt = 0 is the VTI scheme exactly
+        # (a general tensor: Ĉ the means of the nodes, the coupling Ĉ15, Ĉ35; Kp = Ĉ55, Ks = 0)
         θc = cellv(12)
-        K = [ss_tti2(sincos(θc[I])..., wxc[I], wzc[I], s13c[I], mu55c[I], 0.0, 0.0, 1.0) for I in CartesianIndices(θc)]
-        Kp, Ks = [k[1][3] for k in K], [k[2][3] for k in K]
-        coupled = [any(x -> !iszero(value(x)), (P[1], P[2], S[1], S[2])) for (P, S) in K]     # (Born: at the background)
+        Ĉ = general ? ntuple(q -> cellv(12 + q), 6) : nothing
+        K = general ? nothing : [ss_tti2(sincos(θc[I])..., wxc[I], wzc[I], s13c[I], mu55c[I], 0.0, 0.0, 1.0) for I in CartesianIndices(θc)]
+        Kp, Ks = general ? (Ĉ[6], zero(Ĉ[6])) : ([k[1][3] for k in K], [k[2][3] for k in K])
+        coupled = general ? map((a, b) -> !iszero(a) || !iszero(b), Ĉ[4], Ĉ[5]) :
+                  [any(x -> !iszero(value(x)), (P[1], P[2], S[1], S[2])) for (P, S) in K]     # (Born: at the background)
         vti_form(i, k) = !any(coupled[a, b] for (a, b) in adj(i, k))
         J4 = Jc ./ 4
         C55 = [vti_form(i, k) ? muv[i, k] : sum(J4[a, b] * (Kp[a, b] + Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k]
                for i in 1:nx, k in 1:nz]
         C55t = [vti_form(i, k) ? tsv[i, k] * muv[i, k] :
                 sum(J4[a, b] * (tpc[a, b] * Kp[a, b] + tsc[a, b] * Ks[a, b]) for (a, b) in adj(i, k)) / Wv[i, k] for i in 1:nx, k in 1:nz]
-        Gt = merge(vti, (; Ac=metric.Ac, Bc=metric.Bc, Cc=metric.Cc, mu=loc(mu55c), tilt=loc(θc), Kp=loc(Kp), Ks=loc(Ks), J4=loc(J4)))
+        Gt = general ? (; Ac=metric.Ac, Bc=metric.Bc, Cc=metric.Cc, cij=map(loc, Ĉ), Kp=loc(Kp), Ks=nothing, J4=loc(J4), tp=nothing, ts=nothing) :
+             merge(vti, (; Ac=metric.Ac, Bc=metric.Bc, Cc=metric.Cc, mu=loc(mu55c), tilt=loc(θc), Kp=loc(Kp), Ks=loc(Ks), J4=loc(J4)))
         Gv = (; C55=loc(C55), C55t=attenuation ? loc(C55t) : nothing, iWv=loc(1 ./ Wv))
         tfields = merge((; Exz=z(nx, nz), Yxz=z(nx - 1, nz - 1)),
                         attenuation ? (; Hxz=z(nx - 1, nz - 1)) : (;))
@@ -1145,7 +1156,7 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
               iW=(1 ./ Jc, 1 ./ Jc, 1 ./ Wv), grec=(Grec.lam, Grec.mu), greck=(tc, tc), rec_strain=ss_strain_psv, vnames=(:x, :z),
               snames=(:xx, :zz, :xz), ksponge=f -> ((f((false, true)), f((true, false))), (f(tc), f(tv))))
     # (`host`: what the gradients need of the setup, `ssbp_coefficients_adjoint`)
-    return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, ranges,
+    return merge(layout, (; nx, nz, gx, Zm, Zw, rows, attenuation, tti, general, ts, F, G, Grec, vel, str, ckfields, momentum!, stress!, ranges,
                           pmlmem=(s=(:exx, :ezz, :gx, :gz), m=(:vxx, :vxz, :vzx, :vzz)), iMx, iMz, Jc, Wv,
                           host=(; S2, Wx, Wz, absorber),
                           nd, divrot, nodemed, dev, loc, z), ss_layout(part))
