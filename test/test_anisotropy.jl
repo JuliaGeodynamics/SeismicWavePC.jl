@@ -258,6 +258,7 @@ end
     @test_throws "are in GPa" simulate(with2(map(A -> 1e9 .* A, Base.structdiff(cm.fields, NamedTuple{(:rho, :Z)}))); ek...)
     psv = CartData(cm.x.val, cm.y.val, cm.z.val, merge((; rho=cm.fields.rho), NamedTuple{SW.CIJ_PSV}(map(k -> cm.fields[k], SW.CIJ_PSV))))
     @test_throws "background" simulate(psv; ek..., sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0))
+    @test_throws "SH (wave = :sh) needs c44, c46 and c66" simulate(psv; ek..., wave=:sh, sources=fy2)
     @test_throws "needs grid = :curvilinear" simulate(cm; ek..., grid=:staggered, dt=0.01, nt=1)
     @test_throws "no misfit gradients" misfit_gradient(cm, simulate(cm; ek..., stations=st2); grid=:curvilinear, tmax=0.1, sources=mt2)
     @test_throws "no Born" born(cm, cm; grid=:curvilinear, tmax=0.1, sources=mt2, stations=st2)

@@ -427,6 +427,8 @@ function cij_columns(f, Zw, names, density_unit, aniso)
     aniso || error("the DistributedModel returns c11 … c66: create it with `anisotropy = true`")
     names === CIJ || all(k -> !haskey(f, k) || all(iszero, f[k]), (:c14, :c16, :c34, :c36, :c45, :c56)) ||
         error("2D: c14, c16, c34, c36, c45 and c56 must be zero (the x-z plane must be a symmetry plane); use a 3D model")
+    names === CIJ_SH && !(haskey(f, :c44) && haskey(f, :c66)) &&
+        error("SH (wave = :sh) needs c44, c46 and c66 of the elastic tensor (an omitted c46 is 0): the model has no $(haskey(f, :c44) ? :c66 : :c44)")
     ρ = f.rho .* (density_unit === :g_cm3 ? 1e3 : 1.0)
     c(k) = haskey(f, k) ? 1e9 .* Float64.(f[k]) : zeros(size(ρ))          # [Pa]
     C = map(c, names)
