@@ -200,6 +200,7 @@ end
         g = reciprocal_green(m, rcv, [Station("P", p...)]; kw..., component=:z, trise=0.3, displacement=true)
         @test g.components == (:p, :fx, :fz)
         v = seismogram(g, 1, src)                                     # reciprocity
+        @test_throws "isotropic" seismogram(g, 1, DoubleCoupleSource(p...; Mw=3.0, strike=30, dip=60, rake=70, trise=0.3))
         err = maximum(abs, v .- forward.v[:, 2, 1]) / maximum(abs, forward.v[:, 2, 1])
         println("acoustic reciprocity: relative error ", err)
         @test err < 0.06                                    # (the tolerance of the elastic test)

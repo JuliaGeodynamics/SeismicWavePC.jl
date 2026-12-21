@@ -1183,7 +1183,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         r0 = H.kmap[1, 2] - 2                                       # (the mesh row of node k: r0 + k)
         sponge = absorber === :cerjan ? (; gs=loc([cerjan_factor(i + ow, nx, na) * cerjan_factor(r0 + k, typemax(Int), na) for i in 1:nw, k in 1:H.nz])) : (;)
         ac && return merge((; V1=z(), V2=z(), P=z(), J=loc(H.J), Jx=loc(H.Jx), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam), a1=loc(H.a1),
-                            a2=loc(H.a2), hξ=FT(hξ), hη=FT(H.hη), ox, nxg=nx, fluid=H.fluid), sponge, player)
+                            a2=loc(H.a2), hξ=FT(hξ), hη=FT(H.hη), ox, nxg=nx), sponge, player)
         sh && return merge((; V1=z(), S1=z(), S2=z(), J=loc(H.J), Jx=loc(H.Jx), iρJ=loc(1 ./ (H.ρ .* H.J)), mu=loc(H.mu55), mu66=loc(H.mu66),
                             ts=attenuation ? loc(H.taus) : nothing, a1=loc(H.a1), hξ=FT(hξ), hη=FT(H.hη), ox, nxg=nx, fluid=H.fluid), tiltf,
                            attenuation ? (; R1=KernelAbstractions.zeros(backend, FT, NM, nl, H.nz), R2=KernelAbstractions.zeros(backend, FT, NM, nl, H.nz)) : (;),
@@ -1444,7 +1444,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
     # (MPI: a missing or unreadable file of one process raises the error on all (`ss_collective`), and their steps must agree)
     restart && ss_collective(() -> (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp"), par)
-    fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^([VSR][0-9]+|P)$", string(k)))..., pml_arrays(B)...)
+    fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^[VSR][0-9]+$", string(k)))..., pml_arrays(B)...)
     state = (Iterators.flatten(map(fields_of, blocks))..., rec, acc, prev,
              (planes === nothing ? () : Iterators.flatten((p.U, p.PK) for p in planes))...)
     it0 = restart ? ss_collective(() -> load_state!(state, ckp, nt), par) + 1 : 1

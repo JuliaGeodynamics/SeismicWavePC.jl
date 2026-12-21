@@ -741,7 +741,6 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     me = par === nothing ? 0 : par.me
     verbose = verbose && me == 0
     kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump, par, δm, tilted)
-    wave === :acoustic && snapshots !== nothing && error("sbp = :staggered, wave = :acoustic: no snapshot planes (yet)")
     O = dims == 3 ? ssbp3_operators(model; kw..., acoustic=wave === :acoustic) : wave === :sh ? ssbp_sh_operators(model; kw...) :
         wave === :acoustic ? ssbp_acoustic_operators(model; kw...) : ssbp_operators(model; kw...)
     (; N, gax, Zm, F, vel, str, momentum!, stress!, off, gsz, ownr) = O

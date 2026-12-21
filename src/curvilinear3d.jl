@@ -635,7 +635,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         sponge = absorber === :cerjan ? (; gs=loc([cerjan_factor(i + ow, nx, na) * cerjan_factor(j + owy, ny, na) * cerjan_factor(r0 + k, typemax(Int), na)
                                                    for i in 1:nwx, j in 1:nwy, k in 1:H.nz])) : (;)
         ac && return merge((; V1=z(), V2=z(), V3=z(), P=z(), J=loc(H.J), Jx=loc(H.Jx), Jy=loc(H.Jy), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam),
-                            a1=loc(H.a1), a2=loc(H.a2), a3=loc(H.a3), hξ=FT(hξ), hψ=FT(hψ), hη=FT(H.hη), ox, oy, nxg=nx, nyg=ny, fluid=H.fluid), sponge, player)
+                            a1=loc(H.a1), a2=loc(H.a2), a3=loc(H.a3), hξ=FT(hξ), hψ=FT(hψ), hη=FT(H.hη), ox, oy, nxg=nx, nyg=ny), sponge, player)
         merge((; V1=z(), V2=z(), V3=z(), S11=z(), S22=z(), S33=z(), S23=z(), S13=z(), S12=z(), G1=z(), G2=z(), G3=z(), J=loc(H.J),
                Jx=loc(H.Jx), Jy=loc(H.Jy), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam), mu=loc(aniso ? H.mu55 : H.mu),
                tp=attenuation ? loc(H.taup) : nothing, ts=attenuation ? loc(H.taus) : nothing, a1=loc(H.a1), a2=loc(H.a2),
@@ -877,7 +877,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
     # (MPI: a missing or unreadable file of one process raises the error on all (`ss_collective`), and their steps must agree)
     restart && ss_collective(() -> (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp"), par)
-    fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^([VSR][0-9]+|P)$", string(k)))..., pml_arrays(B)...)
+    fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^[VSR][0-9]+$", string(k)))..., pml_arrays(B)...)
     state = (Iterators.flatten(map(fields_of, blocks))..., rec, acc, prev,
              (planes === nothing ? () : Iterators.flatten((p.U, p.PK) for p in planes))...)
     it0 = restart ? ss_collective(() -> load_state!(state, ckp, nt), par) + 1 : 1

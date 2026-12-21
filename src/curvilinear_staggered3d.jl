@@ -272,7 +272,6 @@ end
 @inline Base.@propagate_inbounds function ssac3_q!(F, G, i, j, k)
     (; P, Qx, Qy) = F
     nx, ny, nz = ss3_nodes(F)
-    T = eltype(Qx)
     j < ny && (Qx[i, j, k] = ssac3_qx(G.BxWc, P, i, j, k, nx, nz))
     i < nx && (Qy[i, j, k] = ssac3_qy(G.ByWc, P, i, j, k, ny, nz))
     return nothing

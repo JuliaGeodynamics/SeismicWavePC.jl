@@ -61,7 +61,10 @@ Velocity [m/s] of the receiver component of `green` for `source` at point `n`, b
 point `n`; its time function is the one of the Green's functions).
 """
 function seismogram(g::ReciprocalGreen, n::Integer, s::MomentTensorSource)
-    :p in g.components && return s.M0 * s.M[3] .* g.G[:, 1, n]      # (wave = :acoustic: the volumetric strain, isotropic sources)
+    if :p in g.components                             # (wave = :acoustic: the volumetric strain, isotropic sources)
+        isotropic(s.M, 3) || error("seismogram: acoustic Green's functions take only isotropic moment tensors (ExplosionSource)")
+        return s.M0 * s.M[3] .* g.G[:, 1, n]
+    end
     names = (:xx, :yy, :zz, :yz, :xz, :xy)
     return sum(s.M0 * s.M[findfirst(==(c), names)] .* g.G[:, m, n] for (m, c) in enumerate(g.components) if c in names)
 end

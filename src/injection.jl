@@ -207,9 +207,10 @@ function background_layers(med, g::Grid{N}, box; acoustic=false) where {N}
     end
     s = acoustic ? λ : μ                                          # (the medium of the background: solid, or fluid)
     ks = findfirst(k -> s[k] > 0, H+1:H+nz)
-    ks === nothing && error("TeleseismicWave: no solid rock below the box")
+    ks === nothing && error(acoustic ? "TeleseismicWave: no fluid (vp > 0) below the box" : "TeleseismicWave: no solid rock below the box")
     ks += H
-    all(k -> s[k] > 0, ks:H+nz) || error("TeleseismicWave: no water or air below the surface of the background (vs > 0)")
+    all(k -> s[k] > 0, ks:H+nz) || error(acoustic ? "TeleseismicWave: no air below the surface of the background (vp > 0)" :
+                                          "TeleseismicWave: no water or air below the surface of the background (vs > 0)")
     any(k -> λ[k] > 0 || μ[k] > 0, H+1:ks-1) && error("TeleseismicWave: water is not supported in the background")
     zs = g.zf[ks-1]
     tops, r, l, m = Float64[], Float64[], Float64[], Float64[]
