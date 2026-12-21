@@ -265,16 +265,16 @@ The table `A` at the 0-based fractional column `d` and time step `f` (bilinear; 
 fraction (`tf_steps`).
 """
 Base.@propagate_inbounds function tf_interp(A, d, f)
-    jt = floor(Int, f)
+    jt = floor(Int, value(f))
     return tf_interp_at(A, d, jt, f - jt)
 end
 Base.@propagate_inbounds function tf_interp(A, d, f::Tuple)
-    fl = floor(f[2])
+    fl = floor(value(f[2]))                          # (Born: the index from the value; the weight keeps the tangent)
     return tf_interp_at(A, d, Int(f[1]) + unsafe_trunc(Int, fl), f[2] - fl)
 end
 Base.@propagate_inbounds function tf_interp_at(A, d, jt, a)
     T = eltype(A)
-    jz = floor(Int, d)
+    jz = floor(Int, value(d))
     u = d - jz
     (jz < 0 || jz + 1 > size(A, 2)) && return zero(T)
     jz + 2 > size(A, 2) && (u = zero(u))             # (the last column)
@@ -524,7 +524,7 @@ Base.@propagate_inbounds function tf_grad_stress!(G, A, blocks, Mv, W, t, dt, ::
             P6 = (a.S11[I], a.S22[I], a.S33[I], a.S23[I], a.S13[I], a.S12[I])
         end
         B = blocks[b]
-        tf_grad_tti!(G[b], I, P6, e6, map(X -> X[I], Mv[b]), B.tilt[I], kind === :p3d ? B.azim[I] : z, dt, kind === :p3d)
+        tf_grad_tti!(G[b], I, P6, e6, (Mv[b][1][I], Mv[b][2][I], Mv[b][3][I], Mv[b][4][I], Mv[b][5][I]), B.tilt[I], kind === :p3d ? B.azim[I] : z, dt, kind === :p3d)
         return nothing
     end
     if kind === :psv
