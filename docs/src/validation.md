@@ -343,8 +343,9 @@ The tests also check:
 ## Acoustic solver (`wave = :acoustic`)
 
 The acoustic solvers give the seismograms of the elastic solvers with `vs = 0` on the same grid, to rounding (the tests
-require relative differences below 10⁻⁸): 2D on all three grids (the curvilinear models with topography and a curved
-interface, impedance boundaries and PML), 3D on both curvilinear solvers, and the misfit gradients on the staggered grid.
+require relative differences below 10⁻⁸; measured for the misfit gradients: 3.5·10⁻¹⁵): 2D on all three grids (the
+curvilinear models with topography and a curved interface, impedance boundaries and PML), 3D on both curvilinear solvers,
+and the misfit gradients on the staggered grid.
 Against the exact solution of a fluid half-space (an explosion 1 km below the free surface, the direct wave and its image,
 vp = 2 km/s), the relative L2 error of the pressure at three stations is:
 
@@ -355,8 +356,8 @@ vp = 2 km/s), the relative L2 error of the pressure at three stations is:
 | collocated SBP | 61 × 61 nodes, dz = 100 m (81 × 81, 75 m) | 4.5 % (1.1 %) |
 
 The misfit gradients (with respect to `rho`, `vp` and the sources, also with a teleseismic wave) agree with central
-differences to 10⁻⁹ – 10⁻⁸ (relative; 10⁻⁶ with a teleseismic wave, whose model must stay layered along the box boundary:
-tiny steps), and Born modelling and the gradients pass the dot test to 10⁻¹⁰ on all three solvers.
+differences to 10⁻⁹ – 10⁻⁸ (relative; a few 10⁻⁶ with a teleseismic wave, whose model must stay layered along the box
+boundary: tiny steps), and Born modelling and the gradients pass the dot test to 10⁻¹⁰ on all three solvers.
 
 ## References
 
