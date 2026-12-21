@@ -110,7 +110,7 @@ Keyword arguments
   `sbp = :staggered` experimental, as there). Also with a `DistributedModel`, [`born`](@ref) (δm: `rho`, `vp`),
   [`reciprocal_green`](@ref) and [`misfit_gradient`](@ref) (`method = :adjoint`; the gradient fields `rho`, `vp`; also
   with a `TeleseismicWave`). Not (yet) with attenuation, `method = :ad`, `derivatives`, netCDF `snapshots`, checkpoints,
-  `periodic` and `interpolation = :sinc`.
+  `periodic` and `interpolation = :sinc`; `free_surface` and `dh` are ignored.
 - `grid = :auto`: a deformed 2D model (a terrain-following mesh, see [`curvilinear_mesh`](@ref)) runs on a curvilinear grid
   ([`SeismicWavePC.simulate_curvilinear`](@ref): SBP finite differences, the free surface at the true topography),
   any other on the staggered grid; `:curvilinear` or `:staggered` to choose. On curvilinear grids `sbp = :collocated`
@@ -208,7 +208,7 @@ function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
         get(kwargs, k, nothing) === nothing || no("no `$k` (yet)")
     end
     get(kwargs, :restart, false) && no("no restart (yet)")
-    get(kwargs, :periodic, false) === false || no("no periodic boundaries (yet)")
+    any(Bool, get(kwargs, :periodic, false)) && no("no periodic boundaries (yet)")
     srcs = get(kwargs, :sources, MomentTensorSource[])
     for s in (srcs isa Union{MomentTensorSource,ForceSource,PlaneWave,TeleseismicWave} ? [srcs] : srcs)
         s isa Union{PlaneWave,TeleseismicWave} && (s.wave === :p || no("an acoustic medium has no S waves (wave = :p)")) && continue
