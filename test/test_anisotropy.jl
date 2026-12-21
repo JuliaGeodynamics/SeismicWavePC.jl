@@ -76,4 +76,66 @@ end
         e = Tuple(randn(Xoshiro(2), length(v)))
         @test collect(SW.cij_rate(map(k -> [A[SW.cij_pair(k)...]], SW.cij_names(v)), 1, e)) ≈ A[collect(v), collect(v)] * collect(e) rtol = 1e-14
     end
+
+    # Cij from a TTI medium = the TTI run, an isotropic tensor = the isotropic run (to rounding): topography, an interface,
+    # Thomsen parameters that jump there and a smoothly varying tilt (zero at the absorbing sides and bottom: the impedance
+    # terms of TTI take the speeds of the axis frame)
+    hill, moho = x -> 1.0 * exp(-x^2 / 10), x -> -4.0 + 0.5 * sin(2π * x / 10)
+    function smooth(mesh)                    # (2D: Y = 0; the azimuth is dropped)
+        X, Y, Z = mesh.x.val, mesh.y.val, mesh.z.val
+        low = Z .< moho.(X) .- 1e-9
+        o = ones(size(Z))
+        iso = (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2))
+        th = (; epsilon=ifelse.(low, 0.1, 0.2), delta=0.05 .* o, gamma=ifelse.(low, 0.08, 0.15),
+              tilt=@.(35 * max(0, 1 - (X^2 + Y^2 + (Z + 4)^2) / 25)), azimuth=@.(40 + 10 * X))
+        return iso, th
+    end
+    cijof(iso, th) = merge((; rho=iso.rho), thomsen_cij(iso.rho, iso.vp, iso.vs; th...))
+    rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
+    "The relative differences Cij - TTI and isotropic Cij - isotropic (the time step of the TTI and the isotropic run)."
+    function compare(mesh, lay, srcs, sts; kw...)
+        iso, th0 = lay(mesh)
+        th = size(mesh.z.val, 2) == 1 ? Base.structdiff(th0, NamedTuple{(:azimuth,)}) : th0
+        run(f; o...) = simulate(addfield(mesh, f); grid=:curvilinear, T=Float64, verbose=false, sources=srcs, stations=sts, kw..., o...)
+        rt, ri = run(merge(iso, th)), run(iso)
+        return rel(run(cijof(iso, th); dt=rt.t[2] - rt.t[1]).v, rt.v), rel(run(cijof(iso, (;)); dt=ri.t[2] - ri.t[1]).v, ri.v)
+    end
+    m2 = curvilinear_mesh(range(-10, 10, length=81), [hill, moho]; dz=0.25, bottom=-12)
+    st2 = [Station("a", 3.0, 0.0, 0.0; surface=true), Station("b", -2.0, 0.0, -6.0)]
+    mt2 = MomentTensorSource(1.0, 0.0, -3.0, 1e15, (1.0, 0.8, 0.5, 0.3, 0.3, 0.2); trise=0.8)
+    fy2 = ForceSource(1.0, 0.0, -3.0; fy=1e15, trise=0.8)
+    for (wave, src, ab) in ((:psv, mt2, :impedance), (:sh, fy2, :impedance), (:psv, mt2, :pml))
+        e = compare(m2, smooth, src, st2; wave, absorber=ab, tmax=4.0)
+        println("collocated 2D $wave $ab: Cij - TTI ", e[1], ", isotropic Cij - isotropic ", e[2])
+        @test all(<(1e-9), e)
+    end
+
+    # errors
+    o2 = ones(size(m2.z.val))
+    iso2, th2 = smooth(m2)
+    cm = addfield(m2, cijof(iso2, Base.structdiff(th2, NamedTuple{(:azimuth,)})))
+    ek = (; grid=:curvilinear, tmax=0.1, sources=mt2, verbose=false)
+    with2(f) = CartData(cm.x.val, cm.y.val, cm.z.val, merge(cm.fields, f))
+    @test_throws "cannot be combined with epsilon" simulate(with2((; gamma=0.1 .* o2)); ek...)
+    @test_throws "replace vp and vs" simulate(with2((; vp=iso2.vp)); ek...)
+    @test_throws "upper triangle" simulate(with2((; c31=o2)); ek...)
+    @test_throws "no Qp, Qs" simulate(with2((; Qp=100 .* o2)); ek...)
+    @test_throws "symmetry plane" simulate(with2((; c16=o2)); ek...)
+    @test_throws "not positive definite" simulate(with2((; c55=0 .* o2)); ek...)
+    @test_throws "not positive definite" simulate(with2((; c46=10 .* cm.fields.c44)); ek..., wave=:sh, sources=fy2)
+    @test_throws "are in GPa" simulate(with2(map(A -> 1e9 .* A, Base.structdiff(cm.fields, NamedTuple{(:rho, :Z)}))); ek...)
+    @test_throws "no TeleseismicWave" simulate(cm; ek..., sources=TeleseismicWave(:p; angle=20.0, box=(-4.0, 4.0, -8.0), trise=1.0))
+    @test_throws "needs grid = :curvilinear" simulate(cm; ek..., grid=:staggered, dt=0.01, nt=1)
+    @test_throws "no misfit gradients" misfit_gradient(cm, simulate(cm; ek..., stations=st2); grid=:curvilinear, tmax=0.1, sources=mt2)
+    @test_throws "no Born" born(cm, cm; grid=:curvilinear, tmax=0.1, sources=mt2, stations=st2)
+    X1, Z1 = m2.x.val[:, 1, 1], m2.z.val
+    dm(; kw...) = DistributedModel((ix, iy) -> merge(map(A -> A[ix, iy, :], cm.fields), (; Z=Z1[ix, iy, :])), X1, [0.0], size(cm)[3]; kw...)
+    @test_throws "no Qp, Qs" simulate(dm(; anisotropy=true); ek..., grid=:auto)
+    @test_throws "anisotropy = true" simulate(dm(; attenuation=false); ek..., grid=:auto)
+    @test simulate(dm(; attenuation=false, anisotropy=true); ek..., grid=:auto, stations=st2, dt=0.01).v == simulate(cm; ek..., stations=st2, dt=0.01).v
+    flat = CartData(xyz_grid(range(-10, 10, length=51), 0, range(-10, 0, length=26))..., (; rho=fill(2600.0, 51, 1, 26), c11=fill(70.0, 51, 1, 26)))
+    @test_throws "needs grid = :curvilinear" simulate(flat; dt=0.001, nt=1, sources=mt2, verbose=false)
+    fax = (x=range(-10, 10, length=51), y=[0.0], z=range(-10, 0, length=26))
+    @test_throws "curvilinear DistributedModel" simulate(DistributedModel((ix, iy) -> map(A -> A[ix, iy, :], flat.fields), fax.x, fax.y, fax.z; anisotropy=true);
+                                                          dt=0.001, nt=1, sources=mt2, verbose=false)
 end

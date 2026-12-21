@@ -208,6 +208,7 @@ function model_block(model::DistributedModel, S::NTuple{M,UnitRange{Int}}, ::Val
         return fill(Inf, sz)
     end
     any(f -> haskey(fields, f), (:tilt, :azimuth)) && error("a tilted symmetry axis (TTI) needs a curvilinear DistributedModel")
+    has_cij(fields) && error("a general elastic tensor (c11 … c66) needs a curvilinear DistributedModel")
     !aniso && any(f -> haskey(fields, f), (:epsilon, :delta, :gamma)) &&
         error("the DistributedModel returns Thomsen parameters: create it with `anisotropy = true`")
     rho = field(:rho)

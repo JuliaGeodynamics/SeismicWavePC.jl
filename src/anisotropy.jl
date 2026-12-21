@@ -440,17 +440,17 @@ function cij_columns(f, Zw, names, density_unit, aniso)
     end
     bad = filter(>(0), fetch.([Threads.@spawn firstbad(ch) for ch in Iterators.partition(eachindex(ρ), cld(length(ρ), Threads.nthreads()))]))
     if !isempty(bad)
-        L = first(bad)
-        S = [C[cij_tri(minmax(a, b)...)][L] / 1e9 for a in 1:n, b in 1:n]
-        v = [cij_pair(names[cij_tri(a, a)])[1] for a in 1:n]
-        error("the elastic tensor is not positive definite at node $(Tuple(CartesianIndices(ρ)[L])) (z = $(Zw[L]) km) of the model: " *
-              "the block of the Voigt indices $v is $S GPa (fluids, c44 = c55 = c66 = 0, are not supported)")
+        Lb = first(bad)                          # (names not used in `firstbad`: its variables stay its own)
+        blk = [C[cij_tri(minmax(a, b)...)][Lb] / 1e9 for a in 1:n, b in 1:n]
+        vi = [cij_pair(names[cij_tri(a, a)])[1] for a in 1:n]
+        error("the elastic tensor is not positive definite at node $(Tuple(CartesianIndices(ρ)[Lb])) (z = $(Zw[Lb]) km) of the model: " *
+              "the block of the Voigt indices $vi is $blk GPa (fluids, c44 = c55 = c66 = 0, are not supported)")
     end
     sh = names === CIJ_SH
-    cp, cs, ch = sh ? (c(:c66), c(:c44), c(:c66)) : (c(:c33), c(:c55), c(:c66))
+    cp, cs, c6 = sh ? (c(:c66), c(:c44), c(:c66)) : (c(:c33), c(:c55), c(:c66))
     vp, vs = sqrt.(cp ./ ρ) ./ 1e3, sqrt.(cs ./ ρ) ./ 1e3
     all(v -> 0.05 <= v <= 30, vp) || error("c11 … c66 are in GPa (and rho in $(density_unit === :g_cm3 ? "g/cm³" : "kg/m³")): " *
                                           "√($(sh ? :c66 : :c33)/ρ) = $(extrema(vp)) km/s")
     epsilon = sh ? zeros(size(ρ)) : (c(:c11) .- cp) ./ 2cp
-    return merge(f, (; vp, vs, epsilon, gamma=(ch .- cs) ./ 2cs)), C
+    return merge(f, (; vp, vs, epsilon, gamma=(c6 .- cs) ./ 2cs)), C
 end

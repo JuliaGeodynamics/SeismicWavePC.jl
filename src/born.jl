@@ -86,6 +86,7 @@ one process (not yet with MPI), also with a teleseismic wave (its incoming field
 function born(model::CartData, δm::CartData; T::Type{<:AbstractFloat}=Float32, kwargs...)
     bad = intersect(keys(kwargs), (:snapshots, :callback, :checkpoint, :restart, :driver))
     isempty(bad) || error("born does not take the keywords $(join(bad, ", "))")
+    has_cij(model.fields) && error("a general elastic tensor (c11 … c66): no Born modelling (yet)")
     size(δm) == size(model) || error("δm must be on the grid of the model (size $(size(model)), got $(size(δm)))")
     keys(δm.fields) ⊆ (:rho, :vp, :vs, :Qp, :Qs, :epsilon, :delta, :gamma, :tilt, :azimuth, :z, :Z) ||    # (z, Z: the heights of curvilinear meshes)
         error("δm may have the fields rho, vp, vs, Qp, Qs (and epsilon, delta, gamma, tilt, azimuth), got $(keys(δm.fields))")

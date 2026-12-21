@@ -142,13 +142,14 @@ Keyword arguments
 """
 function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolation=:cell, free_surface=:openswpc, grid=:auto,
                   derivatives=false, dh=nothing, check_resolution=true, kwargs...)
-    check_resolution && model isa CartData && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
+    check_resolution && model isa CartData && !has_cij(model.fields) && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
     derivatives && return simulate_derivatives(model, dh; wave, interpolation, free_surface, grid, kwargs...)
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
     if (model isa CartData && (grid === :curvilinear || (grid === :auto && is_curvilinear(model)))) || (model isa DistributedModel && is_curvilinear(model))
         return size(model)[2] == 1 ? simulate_curvilinear(model; wave, kwargs...) : simulate_curvilinear3d(model; kwargs...)
     end
     has_tilt(model) && error("a tilted symmetry axis (`tilt`, `azimuth`: TTI) needs grid = :curvilinear (also for flat surfaces)")
+    model isa CartData && has_cij(model.fields) && error("a general elastic tensor (c11 … c66) needs grid = :curvilinear (also for flat surfaces)")
     mode = size(model)[2] == 1 ? wave : :p3d
     mode in (:psv, :sh, :p3d) || error("wave must be :psv or :sh, got :$wave")
     interpolation in (:cell, :sinc) || error("interpolation must be :cell or :sinc, got :$interpolation")

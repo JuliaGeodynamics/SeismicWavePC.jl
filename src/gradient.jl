@@ -55,6 +55,7 @@ function misfit_gradient(model::CartData, observed::Seismograms; method=:adjoint
                          mute=nothing, illumination=false, kwargs...)
     bad = intersect(keys(kwargs), (:stations, :snapshots, :callback, :checkpoint, :restart, :driver))
     isempty(bad) || error("misfit_gradient does not take the keywords $(join(bad, ", "))")
+    has_cij(model.fields) && error("a general elastic tensor (c11 … c66): no misfit gradients (yet)")
     method in (:adjoint, :ad) || error("method must be :adjoint or :ad, got :$method")
     K = checkpoint_steps === nothing ? nothing : Int(checkpoint_steps)
     illumination && method === :ad && error("illumination = true needs method = :adjoint")

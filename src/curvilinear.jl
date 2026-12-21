@@ -932,7 +932,9 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     # on either side (the metric of the halo nodes, sources and stations near the subdomain)
     wa, wb = max(1, ia - CV_WINDOW), min(nx, ib + CV_WINDOW)
     ow, nw = wa - 1, wb - wa + 1
-    Zw, f = model_columns(model, wa:wb, 1:1, 2)
+    Zw, f0 = model_columns(model, wa:wb, 1:1, 2)
+    f, cij = cij_columns(f0, Zw, sh ? CIJ_SH : CIJ_PSV, density_unit, has_anisotropy(model))   # (a general tensor, anisotropy.jl)
+    general = cij !== nothing
     Zm = 1e3 .* Zw
     all(>(0), diff(Zm; dims=2)) || error("curvilinear grid: z must increase with the row index (and rows must not touch)")
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
@@ -944,7 +946,10 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     qp = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, nw, nzt)
     qs = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, nw, nzt)
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
-    aniso = has_anisotropy(model)                               # VTI: Thomsen ε, δ, γ
+    general && attenuation && error("a general elastic tensor (c11 … c66) is elastic: no Qp, Qs (a DistributedModel: attenuation = false)")
+    general && driver !== nothing && error("a general elastic tensor (c11 … c66): no misfit gradients or Born modelling (yet)")
+    general && !isempty(tws) && error("a general elastic tensor (c11 … c66): no TeleseismicWave (yet)")
+    aniso = has_anisotropy(model) && !general                   # VTI: Thomsen ε, δ, γ
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(nw, nzt)
     ε, δ, γ = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
     tti = haskey(f, :tilt)                                      # TTI: the symmetry axis tilted in the x-z plane
@@ -961,7 +966,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     Hξ = sbp_weights(nx, hξ)
     hostblocks = map(1:length(edges)-1) do b
         r = edges[b]:edges[b+1]
-        m = map(A -> copy(A[:, r]), (ρ, vp, vs, qp, qs, ε, δ, γ, θ))
+        m = map(A -> copy(A[:, r]), (ρ, vp, vs, qp, qs, ε, δ, γ, θ, something(cij, ())...))
         kmap = [r[k] for i in 1:nw, k in eachindex(r)]       # the model row of the material of each node (gradients)
         for (j, side, src) in ((b - 1, false, 2), (b, true, length(r) - 1))
             1 <= j <= length(rows) || continue
@@ -1018,7 +1023,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
             end
         end
         (; nz, hη, Z=Zb, J, Jx, ρ=bρ, lam, mu, taup, taus, a1, a2, vp=bvp, vs=bvs, ε=bε, δ=bδ, γ=bγ, wx, wz, s13, mu55, mu66, θ=bθ, kmap, da,
-         fluid=block_fluid(bvs[ia-ow:ib-ow, :], b, par))
+         fluid=block_fluid(bvs[ia-ow:ib-ow, :], b, par), C=m[10:end])
     end
     nb = length(hostblocks)
     # PML: profiles (identity until the time step is known) and memory variables (side layers: 2na columns; bottom: na rows)
@@ -1044,7 +1049,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         mem = attenuation ? (; R11=KernelAbstractions.zeros(backend, FT, NM, nl, H.nz), R22=KernelAbstractions.zeros(backend, FT, NM, nl, H.nz),
                                R12=KernelAbstractions.zeros(backend, FT, NM, nl, H.nz)) : (;)
         vti = aniso ? (; wx=loc(H.wx), wz=loc(H.wz), s13=loc(H.s13)) : (;)
-        tiltf = tti ? (; tilt=loc(H.θ)) : (;)
+        tiltf = tti ? (; tilt=loc(H.θ)) : general ? (; cij=map(loc, H.C)) : (;)
         r0 = H.kmap[1, 2] - 2                                       # (the mesh row of node k: r0 + k)
         sponge = absorber === :cerjan ? (; gs=loc([cerjan_factor(i + ow, nx, na) * cerjan_factor(r0 + k, typemax(Int), na) for i in 1:nw, k in 1:H.nz])) : (;)
         sh && return merge((; V1=z(), S1=z(), S2=z(), J=loc(H.J), Jx=loc(H.Jx), iρJ=loc(1 ./ (H.ρ .* H.J)), mu=loc(H.mu55), mu66=loc(H.mu66),
