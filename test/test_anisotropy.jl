@@ -142,6 +142,78 @@ end
         @test all(<(1e-9), e)
     end
 
+    ms3 = curvilinear_mesh(range(-6, 6, length=25), range(-5, 5, length=21), [hill3, moho3]; dz=0.5, bottom=-10, sbp=:staggered)
+    e = compare(ms3, layered(smooth3), mt3, st3; sbp=:staggered, absorber=:none, tmax=3.0)
+    println("staggered 3D: Cij - TTI ", e[1], ", isotropic Cij - isotropic ", e[2])
+    @test all(<(1e-9), e)
+
+    # triclinic (no symmetry): the staggered operator v -> M⁻¹ 𝔅ᵀ W C 𝔅 v self-adjoint and negative definite with a random
+    # tensor field; on a plane wave p sin(k n·x) it is -k² Γ(n) p / ρ in the interior (Christoffel), to O(h²)
+    tric(rng) = (B = randn(rng, 6, 6); full(thomsen_cij(2700.0, 6.0, 3.5)) + 2 * (B + B'))
+    C0 = tric(Xoshiro(3))
+    @test isposdef(C0)
+    cfields(C, o) = NamedTuple{SW.CIJ}(map(k -> C[SW.cij_pair(k)...] .* o, SW.CIJ))
+    function K3(O, v)
+        foreach(copyto!, O.vel, v)
+        foreach(S -> fill!(S, 0), O.str)
+        O.stress!(nothing, 1.0)
+        foreach(V -> fill!(V, 0), O.vel)
+        O.momentum!(1.0, false)
+        return map(copy, O.vel)
+    end
+    small = curvilinear_mesh(range(-6, 6, length=13), range(-5, 5, length=11), [hill3, moho3]; dz=1.0, bottom=-10, sbp=:staggered)
+    rng = Xoshiro(4)
+    rf = map(k -> zeros(size(small.z.val)), NamedTuple{SW.CIJ}(SW.CIJ))
+    for I in eachindex(small.z.val)
+        C = C0 + 0.5 * tric(rng) / 4
+        foreach(k -> rf[k][I] = C[SW.cij_pair(k)...], SW.CIJ)
+    end
+    O = SW.ssbp3_operators(addfield(small, merge((; rho=2700 .+ 100 .* rand(rng, size(small.z.val)...)), rf)); absorber=:none)
+    @test O.general
+    M = (O.iMx, O.iMy, O.iMz)
+    ip3(a, b) = sum(sum(a[c] .* b[c] ./ M[c]) for c in 1:3)
+    u, v = map(V -> randn(rng, size(V)), O.vel), map(V -> randn(rng, size(V)), O.vel)
+    @test ip3(u, K3(O, v)) ≈ ip3(K3(O, u), v) rtol = 1e-12
+    @test ip3(v, K3(O, v)) < 0
+    vo(i, j) = i == j ? i : 9 - i - j
+    n = [1.0, 2.0, 3.0] / sqrt(14)
+    Γ = [sum(C0[vo(i, j), vo(q, l)] * n[j] * n[l] for j in 1:3, l in 1:3) for i in 1:3, q in 1:3] .* 1e9
+    p, kw, ρ0 = [0.3, -0.5, 0.8], 2π / 2000, 2700.0
+    function christoffel(h)
+        mesh = curvilinear_mesh(range(-3, 3, step=h), range(-3, 3, step=h), [(x, y) -> 0.0]; dz=h, bottom=-6, sbp=:staggered)
+        o = ones(size(mesh.z.val))
+        O = SW.ssbp3_operators(addfield(mesh, merge((; rho=ρ0 .* o), cfields(C0, o))); absorber=:none)
+        g = (1e3 .* mesh.x.val[:, 1, 1], 1e3 .* mesh.y.val[1, :, 1], 1e3 .* mesh.z.val[1, 1, :])
+        at(d, m) = m == length(g[d]) ? g[d] : (g[d][1:end-1] .+ g[d][2:end]) ./ 2     # (nodes or midpoints)
+        pos(V) = map(d -> at(d, size(V, d)), (1, 2, 3))
+        ph(V) = (P = pos(V); [sin(kw * (n[1] * P[1][i] + n[2] * P[2][j] + n[3] * P[3][q])) for i in axes(V, 1), j in axes(V, 2), q in axes(V, 3)])
+        Kv = K3(O, ntuple(c -> p[c] .* ph(O.vel[c]), 3))
+        ex = -kw^2 .* (Γ * p) ./ ρ0
+        inner(V) = view(V, 4:size(V, 1)-3, 4:size(V, 2)-3, 4:size(V, 3)-3)
+        return maximum(c -> maximum(abs, inner(Kv[c] .- ex[c] .* ph(O.vel[c]))), 1:3) / maximum(abs, ex)
+    end
+    e1, e2 = christoffel(0.25), christoffel(0.125)
+    println("triclinic plane wave: relative error ", e1, " (h = 250 m), ", e2, " (125 m)")
+    @test e1 < 0.05 && e2 < e1 / 3
+
+    # against the collocated solver (as the TTI cross-solver test: about 5 % at 250 m), two triclinic layers and topography
+    function tlay(mesh)
+        low = mesh.z.val .< moho3.(mesh.x.val, mesh.y.val) .- 1e-9
+        C1 = tric(Xoshiro(5))
+        return merge((; rho=ifelse.(low, 2900.0, 2700.0)), NamedTuple{SW.CIJ}(map(k -> ifelse.(low, C1[SW.cij_pair(k)...], C0[SW.cij_pair(k)...]), SW.CIJ)))
+    end
+    srcx = DoubleCoupleSource(-1.0, 0.5, -5.5; Mw=3.0, strike=30, dip=60, rake=70, trise=2.0)
+    stsx = [Station("a", 2.5, 1.5, 0.0; surface=true), Station("c", -3.0, -2.0, -6.5)]
+    mk(sbp) = (m = curvilinear_mesh(range(-7, 7, length=57), range(-7, 7, length=57), [hill3, moho3]; dz=0.25, bottom=-11, sbp); addfield(m, tlay(m)))
+    rc = simulate(mk(:collocated); grid=:curvilinear, tmax=5.6, sources=srcx, stations=stsx, T=Float32, verbose=false)
+    rs = simulate(mk(:staggered); grid=:curvilinear, sbp=:staggered, tmax=5.6, sources=srcx, stations=stsx, T=Float32, verbose=false)
+    at3(r, u) = [(j = clamp(searchsortedlast(r.t, τ), 1, length(r.t) - 1); u[j] + (u[j+1] - u[j]) * (τ - r.t[j]) / (r.t[j+1] - r.t[j])) for τ in 0.05:0.01:5.5]
+    for s in 1:2
+        a, b = reduce(vcat, at3(rs, rs.v[:, c, s]) for c in 1:3), reduce(vcat, at3(rc, rc.v[:, c, s]) for c in 1:3)
+        println("triclinic, staggered against collocated, station $s: ", norm(a - b) / norm(b))
+        @test norm(a - b) / norm(b) < 0.1
+    end
+
     # errors
     o2 = ones(size(m2.z.val))
     iso2, th2 = smooth(m2)
