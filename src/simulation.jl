@@ -205,9 +205,9 @@ function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
     get(kwargs, :periodic, false) === false || no("no periodic boundaries (yet)")
     srcs = get(kwargs, :sources, MomentTensorSource[])
     for s in (srcs isa Union{MomentTensorSource,ForceSource,PlaneWave,TeleseismicWave} ? [srcs] : srcs)
-        s isa PlaneWave && (s.wave === :p || no("an acoustic medium has no S waves (PlaneWave(:s))")) && continue
+        s isa Union{PlaneWave,TeleseismicWave} && (s.wave === :p || no("an acoustic medium has no S waves (wave = :p)")) && continue
         s isa Union{MomentTensorSource,ForceSource} ||
-            no("sources must be ForceSource, ExplosionSource, isotropic MomentTensorSource or PlaneWave(:p) (staggered grid)")
+            no("sources must be ForceSource, ExplosionSource, isotropic MomentTensorSource, TeleseismicWave(:p) or PlaneWave(:p) (staggered grid)")
         s isa MomentTensorSource && !isotropic(s.M, size(model)[2] == 1 ? 2 : 3) &&
             no("an acoustic medium radiates only the isotropic part of a moment tensor; use ExplosionSource")
     end

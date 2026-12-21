@@ -391,9 +391,13 @@ Base.@propagate_inbounds function stress_ac!(F, M, c, vc, dt, P, i, k)
     J = zone_index(P, CartesianIndex(i, k))
     dxVx = ade(P, :axVx, :gxc, J, i, (Vx[i, k] - Vx[i-1, k]) * ax - (Vx[i+1, k] - Vx[i-2, k]) * bx, dt)
     dzVz = ade(P, :azVz, :gzc, J, k, (Vz[i, k] - Vz[i, k-1]) * azf - (Vz[i, k+1] - Vz[i, k-2]) * bzf, dt)
+    pressure_update_ac!(F, M, dt, i, k, dxVx + dzVz)
+end
+"P -= dt λ div (with the sponge factors of the PML zone)."
+Base.@propagate_inbounds function pressure_update_ac!(F, M, dt, i, k, div)
     I = CartesianIndex(i, k)
     gc = M.gx_c[i] * M.gz_c[k]
-    F.P[I] = (F.P[I] - M.lam[I] * (dxVx + dzVz) * dt) * gc
+    F.P[I] = (F.P[I] - M.lam[I] * div * dt) * gc
 end
 
 Base.@propagate_inbounds function stress_ac!(F, M, c, vc, dt, P, i, j, k)
@@ -406,9 +410,12 @@ Base.@propagate_inbounds function stress_ac!(F, M, c, vc, dt, P, i, j, k)
     dxVx = ade(P, :axVx, :gxc, J, i, (Vx[i, j, k] - Vx[i-1, j, k]) * ax - (Vx[i+1, j, k] - Vx[i-2, j, k]) * bx, dt)
     dyVy = ade(P, :ayVy, :gyc, J, j, (Vy[i, j, k] - Vy[i, j-1, k]) * ay - (Vy[i, j+1, k] - Vy[i, j-2, k]) * by, dt)
     dzVz = ade(P, :azVz, :gzc, J, k, (Vz[i, j, k] - Vz[i, j, k-1]) * azf - (Vz[i, j, k+1] - Vz[i, j, k-2]) * bzf, dt)
+    pressure_update_ac!(F, M, dt, i, j, k, dxVx + dyVy + dzVz)
+end
+Base.@propagate_inbounds function pressure_update_ac!(F, M, dt, i, j, k, div)
     I = CartesianIndex(i, j, k)
     gc = M.gx_c[i] * M.gy_c[j] * M.gz_c[k]
-    F.P[I] = (F.P[I] - M.lam[I] * (dxVx + dyVy + dzVz) * dt) * gc
+    F.P[I] = (F.P[I] - M.lam[I] * div * dt) * gc
 end
 
 # explosions (isotropic moment tensors, the mean of the diagonal) add to the pressure

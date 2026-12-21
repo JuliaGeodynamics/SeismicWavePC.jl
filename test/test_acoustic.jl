@@ -95,6 +95,36 @@ end
         println("plane wave: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v))
     end
 
+    # teleseismic P wave (no elastic reference: the elastic injection needs a solid background): a fluid half-space, whose
+    # free surface doubles the vertical velocity (pressure reflection -1), and a two-layer fluid; outside the box only leakage
+    @testset "teleseismic wave (staggered Cartesian)" begin
+        λ, p = 2000.0 * 4.0e6, sind(30) / 2000.0
+        amp, _ = SeismicWavePC.layer_amplitudes(SeismicWavePC.Layers([0.0], [2000.0], [λ], [0.0]), p, :p, 2π, Val(:ac))
+        @test amp[1][1] ≈ -1                                # (P↓ = -P↑ at a free surface)
+        dx = 0.1
+        x = range(dx / 2, step=dx, length=240); z = range(-12 + dx / 2, step=dx, length=122)
+        X, Y, Z = xyz_grid(x, 0, z); air = Z .> 0
+        st = [[Station("S$i", xs, 0.0, 0.0; surface=true) for (i, xs) in enumerate(7.0:2.0:17.0)]; Station("O", 3.0, 0.0, 0.0; surface=true);
+              Station("D", 2.0, 0.0, -6.0)]
+        w = TeleseismicWave(:p; angle=30.0, box=(4.0, 20.0, -8.0), trise=1.0, t0=0.3)
+        kw = (; wave=:acoustic, dt=0.005, nt=900, sources=w, stations=st, verbose=false)
+        hs = CartData(X, Y, Z, (; rho=ifelse.(air, 1.0, 2000.0), vp=ifelse.(air, 0.0, 4.0)))
+        r = simulate(hs; kw...)
+        peak = w.amplitude * maximum(t -> moment_rate(:kupper, t, 0.0, 1.0), range(0, 1, 1001))
+        az = vec(maximum(abs, r.v[:, 2, 1:6]; dims=1))
+        println("teleseismic (Cartesian), half-space: vz / (2 cos 30° v_inc) ", extrema(az ./ (2cosd(30) * peak)),
+                ", vx / vz ", maximum(abs, r.v[:, 1, 1:6]) / maximum(az), ", outside ", maximum(abs, r.v[:, :, 7:8]) / maximum(az))
+        @test all(q -> isapprox(q, 2cosd(30) * peak; rtol=1e-2), az)
+        @test maximum(abs, r.v[:, 1, 1:6]) < 0.05 * maximum(az)
+        @test maximum(abs, r.v[:, :, 7:8]) < 2e-3 * maximum(az)                      # outside the box: only leakage
+        two = CartData(X, Y, Z, (; rho=ifelse.(air, 1.0, ifelse.(Z .> -3, 1500.0, 2000.0)), vp=ifelse.(air, 0.0, ifelse.(Z .> -3, 2.5, 4.0))))
+        r2 = simulate(two; kw...)
+        leak = maximum(abs, r2.v[:, :, 7:8]) / maximum(abs, r2.v[:, :, 1:6])
+        println("teleseismic (Cartesian), two layers: outside the box ", leak)
+        @test leak < 2e-3
+        @test_throws "no S waves" simulate(hs; kw..., sources=TeleseismicWave(:sv; angle=30.0, box=(4.0, 20.0, -8.0), trise=1.0))
+    end
+
     @testset "staggered SBP 2D = elastic fluid" begin
         for absorber in (:impedance, :cerjan, :pml, :mpml)
             a, e = cv_pair(:staggered; absorber)

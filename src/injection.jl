@@ -84,6 +84,13 @@ function layer_waves(ρ, λ, μ, p, ::Val{:psv})
     sz = (ηα, ηβ, -ηα, -ηβ)
     return sz, (b(ηα, (α * p, α * ηα)), b(ηβ, (β * ηβ, -β * p)), b(-ηα, (α * p, -α * ηα)), b(-ηβ, (-β * ηβ, -β * p)))
 end
+"Acoustic (`wave = :acoustic`): P↓, P↑ with (u_x, u_z, σ_zz) (μ = 0)."
+function layer_waves(ρ, λ, μ, p, ::Val{:ac})
+    α = sqrt(λ / ρ)
+    ηα = vslow(α, p)
+    b(sz, d) = (d[1], d[2], λ * (p * d[1] + sz * d[2]))
+    return (ηα, -ηα), (b(ηα, (α * p, α * ηα)), b(-ηα, (α * p, -α * ηα)))
+end
 function layer_waves(ρ, λ, μ, p, ::Val{:sh})
     β = sqrt(μ / ρ)
     ηβ = vslow(β, p)
@@ -109,9 +116,9 @@ function layer_amplitudes(L::Layers, p, wave, ω, ::Val{m}) where {m}
     col(j, w) = j < n ? nw * (j - 1) + w : nw * (n - 1) + w
     rows, cols, vals = Int[], Int[], ComplexF64[]
     rhs = zeros(ComplexF64, nu)
-    inc = m === :sh ? 2 : wave === :p ? 3 : 4             # the incoming (up-going) wave of the half-space
-    traction = m === :psv ? (3, 4) : (2,)
-    cont = m === :psv ? (1, 2, 3, 4) : (1, 2)
+    inc = m === :sh || m === :ac ? 2 : wave === :p ? 3 : 4   # the incoming (up-going) wave of the half-space
+    traction = m === :psv ? (3, 4) : m === :ac ? (3,) : (2,)      # (acoustic: σzz; continuity of u_z and σzz)
+    cont = m === :psv ? (1, 2, 3, 4) : m === :ac ? (2, 3) : (1, 2)
     function add!(r, j, w, at_top, comp, sgn)
         v = sgn * W[j][2][w][comp] * (j == n ? one(ComplexF64) : ph(j, w, at_top))
         if j == n && w == inc
@@ -183,7 +190,7 @@ The horizontally layered background along the box: layers of the cells of a colu
 checked against all cells within 4 cells of the box boundary. Depths are measured from the free surface (`zs`, the top of the
 first solid cell).
 """
-function background_layers(med, g::Grid{N}, box) where {N}
+function background_layers(med, g::Grid{N}, box; acoustic=false) where {N}
     Iref = ntuple(a -> box.ic[a][1] - 4, N - 1)                   # a column outside the box, on its lower side
     col(f) = [f[Iref..., k] for k in axes(f, N)]
     ρ, λ, μ = col(med.rho), col(med.lam), col(med.mu)
@@ -198,10 +205,11 @@ function background_layers(med, g::Grid{N}, box) where {N}
         haskey(med, :wx) && !(med.wx[J...] ≈ med.wz[J...] && med.s13[J...] ≈ -2med.mu[J...] && med.mu66[J...] ≈ med.mu[J...]) &&
             error("TeleseismicWave: the model must be isotropic along the box boundary (VTI only inside the box; at the cell $(J .- H))")
     end
-    ks = findfirst(k -> μ[k] > 0, H+1:H+nz)
+    s = acoustic ? λ : μ                                          # (the medium of the background: solid, or fluid)
+    ks = findfirst(k -> s[k] > 0, H+1:H+nz)
     ks === nothing && error("TeleseismicWave: no solid rock below the box")
     ks += H
-    all(k -> μ[k] > 0, ks:H+nz) || error("TeleseismicWave: no water or air below the surface of the background (vs > 0)")
+    all(k -> s[k] > 0, ks:H+nz) || error("TeleseismicWave: no water or air below the surface of the background (vs > 0)")
     any(k -> λ[k] > 0 || μ[k] > 0, H+1:ks-1) && error("TeleseismicWave: water is not supported in the background")
     zs = g.zf[ks-1]
     tops, r, l, m = Float64[], Float64[], Float64[], Float64[]
@@ -225,6 +233,8 @@ end
 "Components of the fields of a mode with their staggering (cell face in x, [y,] z)."
 injection_components(::Val{:psv}) = (Vx=(true, false), Vz=(false, true), Sxx=(false, false), Szz=(false, false), Sxz=(true, true))
 injection_components(::Val{:sh}) = (Vy=(false, false), Syz=(false, true), Sxy=(true, false))
+injection_components(::Val{:ac}) = (Vx=(true, false), Vz=(false, true), P=(false, false))
+injection_components(::Val{:ac3d}) = (Vx=(true, false, false), Vy=(false, true, false), Vz=(false, false, true), P=(false, false, false))
 injection_components(::Val{:p3d}) = (Vx=(true, false, false), Vy=(false, true, false), Vz=(false, false, true),
                                      Sxx=(false, false, false), Syy=(false, false, false), Szz=(false, false, false),
                                      Syz=(false, true, true), Sxz=(true, false, true), Sxy=(true, true, false))
@@ -239,6 +249,7 @@ function rotation(::Val{:psv}, e, θ)
     return (Vx=((1, ex),), Vy=((1, ey),), Vz=((2, 1.0),), Sxx=((5, ex^2), (6, tx^2)), Syy=((5, ey^2), (6, ty^2)), Szz=((4, 1.0),),
             Syz=((3, ey),), Sxz=((3, ex),), Sxy=((5, ex * ey), (6, tx * ty)))
 end
+rotation(::Val{:ac}, e, θ) = (Vx=((1, e[1]),), Vy=((1, e[2]),), Vz=((2, 1.0),), P=((3, -1.0),))       # (P = -σzz)
 function rotation(::Val{:sh}, e, θ)
     (ex, ey), (tx, ty) = e, θ
     return (Vx=((1, tx),), Vy=((1, ty),), Vz=(), Sxx=((3, 2ex * tx),), Syy=((3, 2ey * ty),), Szz=(), Syz=((2, ty),),
@@ -362,8 +373,10 @@ updates are corrected. `t0` of the wave is the time at which it reaches the box 
 function injection_setup(w::TeleseismicWave, ::Val{mode}, med, g::Grid{N}, na, off, nl, dev, stf, scale, tbeg, dt, nt, ::Type{T}) where {mode,N,T}
     mode === :sh && w.wave !== :sh && error("TeleseismicWave: SH simulations need wave = :sh")
     mode === :psv && w.wave === :sh && error("TeleseismicWave: P-SV simulations need wave = :p or :sv")
+    ac = mode === :ac || mode === :ac3d
+    ac && w.wave !== :p && error("TeleseismicWave: acoustic simulations need wave = :p")
     box = injection_box(w, g, na)
-    L, zs = background_layers(med, g, box)
+    L, zs = background_layers(med, g, box; acoustic=ac)
     kmax = box.kB + 6
     dτ = dt / 4
     # horizontal direction of propagation and the transverse direction (SH polarization)
@@ -385,7 +398,7 @@ function injection_setup(w::TeleseismicWave, ::Val{mode}, med, g::Grid{N}, na, o
     τ1 = tbeg + (nt + 1) * dt - tshift - pmin + 2dt
     e = N == 2 ? (e3[1], 0.0) : e3
     θ = N == 2 ? (0.0, e3[1]) : θ3
-    fk = w.wave === :sh ? Val(:sh) : Val(:psv)
+    fk = ac ? Val(:ac) : w.wave === :sh ? Val(:sh) : Val(:psv)
     rot = rotation(fk, e, θ)
     tab = injection_tables(w, Val(mode), fk, rot, p, L, zs, g, kmax, τ0, τ1, dτ, stf, scale, T)
     W = (; tab=map(dev, tab), τ0=T(τ0), dτ=T(dτ), p=T.(pv), tshift=T(tshift),
@@ -584,9 +597,68 @@ Base.@propagate_inbounds function inject_wave_grad_3d!(G, E, M, c, dt, W, t, i, 
     G.xy[I] += a[6] * vxy
 end
 
+# --- acoustic (2D and 3D by the arity): the divergence of the crossing velocities, the gradient of the crossing pressure
+"Divergence of the incoming velocities crossing the box boundary at the cell (i, k) (acoustic)."
+Base.@propagate_inbounds function injection_strain_ac(M, c, W, t, i, k)
+    two = second_order(k, M.fs_top[i], M.fs_bot[i], M.ob_top[i], M.ob_bot[i])
+    I, ex, ez = CartesianIndex(i, k), CartesianIndex(1, 0), CartesianIndex(0, 1)
+    ax, bx = fd(c[1], two)
+    azf, bzf = fd(coefat(c[3], I), two)
+    o = outside(W, (false, false), I)
+    vx(J) = cross(W, Val(:Vx), (true, false), J, t, o)
+    vz(J) = cross(W, Val(:Vz), (false, true), J, t, o)
+    return (vx(I) - vx(I - ex)) * ax - (vx(I + ex) - vx(I - 2ex)) * bx + (vz(I) - vz(I - ez)) * azf - (vz(I + ez) - vz(I - 2ez)) * bzf
+end
+Base.@propagate_inbounds function injection_strain_ac(M, c, W, t, i, j, k)
+    two = second_order(k, M.fs_top[i, j], M.fs_bot[i, j], M.ob_top[i, j], M.ob_bot[i, j])
+    I = CartesianIndex(i, j, k)
+    ex, ey, ez = CartesianIndex(1, 0, 0), CartesianIndex(0, 1, 0), CartesianIndex(0, 0, 1)
+    ax, bx = fd(c[1], two)
+    ay, by = fd(c[2], two)
+    azf, bzf = fd(coefat(c[4], I), two)
+    o = outside(W, (false, false, false), I)
+    vx(J) = cross(W, Val(:Vx), (true, false, false), J, t, o)
+    vy(J) = cross(W, Val(:Vy), (false, true, false), J, t, o)
+    vz(J) = cross(W, Val(:Vz), (false, false, true), J, t, o)
+    return (vx(I) - vx(I - ex)) * ax - (vx(I + ex) - vx(I - 2ex)) * bx + (vy(I) - vy(I - ey)) * ay - (vy(I + ey) - vy(I - 2ey)) * by +
+           (vz(I) - vz(I - ez)) * azf - (vz(I + ez) - vz(I - 2ez)) * bzf
+end
+"Corrections of the pressure updates at the cell (acoustic)."
+Base.@propagate_inbounds inject_wave_stress_ac!(F, M, c, vc, dt, W, t, i, k) = pressure_update_ac!(F, M, dt, i, k, injection_strain_ac(M, c, W, t, i, k))
+Base.@propagate_inbounds inject_wave_stress_ac!(F, M, c, vc, dt, W, t, i, j, k) =
+    pressure_update_ac!(F, M, dt, i, j, k, injection_strain_ac(M, c, W, t, i, j, k))
+"Corrections of the velocity updates at the cell (acoustic): the differences of the crossing incoming pressure."
+Base.@propagate_inbounds function inject_wave_vel_ac!(F, M, c, dt, W, t, i, k)
+    two = second_order(k, M.fs_top[i], M.fs_bot[i], M.ob_top[i], M.ob_bot[i])
+    I, ex, ez = CartesianIndex(i, k), CartesianIndex(1, 0), CartesianIndex(0, 1)
+    ax, bx = fd(c[1], two)
+    azc, bzc = fd(coefat(c[2], I), two)
+    ox, oz = outside(W, (true, false), I), outside(W, (false, true), I)          # Vx and Vz points
+    p(J, o) = cross(W, Val(:P), (false, false), J, t, o)
+    dxP = (p(I + ex, ox) - p(I, ox)) * ax - (p(I + 2ex, ox) - p(I - ex, ox)) * bx
+    dzP = (p(I + ez, oz) - p(I, oz)) * azc - (p(I + 2ez, oz) - p(I - ez, oz)) * bzc
+    vel_update_psv!(F, M, dt, i, k, -dxP, -dzP)
+end
+Base.@propagate_inbounds function inject_wave_vel_ac!(F, M, c, dt, W, t, i, j, k)
+    two = second_order(k, M.fs_top[i, j], M.fs_bot[i, j], M.ob_top[i, j], M.ob_bot[i, j])
+    I = CartesianIndex(i, j, k)
+    ex, ey, ez = CartesianIndex(1, 0, 0), CartesianIndex(0, 1, 0), CartesianIndex(0, 0, 1)
+    ax, bx = fd(c[1], two)
+    ay, by = fd(c[2], two)
+    azc, bzc = fd(coefat(c[3], I), two)
+    ox, oy, oz = outside(W, (true, false, false), I), outside(W, (false, true, false), I), outside(W, (false, false, true), I)
+    p(J, o) = cross(W, Val(:P), (false, false, false), J, t, o)
+    dxP = (p(I + ex, ox) - p(I, ox)) * ax - (p(I + 2ex, ox) - p(I - ex, ox)) * bx
+    dyP = (p(I + ey, oy) - p(I, oy)) * ay - (p(I + 2ey, oy) - p(I - ey, oy)) * by
+    dzP = (p(I + ez, oz) - p(I, oz)) * azc - (p(I + 2ez, oz) - p(I - ez, oz)) * bzc
+    vel_update_3d!(F, M, dt, i, j, k, -dxP, -dyP, -dzP)
+end
+
 injection_kernels(::Val{:psv}) = (inject_wave_stress_psv!, inject_wave_vel_psv!, inject_wave_grad_psv!)
 injection_kernels(::Val{:sh}) = (inject_wave_stress_sh!, inject_wave_vel_sh!, inject_wave_grad_sh!)
 injection_kernels(::Val{:p3d}) = (inject_wave_stress_3d!, inject_wave_vel_3d!, inject_wave_grad_3d!)
+injection_kernels(::Val{:ac}) = (inject_wave_stress_ac!, inject_wave_vel_ac!, nothing)        # (gradients: not yet)
+injection_kernels(::Val{:ac3d}) = injection_kernels(Val(:ac))
 
 "Apply the corrections of the stress (`Val(:stress)`, incoming velocities at `t`) or velocity updates (incoming stresses)."
 inject_wave!(::Nothing, args...) = nothing
