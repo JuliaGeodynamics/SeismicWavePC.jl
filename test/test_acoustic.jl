@@ -23,4 +23,30 @@ fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.
         cv = addfield(mesh, (; rho=1000 .* o, vp=1.5 .* o))
         @test_throws "PML" simulate(cv; kw..., sources=src, absorber=:pml)
     end
+
+    # acoustic = elastic with vs = 0, to rounding: pressure = -σxx, volumetric strain = εxx + εzz
+    function compare(a, e; rtol=1e-8)
+        @test a.tensor_components == (:p,)
+        @test isapprox(a.v, e.v; rtol)
+        @test isapprox(a.u, e.u; rtol)
+        @test isapprox(a.stress[:, 1, :], -e.stress[:, 1, :]; rtol)
+        @test isapprox(a.strain[:, 1, :], e.strain[:, 1, :] .+ e.strain[:, 2, :]; rtol)
+        # stable: finite, and late in the run smaller than the peak
+        n = size(a.v, 1)
+        late = maximum(abs, a.v[n-n÷5:end, :, :]) / maximum(abs, a.v)
+        @test isfinite(late) && late < 0.3
+        return late
+    end
+
+    @testset "staggered Cartesian 2D = elastic fluid" begin
+        m = fluid(test_model(:psv; step=true, stretched=true))
+        st = [test_stations(:psv); Station("S", 1.6, 0.0, 0.0; surface=true)]
+        srcs = [ExplosionSource(-0.3, 0.0, -1.0; M0=1e12, trise=0.3), ForceSource(0.4, 0.0, -1.2; fz=1e9, trise=0.3)]
+        kw = (; dt=DT, nt=NT, sources=srcs, stations=st, T=Float64, verbose=false)
+        for absorber in (:pml, :mpml, :cerjan)
+            a, e = simulate(m; kw..., wave=:acoustic, absorber), simulate(m; kw..., absorber)
+            late = compare(a, e)
+            println("Cartesian 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
+        end
+    end
 end
