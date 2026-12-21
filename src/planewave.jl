@@ -37,14 +37,14 @@ formulas in its frame (x north, y east, z down; in 3D our x is its y). Values ar
 """
 function plane_wave_fields(p::PlaneWave, ::Val{mode}, med, g::Grid{N}, off, nl, stf, dt, scale) where {mode,N}
     g.uniform || error("plane waves need a uniform grid in depth")
-    strike = mode === :p3d ? p.strike : 90.0
-    rake = mode === :p3d ? p.rake : mode === :psv ? 90.0 : 0.0
+    strike = (mode === :p3d || mode === :ac3d) ? p.strike : 90.0
+    rake = (mode === :p3d || mode === :ac3d) ? p.rake : (mode === :psv || mode === :ac) ? 90.0 : 0.0
     mode === :sh && p.wave === :p && error("SH simulations have no plane P waves")
     sd, cd, sf, cf, sl, cl = sind(p.dip), cosd(p.dip), sind(strike), cosd(strike), sind(rake), cosd(rake)
     c2d, c2f = cosd(2p.dip), cosd(2strike)
     f(ξ) = moment_rate(stf, ξ, 0.0, p.length)
-    names = mode === :psv ? (:Vx, :Vz, :Sxx, :Szz, :Sxz) : mode === :sh ? (:Vy, :Syz, :Sxy) :
-            (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
+    names = mode === :psv ? (:Vx, :Vz, :Sxx, :Szz, :Sxz) : mode === :sh ? (:Vy, :Syz, :Sxy) : mode === :ac ? (:Vx, :Vz, :P) :
+            mode === :ac3d ? (:Vx, :Vy, :Vz, :P) : (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
     out = Dict(n => zeros(nl...) for n in names)
     d = g.d
     for I in CartesianIndices(nl)
@@ -72,8 +72,8 @@ function plane_wave_fields(p::PlaneWave, ::Val{mode}, med, g::Grid{N}, off, nl, 
         end
         # (Vx, Vy, Vz, Sxx, Syy, Szz, Syz, Sxz, Sxy) in the OpenSWPC frame -> ours
         vals = mode === :psv ? (Vx=V[1], Vz=V[3], Sxx=S[1], Szz=S[3], Sxz=S[5]) :
-               mode === :sh ? (Vy=V[2], Syz=S[4], Sxy=S[6]) :
-               (Vx=V[2], Vy=V[1], Vz=V[3], Sxx=S[2], Syy=S[1], Szz=S[3], Syz=S[5], Sxz=S[4], Sxy=S[6])
+               mode === :sh ? (Vy=V[2], Syz=S[4], Sxy=S[6]) : mode === :ac ? (Vx=V[1], Vz=V[3], P=-S[3]) :     # (acoustic: P = -σzz)
+               mode === :ac3d ? (Vx=V[2], Vy=V[1], Vz=V[3], P=-S[3]) : (Vx=V[2], Vy=V[1], Vz=V[3], Sxx=S[2], Syy=S[1], Szz=S[3], Syz=S[5], Sxz=S[4], Sxy=S[6])
         for n in names
             out[n][I] = vals[n] / scale
         end

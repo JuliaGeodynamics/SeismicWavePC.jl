@@ -51,6 +51,7 @@ end
         m = test_model(:psv)
         kw = (; wave=:acoustic, dt=DT, nt=10, verbose=false)
         @test_throws "isotropic part" simulate(m; kw..., sources=test_source())
+        @test_throws "no S waves" simulate(m; kw..., sources=PlaneWave(:s; depth=2.5, length=1.0))
         @test_throws "finite Qp" simulate(m; kw..., sources=ExplosionSource(0.0, 0.0, -1.0; M0=1e12))
         f = fluid(m)
         src = ExplosionSource(0.0, 0.0, -1.0; M0=1e12)
@@ -83,6 +84,15 @@ end
             late = compare(a, e)
             println("Cartesian 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
         end
+    end
+
+    @testset "plane wave (staggered Cartesian) = elastic fluid" begin
+        m = test_model(:psv)
+        f = CartData(m.x.val, m.y.val, m.z.val, Base.structdiff(merge(m.fields, (; vs=zero(m.fields.vs))), NamedTuple{(:Qp, :Qs)}))
+        kw = (; dt=DT, nt=NT, sources=PlaneWave(:p; depth=2.5, length=1.0, dip=20.0), stations=test_stations(:psv), T=Float64, verbose=false)
+        a, e = simulate(f; kw..., wave=:acoustic), simulate(f; kw...)
+        compare(a, e)
+        println("plane wave: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v))
     end
 
     @testset "staggered SBP 2D = elastic fluid" begin
