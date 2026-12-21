@@ -5,6 +5,23 @@ using SeismicWavePC, GeophysicalModelGenerator, Test
 "The fields `rho`, `vp` of `m`, with `vs = 0` and no Q: the same medium for the elastic solver (fluid)."
 fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
 
+"The curvilinear test model (a hill, a curved interface: two blocks) as a fluid, on a mesh for `sbp`."
+function cv_fluid(sbp)
+    topo, moho = x -> 1.2 * exp(-x^2 / 12), x -> -4.0 + 0.6 * sin(2π * x / 10)
+    m = curvilinear_mesh(range(-10, 10, length=81), [topo, moho]; dz=0.25, bottom=-14, sbp)
+    low = m.z.val .< moho.(m.x.val)
+    return addfield(m, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=zero(m.z.val)))
+end
+"Acoustic and elastic (vs = 0) runs on the curvilinear fluid test model, with the time step of the acoustic one."
+function cv_pair(sbp; absorber=:impedance, tmax=5.0)
+    m = cv_fluid(sbp)
+    kw = (; grid=:curvilinear, sbp, sources=ExplosionSource(1.0, 0.0, -3.0; M0=1e15, trise=0.8), stations=curvilinear_test_stations(2),
+          absorber, T=Float64, verbose=false)
+    a = simulate(m; kw..., wave=:acoustic, tmax)
+    e = simulate(m; kw..., dt=a.t[2] - a.t[1], nt=length(a.t))
+    return a, e
+end
+
 # 3D: a homogeneous fluid half-space (free surface z = 0), an explosion below it; exact pressure from the direct wave and the
 # image source, p = M0 [ṁ(t - r/c)/r - ṁ(t - r'/c)/r'] / (4π c²) (ṁ: the time derivative of the moment rate)
 const HS_VP, HS_RHO = 2.0, 2000.0
@@ -66,6 +83,14 @@ end
             a, e = simulate(m; kw..., wave=:acoustic, absorber), simulate(m; kw..., absorber)
             late = compare(a, e)
             println("Cartesian 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
+        end
+    end
+
+    @testset "staggered SBP 2D = elastic fluid" begin
+        for absorber in (:impedance, :cerjan)
+            a, e = cv_pair(:staggered; absorber)
+            late = compare(a, e)
+            println("staggered SBP 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
         end
     end
 

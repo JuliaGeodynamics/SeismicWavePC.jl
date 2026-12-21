@@ -515,9 +515,9 @@ tfs_level(::Union{typeof(ssbp3_momentum!),typeof(ssbp3_stress!),typeof(ssbp3_tti
 tfs_level(::Union{typeof(ssbp3_q!),typeof(ssbp3_strain!),typeof(ssbp3_tti_cells!)}) = 1
 # (2D: the regions are the same at all levels, `teleseismic_ssbp`; the levels for ranges that differ, as those of processes)
 tfs_level(::Union{typeof(ssbp_momentum!),typeof(ssbp_stress!),typeof(ssbp_tti_vertices!),typeof(sssh_momentum!),
-                  typeof(sssh_stress!),typeof(sssh_tti_points!)}) = 0
+                  typeof(sssh_stress!),typeof(sssh_tti_points!),typeof(ssac_momentum!),typeof(ssac_pressure!)}) = 0
 tfs_level(::Union{typeof(ssbp_q!),typeof(ssbp_strain!),typeof(ssbp_tti_cells!),typeof(sssh_q!),typeof(sssh_strain!),
-                  typeof(sssh_tti_cells!)}) = 1
+                  typeof(sssh_tti_cells!),typeof(ssac_q!)}) = 1
 Base.@propagate_inbounds tfs_on(f::F, Fs, args, w, I::Vararg{Int,N}) where {F,N} = f(tfs_fields(Fs, w), args..., I...)
 @inline tfs_fields(Fi::NamedTuple, w::Tuple) = map(W -> tfw_at(W, w), Fi)
 @inline tfs_fields(Fs::Tuple{S,S}, s::Integer) where {S} = s == 0 ? Fs[1] : Fs[2]
