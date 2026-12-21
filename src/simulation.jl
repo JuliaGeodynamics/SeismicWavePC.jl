@@ -170,22 +170,32 @@ fluid) and run kernels for the pressure and the velocities only.
 """
 function simulate_acoustic(model; interpolation, grid, derivatives, check_resolution, kwargs...)
     acoustic_checks(model, interpolation, grid, derivatives, kwargs)
-    vp = model.fields.vp
-    m = CartData(model.x.val, model.y.val, model.z.val, (; rho=model.fields.rho, vp, vs=zero(vp)))
-    check_resolution && haskey(kwargs, :sources) && warn_resolution(m, kwargs[:sources], get(kwargs, :stf, :kupper))
+    m = acoustic_model(model)
+    check_resolution && m isa CartData && haskey(kwargs, :sources) && warn_resolution(m, kwargs[:sources], get(kwargs, :stf, :kupper))
     if acoustic_curvilinear(m, grid)
         return size(m)[2] == 1 ? simulate_curvilinear(m; wave=:acoustic, kwargs...) : simulate_curvilinear3d(m; wave=:acoustic, kwargs...)
     end
     return simulate(m, Val(size(m)[2] == 1 ? :ac : :ac3d), Val(:cell), Val(false), Val(false); kwargs...)
 end
 acoustic_curvilinear(m, grid) = grid === :curvilinear || (grid === :auto && is_curvilinear(m))
+"The medium of `wave = :acoustic`: `rho`, `vp` and `vs = 0` (a fluid for the setup of the solvers); per block of a `DistributedModel`."
+acoustic_model(m::CartData) = CartData(m.x.val, m.y.val, m.z.val, acoustic_fields(m.fields))
+acoustic_model(m::DistributedModel) = DistributedModel((ix, iy) -> acoustic_columns(m.f(ix, iy)), m.x, m.y, m.z, false, false, m.nzc)
+acoustic_columns(b::CartData) = acoustic_model(b)
+acoustic_columns(b::NamedTuple) = haskey(b, :Z) ? merge(acoustic_fields(b), (; Z=b.Z)) : acoustic_fields(b)
+function acoustic_fields(f)
+    haskey(f, :rho) && haskey(f, :vp) || error("wave = :acoustic: the model needs fields `rho` and `vp`")
+    haskey(f, :Qp) && any(isfinite, f.Qp) && error("wave = :acoustic: no attenuation (finite Qp) (yet)")
+    for k in (:epsilon, :delta, :tilt, :azimuth)
+        haskey(f, k) && any(!iszero, f[k]) && error("wave = :acoustic: no anisotropy (`$k`)")
+    end
+    return (; rho=f.rho, vp=f.vp, vs=zero(f.vp))
+end
 
 "What `wave = :acoustic` does not (yet) support: an error for each."
 function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
     no(what) = error("wave = :acoustic: $what")
-    model isa CartData || no("needs a CartData model (no DistributedModel yet)")
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
-    haskey(model.fields, :rho) && haskey(model.fields, :vp) || no("the model needs fields `rho` and `vp`")
     derivatives && no("no derivatives (yet)")
     get(kwargs, :driver, nothing) === nothing || no("no misfit gradients or Born modelling (yet)")
     for k in (:checkpoint, :snapshots)
@@ -198,10 +208,6 @@ function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
         s isa Union{MomentTensorSource,ForceSource} || no("sources must be ForceSource, ExplosionSource or isotropic MomentTensorSource")
         s isa MomentTensorSource && !isotropic(s.M, size(model)[2] == 1 ? 2 : 3) &&
             no("an acoustic medium radiates only the isotropic part of a moment tensor; use ExplosionSource")
-    end
-    haskey(model.fields, :Qp) && any(isfinite, model.fields.Qp) && no("no attenuation (finite Qp) (yet)")
-    for k in (:epsilon, :delta, :tilt, :azimuth)
-        haskey(model.fields, k) && any(!iszero, model.fields[k]) && no("no anisotropy (`$k`)")
     end
     curvilinear = acoustic_curvilinear(model, grid)
     curvilinear && get(kwargs, :absorber, :impedance) in (:pml, :mpml) &&

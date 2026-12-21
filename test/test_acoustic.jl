@@ -57,7 +57,6 @@ end
         @test_throws "interpolation" simulate(f; kw..., sources=src, interpolation=:sinc)
         @test_throws "Born" born(f, f; kw..., sources=src)
         @test_throws "derivatives" simulate(f; kw..., sources=src, derivatives=true)
-        @test_throws "CartData" simulate(DistributedModel((ix, iy) -> f, f.x.val[:, 1, 1], [0.0], f.z.val[1, 1, :]); kw..., sources=src)
         @test_throws "acoustic" reciprocal_green(f, (0.0, 0.0, -1.0), [Station("a", 1.0, 0.0, -1.0)]; kw...)
         mesh = curvilinear_mesh(range(-5, 5, length=41), [x -> 0.3exp(-x^2)]; dz=0.25, bottom=-5)
         o = ones(size(mesh.z.val))

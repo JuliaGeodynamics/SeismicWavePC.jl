@@ -96,6 +96,28 @@ end
     @test occursin("VTI", sprint(show, distributed(model; anisotropy=true)))
 end
 
+# wave = :acoustic: the fluid of the model (rho, vp) per block, on the staggered and the curvilinear grids
+@testset "DistributedModel = CartData: acoustic" begin
+    m = test_model(:psv; stretched=true)
+    kw = (; wave=:acoustic, dt=DT, nt=150, sources=[ExplosionSource(-0.3, 0.0, -1.0; M0=1e12, trise=0.3), ForceSource(0.3, 0.0, -0.6; fz=1e12, trise=0.3)],
+          stations=[test_stations(:psv); Station("S", 1.4, 0.0, 0.0; surface=true)], verbose=false)
+    @test_throws "finite Qp" simulate(distributed(m); kw...)
+    f = Base.structdiff(m.fields, NamedTuple{(:Qp, :Qs)})
+    a, b = simulate(CartData(m.x.val, m.y.val, m.z.val, f); kw...), simulate(distributed(m; fields=f); kw..., wavefield=true)
+    @test a.v == b.v && a.stress == b.stress && a.strain == b.strain && a.tensor_components == b.tensor_components == (:p,)
+    @test all(i -> a.wavefield.fields.V[i] == b.wavefield.fields.V[i], 1:3)
+    for sbp in (:collocated, :staggered)
+        mesh = curvilinear_mesh(range(-10, 10, length=61), [x -> 1.2exp(-x^2 / 12), x -> -4.0]; dz=0.3, bottom=-10, sbp)
+        low = mesh.z.val .< -4.0
+        cv = addfield(mesh, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.6, 3.0)))
+        dm = DistributedModel((ix, iy) -> merge(map(A -> A[ix, iy, :], cv.fields), (; Z=cv.z.val[ix, iy, :])), cv.x.val[:, 1, 1], [0.0], size(cv)[3])
+        kc = (; grid=:curvilinear, sbp, wave=:acoustic, sources=ExplosionSource(1.0, 0.0, -3.0; M0=1e15, trise=0.8),
+              stations=curvilinear_test_stations(2), verbose=false)
+        a = simulate(cv; kc..., tmax=2.0)
+        @test all(isfinite, a.v) && a.v == simulate(dm; kc..., dt=a.t[2] - a.t[1], nt=length(a.t)).v
+    end
+end
+
 @testset "DistributedModel: snapshot planes" begin
     model = test_model(:p3d)
     dirs = (mktempdir(), mktempdir())
