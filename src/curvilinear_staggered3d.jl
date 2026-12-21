@@ -586,7 +586,7 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
         θc, φc = mat(13, tc), mat(14, tc)
         # the rotated diagonal shear moduli (yz, xz, xy) of the cells, split into the parts relaxing with Qp and Qs (a general
         # tensor: Ĉ the means of the nodes, Kp = Ĉ44, Ĉ55, Ĉ66, Ks = 0; shear c couples where row 3 + c has off-diagonal entries)
-        Ĉ = general ? ntuple(q -> mat(14 + q, tc), 21) : nothing
+        Ĉ = general ? ntuple(q -> ss3_mat(DN[14+q], UP[14+q], tc, nothing), 21) : nothing     # (not `mat`: a captured local function with a keyword is boxed)
         Kp, Ks, coupled = general ? (map(c -> Ĉ[cij_tri(c, c)], (4, 5, 6)), ntuple(_ -> zero(Ĉ[1]), 3),
                                      map(r -> map((x...) -> any(!iszero, x), (Ĉ[cij_tri(minmax(a, r)...)] for a in 1:6 if a != r)...), (4, 5, 6))) :
                           ss3_tti_shear((θc, φc, wxc, wzc, s13c, mu55c, mu66c))
