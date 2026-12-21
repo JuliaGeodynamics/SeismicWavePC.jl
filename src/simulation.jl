@@ -156,7 +156,7 @@ function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolat
     check_resolution && model isa CartData && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
     derivatives && return simulate_derivatives(model, dh; wave, interpolation, free_surface, grid, kwargs...)
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
-    if (model isa CartData && (grid === :curvilinear || (grid === :auto && is_curvilinear(model)))) || (model isa DistributedModel && is_curvilinear(model))
+    if on_curvilinear(model, grid)
         return size(model)[2] == 1 ? simulate_curvilinear(model; wave, kwargs...) : simulate_curvilinear3d(model; kwargs...)
     end
     has_tilt(model) && error("a tilted symmetry axis (`tilt`, `azimuth`: TTI) needs grid = :curvilinear (also for flat surfaces)")
@@ -175,12 +175,13 @@ function simulate_acoustic(model; interpolation, grid, derivatives, check_resolu
     acoustic_checks(model, interpolation, grid, derivatives, kwargs)
     m = acoustic_model(model)
     check_resolution && m isa CartData && haskey(kwargs, :sources) && warn_resolution(m, kwargs[:sources], get(kwargs, :stf, :kupper))
-    if acoustic_curvilinear(m, grid)
+    if on_curvilinear(m, grid)
         return size(m)[2] == 1 ? simulate_curvilinear(m; wave=:acoustic, kwargs...) : simulate_curvilinear3d(m; wave=:acoustic, kwargs...)
     end
     return simulate(m, Val(size(m)[2] == 1 ? :ac : :ac3d), Val(:cell), Val(false), Val(false); kwargs...)
 end
-acoustic_curvilinear(m, grid) = grid === :curvilinear || (grid === :auto && is_curvilinear(m))
+"Does `model` run on a curvilinear grid (`grid`: a CartData as chosen, deformed for `:auto`; a DistributedModel as built)?"
+on_curvilinear(model, grid) = (model isa CartData && (grid === :curvilinear || (grid === :auto && is_curvilinear(model)))) || (model isa DistributedModel && is_curvilinear(model))
 "The medium of `wave = :acoustic`: `rho`, `vp` and `vs = 0` (a fluid for the setup of the solvers); per block of a `DistributedModel`."
 acoustic_model(m::CartData) = CartData(m.x.val, m.y.val, m.z.val, acoustic_fields(m.fields))
 acoustic_model(m::DistributedModel) = DistributedModel((ix, iy) -> acoustic_columns(m.f(ix, iy)), m.x, m.y, m.z, false, false, m.nzc)
@@ -216,7 +217,7 @@ function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
         s isa MomentTensorSource && !isotropic(s.M, size(model)[2] == 1 ? 2 : 3) &&
             no("an acoustic medium radiates only the isotropic part of a moment tensor; use ExplosionSource")
     end
-    !acoustic_curvilinear(model, grid) && interpolation !== :cell && no("interpolation = :cell (no :sinc yet)")
+    !on_curvilinear(model, grid) && interpolation !== :cell && no("interpolation = :cell (no :sinc yet)")
     return nothing
 end
 

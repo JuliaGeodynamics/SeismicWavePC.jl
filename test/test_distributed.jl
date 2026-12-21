@@ -106,6 +106,7 @@ end
     a, b = simulate(CartData(m.x.val, m.y.val, m.z.val, f); kw...), simulate(distributed(m; fields=f); kw..., wavefield=true)
     @test a.v == b.v && a.stress == b.stress && a.strain == b.strain && a.tensor_components == b.tensor_components == (:p,)
     @test all(i -> a.wavefield.fields.V[i] == b.wavefield.fields.V[i], 1:3)
+    @test simulate(distributed(m; fields=f); kw..., grid=:curvilinear).v == a.v        # (a grid of cells: the staggered grid, as elastic)
     for sbp in (:collocated, :staggered)
         mesh = curvilinear_mesh(range(-10, 10, length=61), [x -> 1.2exp(-x^2 / 12), x -> -4.0]; dz=0.3, bottom=-10, sbp)
         low = mesh.z.val .< -4.0
