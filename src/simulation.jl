@@ -33,8 +33,9 @@ Result of [`simulate`](@ref). Fields:
 - `u`: displacements [m], like `v`
 - `stress` [Pa] and `strain`: `stress[it, component, station]`, components along `tensor_components`
 - `stations`: the `Station`s
-- `components`: `(:x, :z)` (P-SV), `(:y,)` (SH) or `(:x, :y, :z)` (3D)
-- `tensor_components`: `(:xx, :zz, :xz)` (P-SV), `(:yz, :xy)` (SH) or `(:xx, :yy, :zz, :yz, :xz, :xy)` (3D)
+- `components`: `(:x, :z)` (P-SV), `(:y,)` (SH) or `(:x, :y, :z)` (3D; `wave = :acoustic` as P-SV or 3D)
+- `tensor_components`: `(:xx, :zz, :xz)` (P-SV), `(:yz, :xy)` (SH) or `(:xx, :yy, :zz, :yz, :xz, :xy)` (3D); `(:p,)` with
+  `wave = :acoustic`: the pressure [Pa, positive in compression] in `stress`, the volumetric strain in `strain`
 - `wavefield`: velocity field `V` [m/s] at the end of the simulation as `CartData` (on MPI rank 0; `nothing` elsewhere)
 - `div`, `curl`: with `simulate(...; derivatives = true)`, the divergence `div[it, station]` and the curl
   `curl[it, component, station]` (components x, y, z) of the velocity [1/s]; otherwise `nothing`
@@ -100,7 +101,13 @@ Keyword arguments
 - `stations = Station[]`; seismograms (velocity, displacement, stress, strain) are recorded every `record_every = 1` steps.
 - `interpolation = :cell`: sources and stations at the cell that contains them (as OpenSWPC), or `:sinc` at their exact
   position, between grid points (Kaiser-windowed sinc interpolation, Hicks 2002; strain is then still taken at the cell).
-- `wave = :psv`: `:psv` or `:sh`, for 2D models.
+- `wave = :psv`: `:psv` or `:sh`, for 2D models; or `:acoustic` (2D and 3D, all grids): a purely acoustic medium (fluid,
+  faster than the elastic solvers), pressure and velocity only. The model needs `rho` and `vp` (`vs`, `Qs`, `gamma` are
+  ignored; finite `Qp` and anisotropy are errors). Sources: `ExplosionSource` (or an isotropic `MomentTensorSource`: a
+  positive moment gives positive pressure) and `ForceSource`; the pressure [Pa, positive in compression] is
+  `result.stress[:, 1, :]` (`tensor_components = (:p,)`), the volumetric strain `result.strain[:, 1, :]`. Not (yet) with
+  attenuation, plane or teleseismic waves, misfit gradients, Born modelling, `derivatives`, netCDF `snapshots`,
+  checkpoints, a `DistributedModel`, `periodic`, `interpolation = :sinc`, and on curvilinear grids `absorber = :pml`/`:mpml`.
 - `grid = :auto`: a deformed 2D model (a terrain-following mesh, see [`curvilinear_mesh`](@ref)) runs on a curvilinear grid
   ([`SeismicWavePC.simulate_curvilinear`](@ref): SBP finite differences, the free surface at the true topography),
   any other on the staggered grid; `:curvilinear` or `:staggered` to choose. On curvilinear grids `sbp = :collocated`
@@ -142,6 +149,7 @@ Keyword arguments
 """
 function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolation=:cell, free_surface=:openswpc, grid=:auto,
                   derivatives=false, dh=nothing, check_resolution=true, kwargs...)
+    wave === :acoustic && return simulate_acoustic(model; interpolation, grid, derivatives, check_resolution, kwargs...)
     check_resolution && model isa CartData && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
     derivatives && return simulate_derivatives(model, dh; wave, interpolation, free_surface, grid, kwargs...)
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
@@ -154,6 +162,52 @@ function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolat
     interpolation in (:cell, :sinc) || error("interpolation must be :cell or :sinc, got :$interpolation")
     free_surface in (:openswpc, :corners) || error("free_surface must be :openswpc or :corners, got :$free_surface")
     return simulate(model, Val(mode), Val(interpolation), Val(has_attenuation(model)), Val(has_anisotropy(model)), Val(free_surface); kwargs...)
+end
+
+"""
+A purely acoustic simulation (`simulate(model; wave = :acoustic)`): the solvers get a model with `rho`, `vp` and `vs = 0` (all
+fluid) and run kernels for the pressure and the velocities only.
+"""
+function simulate_acoustic(model; interpolation, grid, derivatives, check_resolution, kwargs...)
+    acoustic_checks(model, interpolation, grid, derivatives, kwargs)
+    vp = model.fields.vp
+    m = CartData(model.x.val, model.y.val, model.z.val, (; rho=model.fields.rho, vp, vs=zero(vp)))
+    check_resolution && haskey(kwargs, :sources) && warn_resolution(m, kwargs[:sources], get(kwargs, :stf, :kupper))
+    if acoustic_curvilinear(m, grid)
+        return size(m)[2] == 1 ? simulate_curvilinear(m; wave=:acoustic, kwargs...) : simulate_curvilinear3d(m; wave=:acoustic, kwargs...)
+    end
+    return simulate(m, Val(size(m)[2] == 1 ? :ac : :ac3d), Val(:cell), Val(false), Val(false); kwargs...)
+end
+acoustic_curvilinear(m, grid) = grid === :curvilinear || (grid === :auto && is_curvilinear(m))
+
+"What `wave = :acoustic` does not (yet) support: an error for each."
+function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
+    no(what) = error("wave = :acoustic: $what")
+    model isa CartData || no("needs a CartData model (no DistributedModel yet)")
+    grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
+    haskey(model.fields, :rho) && haskey(model.fields, :vp) || no("the model needs fields `rho` and `vp`")
+    derivatives && no("no derivatives (yet)")
+    get(kwargs, :driver, nothing) === nothing || no("no misfit gradients or Born modelling (yet)")
+    for k in (:checkpoint, :snapshots)
+        get(kwargs, k, nothing) === nothing || no("no `$k` (yet)")
+    end
+    get(kwargs, :restart, false) && no("no restart (yet)")
+    get(kwargs, :periodic, false) === false || no("no periodic boundaries (yet)")
+    srcs = get(kwargs, :sources, MomentTensorSource[])
+    for s in (srcs isa Union{MomentTensorSource,ForceSource,PlaneWave,TeleseismicWave} ? [srcs] : srcs)
+        s isa Union{MomentTensorSource,ForceSource} || no("sources must be ForceSource, ExplosionSource or isotropic MomentTensorSource")
+        s isa MomentTensorSource && !isotropic(s.M, size(model)[2] == 1 ? 2 : 3) &&
+            no("an acoustic medium radiates only the isotropic part of a moment tensor; use ExplosionSource")
+    end
+    haskey(model.fields, :Qp) && any(isfinite, model.fields.Qp) && no("no attenuation (finite Qp) (yet)")
+    for k in (:epsilon, :delta, :tilt, :azimuth)
+        haskey(model.fields, k) && any(!iszero, model.fields[k]) && no("no anisotropy (`$k`)")
+    end
+    curvilinear = acoustic_curvilinear(model, grid)
+    curvilinear && get(kwargs, :absorber, :impedance) in (:pml, :mpml) &&
+        no("curvilinear grids: absorber = :impedance, :cerjan or :none (no PML yet)")
+    !curvilinear && interpolation !== :cell && no("interpolation = :cell (no :sinc yet)")
+    return nothing
 end
 
 "Does the model have attenuation (finite `Qp` or `Qs` anywhere)? Without, the memory variables are left out."

@@ -40,6 +40,7 @@ source locations). One simulation then gives the seismograms at the receiver for
 """
 function reciprocal_green(model::CartData, receiver, points; component=:z, trise=1.0, displacement=false, kwargs...)
     component in (:x, :y, :z) || error("component must be :x, :y or :z, got :$component")
+    get(kwargs, :wave, :psv) === :acoustic && error("reciprocal_green: not with wave = :acoustic (yet)")
     x, y, z = receiver
     force = ForceSource(x, y, z; fx=Float64(component === :x), fy=Float64(component === :y), fz=Float64(component === :z), trise)
     r = simulate(model; sources=force, stations=collect(Station, points), kwargs...)
