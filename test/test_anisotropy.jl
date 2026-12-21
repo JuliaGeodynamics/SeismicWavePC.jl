@@ -110,6 +110,22 @@ end
         @test all(<(1e-9), e)
     end
 
+    # 3D (collocated)
+    hill3, moho3 = (x, y) -> 0.8 * exp(-(x^2 + (y - 0.5)^2) / 8), (x, y) -> -4.0 + 0.5 * sin(2π * x / 10) * cos(2π * y / 12)
+    function smooth3(mesh)
+        X, Y, Z = mesh.x.val, mesh.y.val, mesh.z.val
+        iso, th = smooth(mesh)
+        low = Z .< moho3.(X, Y) .- 1e-9
+        return merge(iso, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=ifelse.(low, 3.75, 3.2))),
+               merge(th, (; epsilon=ifelse.(low, 0.1, 0.2), gamma=ifelse.(low, 0.08, 0.15)))
+    end
+    m3 = curvilinear_mesh(range(-6, 6, length=25), range(-5, 5, length=21), [hill3, moho3]; dz=0.5, bottom=-10)
+    st3 = [Station("a", 2.0, 1.0, 0.0; surface=true), Station("b", -1.0, 0.0, -6.0)]
+    mt3 = MomentTensorSource(0.5, 0.5, -3.0, 1e15, (1.0, 0.8, 0.5, 0.3, 0.3, 0.2); trise=0.8)
+    e = compare(m3, smooth3, mt3, st3; tmax=3.0)
+    println("collocated 3D: Cij - TTI ", e[1], ", isotropic Cij - isotropic ", e[2])
+    @test all(<(1e-9), e)
+
     # errors
     o2 = ones(size(m2.z.val))
     iso2, th2 = smooth(m2)
