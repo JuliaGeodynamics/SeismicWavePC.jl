@@ -99,6 +99,14 @@ end
         end
     end
 
+    @testset "collocated SBP 2D = elastic fluid" begin
+        for absorber in (:impedance, :cerjan)
+            a, e = cv_pair(:collocated; absorber)
+            late = compare(a, e)
+            println("collocated SBP 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
+        end
+    end
+
     @testset "staggered Cartesian 3D: half-space" begin
         dx = 0.1
         x = (-29.5:29.5) .* dx                              # cell centres; the top air row at z = 0: the free surface
