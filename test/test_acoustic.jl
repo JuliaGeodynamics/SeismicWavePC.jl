@@ -130,4 +130,30 @@ end
         println("staggered SBP 3D half-space: relative L2 error of the pressure ", err)
         @test err < 0.05                                    # (measured: 0.028)
     end
+
+    @testset "collocated SBP 3D: half-space" begin
+        r = simulate(hs_mesh(:collocated, 61, 0.1); wave=:acoustic, grid=:curvilinear, tmax=HS_TMAX, sources=HS_SRC, stations=HS_ST, verbose=false)
+        @test r.components == (:x, :y, :z) && r.tensor_components == (:p,) && size(r.stress, 2) == 1
+        err = halfspace_error(r)
+        println("collocated SBP 3D half-space: relative L2 error of the pressure ", err)
+        @test err < 0.06                                    # (measured: 0.045; 0.011 with 81 nodes and dz = 0.075)
+    end
+
+    # 3D, curvilinear: the metric terms in y and the interface terms (a hill, a curved interface), against the elastic fluid
+    @testset "curvilinear 3D = elastic fluid" begin
+        for sbp in (:collocated, :staggered)
+            m = curvilinear_mesh(range(-3, 3, length=31), range(-3, 3, length=31), [(x, y) -> 0.4exp(-x^2 - y^2), (x, y) -> -1.5 + 0.2sin(x)];
+                                 dz=0.2, bottom=-4, sbp)
+            low = m.z.val .< -1.5 .+ 0.2 .* sin.(m.x.val)
+            m = addfield(m, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=zero(m.z.val)))
+            st = [Station("a", 1.0, 0.5, -0.5), Station("b", -1.0, 0.3, -2.0), Station("s", 0.3, -0.4, 0.0; surface=true)]
+            kw = (; grid=:curvilinear, sbp, sources=ExplosionSource(0.2, 0.1, -1.0; M0=1e15, trise=0.5), stations=st, T=Float64,
+                  verbose=false, check_resolution=false)
+            a = simulate(m; kw..., wave=:acoustic, tmax=1.5)
+            e = simulate(m; kw..., dt=a.t[2] - a.t[1], nt=length(a.t))
+            @test isapprox(a.v, e.v; rtol=1e-8)
+            @test isapprox(a.stress[:, 1, :], -e.stress[:, 1, :]; rtol=1e-8)
+            println("$sbp SBP 3D: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v))
+        end
+    end
 end

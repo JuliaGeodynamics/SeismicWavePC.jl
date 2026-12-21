@@ -304,6 +304,110 @@ Base.@propagate_inbounds function record3_cv!(rec, acc, prev, blocks, St, itw, d
         acc[c, n] += v[c] * dt
     end
 end
+# ------------------------------------------------------------------ acoustic (wave = :acoustic): v (V1, V2, V3), pressure P
+# The kernels above with σ = -P I (all blocks fluid, welded interfaces): no traction pass (G_c = -(Jx P, Jy P, P)).
+neighbour3_ac(B) = (; V1=B.V1, V2=B.V2, V3=B.V3, P=B.P, Jx=B.Jx, Jy=B.Jy)
+neighbour3_ac(::Nothing) = nothing
+@inline Base.@propagate_inbounds function momentum3_ac_cv!(B, Bd, Bu, dt, damp, ::Val{F}, i, j, k) where {F}
+    (; V1, V2, V3, P, J, Jx, Jy, iρJ, a1, a2, a3, hξ, hψ, hη, ox, oy, nxg, nyg) = B
+    fx, fy, fz = Val(F[1]), Val(F[2]), Val(F[3])
+    nz = size(V1, 3)
+    T = eltype(V1)
+    w = T(SBP_W[1])
+    x1 = dmin(q -> @inbounds(J[q, j, k] * P[q, j, k]), i, ox, nxg, fx, T) / hξ
+    y2 = dmin(q -> @inbounds(J[i, q, k] * P[i, q, k]), j, oy, nyg, fy, T) / hψ
+    z1 = dmin(q -> @inbounds(Jx[i, j, q] * P[i, j, q]), k, 0, nz, fz, T) / hη
+    z2 = dmin(q -> @inbounds(Jy[i, j, q] * P[i, j, q]), k, 0, nz, fz, T) / hη
+    z3 = dmin(q -> @inbounds(P[i, j, q]), k, 0, nz, fz, T) / hη
+    if !F[1] && (i + ox == 1 || i + ox == nxg)          # sides x: J P removed
+        x1 += (i + ox == 1 ? 1 : -1) * J[i, j, k] / (w * hξ) * P[i, j, k]
+    end
+    if !F[2] && (j + oy == 1 || j + oy == nyg)
+        y2 += (j + oy == 1 ? 1 : -1) * J[i, j, k] / (w * hψ) * P[i, j, k]
+    end
+    if !F[3] && (k == 1 || k == nz)                    # free surface (P = 0), bottom, interfaces
+        g1, g2, g3 = Jx[i, j, k] * P[i, j, k], Jy[i, j, k] * P[i, j, k], P[i, j, k]
+        if k == nz
+            if Bu === nothing
+                z1 -= g1 / (w * hη); z2 -= g2 / (w * hη); z3 -= g3 / (w * hη)
+            else
+                e1, e2, e3 = g1 - Bu.Jx[i, j, 1] * Bu.P[i, j, 1], g2 - Bu.Jy[i, j, 1] * Bu.P[i, j, 1], g3 - Bu.P[i, j, 1]
+                z1 -= e1 / (2w * hη); z2 -= e2 / (2w * hη); z3 -= e3 / (2w * hη)
+            end
+        end
+        if k == 1
+            if Bd === nothing
+                z1 += g1 / (w * hη); z2 += g2 / (w * hη); z3 += g3 / (w * hη)
+            else
+                n = size(Bd.V1, 3)
+                e1, e2, e3 = g1 - Bd.Jx[i, j, n] * Bd.P[i, j, n], g2 - Bd.Jy[i, j, n] * Bd.P[i, j, n], g3 - Bd.P[i, j, n]
+                z1 += e1 / (2w * hη); z2 += e2 / (2w * hη); z3 += e3 / (2w * hη)
+            end
+        end
+    end
+    d1, d2, d3 = x1 + z1, y2 + z2, z3
+    r = iρJ[i, j, k]
+    if F[1] && F[2] && F[3]
+        V1[i, j, k] -= dt * r * d1; V2[i, j, k] -= dt * r * d2; V3[i, j, k] -= dt * r * d3
+    else
+        b1, b2, b3 = damp ? (a1[i, j, k] * dt / 2, a2[i, j, k] * dt / 2, a3[i, j, k] * dt / 2) : (zero(T), zero(T), zero(T))
+        V1[i, j, k] = ((1 - b1) * V1[i, j, k] - dt * r * d1) / (1 + b1)
+        V2[i, j, k] = ((1 - b2) * V2[i, j, k] - dt * r * d2) / (1 + b2)
+        V3[i, j, k] = ((1 - b3) * V3[i, j, k] - dt * r * d3) / (1 + b3)
+    end
+end
+"P -= dt λ ∇·v (the divergence of `stress3_cv!`, the welded velocity SAT terms at interfaces)."
+@inline Base.@propagate_inbounds function pressure3_ac_cv!(B, Bd, Bu, vc, dt, ::Val{F}, i, j, k) where {F}
+    (; V1, V2, V3, P, J, Jx, Jy, lam, hξ, hψ, hη, ox, oy, nxg, nyg) = B
+    fx, fy, fz = Val(F[1]), Val(F[2]), Val(F[3])
+    nz = size(V1, 3)
+    T = eltype(V1)
+    w = T(SBP_W[1])
+    x1 = dpl(q -> @inbounds(V1[q, j, k]), i, ox, nxg, fx, T) / hξ
+    y2 = dpl(q -> @inbounds(V2[i, q, k]), j, oy, nyg, fy, T) / hψ
+    z1 = dpl(q -> @inbounds(V1[i, j, q]), k, 0, nz, fz, T) / hη
+    z2 = dpl(q -> @inbounds(V2[i, j, q]), k, 0, nz, fz, T) / hη
+    z3 = dpl(q -> @inbounds(V3[i, j, q]), k, 0, nz, fz, T) / hη
+    if !F[3]
+        if k == nz && Bu !== nothing
+            z1 -= (V1[i, j, k] - Bu.V1[i, j, 1]) / (2w * hη); z2 -= (V2[i, j, k] - Bu.V2[i, j, 1]) / (2w * hη)
+            z3 -= (V3[i, j, k] - Bu.V3[i, j, 1]) / (2w * hη)
+        end
+        if k == 1 && Bd !== nothing
+            n = size(Bd.V1, 3)
+            z1 += (V1[i, j, k] - Bd.V1[i, j, n]) / (2w * hη); z2 += (V2[i, j, k] - Bd.V2[i, j, n]) / (2w * hη)
+            z3 += (V3[i, j, k] - Bd.V3[i, j, n]) / (2w * hη)
+        end
+    end
+    I = CartesianIndex(i, j, k)
+    iJ = 1 / J[I]
+    P[I] -= lam[I] * ((x1 + Jx[I] * iJ * z1) + (y2 + Jy[I] * iJ * z2) + z3 * iJ) * dt
+end
+"Explosions on the pressure (`S.M`: the isotropic moment)."
+Base.@propagate_inbounds function moment3_ac_cv!(blocks, S, it, u)
+    for m in S.seg[u]:S.seg[u+1]-1
+        B = blocks[S.b[m]]
+        n = S.n[m]
+        B.P[S.i[m], S.j[m], S.k[m]] += S.M[n, 1] * (S.c[m] * S.s[n, it])
+    end
+end
+"Acoustic stations: v (centred in time), u, the pressure and the volumetric strain -P/λ."
+Base.@propagate_inbounds function record3_ac_cv!(rec, acc, prev, blocks, St, itw, dt, n)
+    B = blocks[St.b[n]]
+    v = (sample3_cv(B.V1, St, n), sample3_cv(B.V2, St, n), sample3_cv(B.V3, St, n))
+    if itw > 0
+        p = sample3_cv(B.P, St, n)
+        for c in 1:3
+            rec[itw, c, n] = (prev[c, n] + v[c]) / 2
+            rec[itw, 3+c, n] = acc[c, n]
+        end
+        rec[itw, 7, n] = p
+        rec[itw, 8, n] = -p / sample3_cv(B.lam, St, n)
+    end
+    for c in 1:3
+        acc[c, n] += v[c] * dt
+    end
+end
 
 """
     simulate_curvilinear3d(model; tmax or nt, sources, ...)
@@ -332,6 +436,8 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         error("curvilinear grids: MomentTensorSource, ForceSource and TeleseismicWave (PlaneWave: use TeleseismicWave)")
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("curvilinear grids: one TeleseismicWave at a time")
+    ac = wave === :acoustic                                     # acoustic: v (V1, V2, V3), pressure P
+    ac && (!isempty(tws) || absorber in (:pml, :mpml)) && error("curvilinear grids, wave = :acoustic: no TeleseismicWave or PML (yet)")
     allsrcs, srcs = srcs, filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
@@ -487,6 +593,8 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         r0 = H.kmap[1, 1, 2] - 2                                    # (the mesh row of node k: r0 + k)
         sponge = absorber === :cerjan ? (; gs=loc([cerjan_factor(i + ow, nx, na) * cerjan_factor(j + owy, ny, na) * cerjan_factor(r0 + k, typemax(Int), na)
                                                    for i in 1:nwx, j in 1:nwy, k in 1:H.nz])) : (;)
+        ac && return merge((; V1=z(), V2=z(), V3=z(), P=z(), J=loc(H.J), Jx=loc(H.Jx), Jy=loc(H.Jy), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam),
+                            a1=loc(H.a1), a2=loc(H.a2), a3=loc(H.a3), hξ=FT(hξ), hψ=FT(hψ), hη=FT(H.hη), ox, oy, nxg=nx, nyg=ny, fluid=H.fluid), sponge)
         merge((; V1=z(), V2=z(), V3=z(), S11=z(), S22=z(), S33=z(), S23=z(), S13=z(), S12=z(), G1=z(), G2=z(), G3=z(), J=loc(H.J),
                Jx=loc(H.Jx), Jy=loc(H.Jy), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam), mu=loc(aniso ? H.mu55 : H.mu),
                tp=attenuation ? loc(H.taup) : nothing, ts=attenuation ? loc(H.taus) : nothing, a1=loc(H.a1), a2=loc(H.a2),
@@ -519,41 +627,44 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
               for a in seg(nx, ia, ib, ox, p), b in seg(ny, ja, jb, oy, p), c in seg(H.nz, 1, H.nz, 0, pz, true))
     end
     # (on `blks`: the blocks, or blocks of other arrays with the same mesh: the operators of the adjoint)
+    mom_k, str_k, nbr = ac ? (momentum3_ac_cv!, pressure3_ac_cv!, neighbour3_ac) : (momentum3_cv!, stress3_cv!, neighbour3)
     function momentum!(dtT, damp, blks=blocks)
         for b in 1:nb                                  # the tractions of all blocks first (interfaces read the neighbours')
-            foreach_cell!(backend, traction3_cv!, (blks[b],), (0, 0, 0), (nlx, nly, hostblocks[b].nz))
+            ac || foreach_cell!(backend, traction3_cv!, (blks[b],), (0, 0, 0), (nlx, nly, hostblocks[b].nz))
         end
         for b in 1:nb
-            foreach_region!(backend, momentum3_cv!, (blks[b], neighbour3(b > 1 ? blks[b-1] : nothing), neighbour3(b < nb ? blks[b+1] : nothing), dtT, damp), regions[b])
+            foreach_region!(backend, mom_k, (blks[b], nbr(b > 1 ? blks[b-1] : nothing), nbr(b < nb ? blks[b+1] : nothing), dtT, damp), regions[b])
         end
     end
     stress!(vc, dtT, blks=blocks) = for b in 1:nb
-        foreach_region!(backend, stress3_cv!, (blks[b], neighbour3(b > 1 ? blks[b-1] : nothing), neighbour3(b < nb ? blks[b+1] : nothing), vc, dtT), regions[b])
+        foreach_region!(backend, str_k, (blks[b], nbr(b > 1 ? blks[b-1] : nothing), nbr(b < nb ? blks[b+1] : nothing), vc, dtT), regions[b])
     end
-    fields(B) = (B.V1, B.V2, B.V3, B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)
-    exv = cv_exchanger(par, backend, map(B -> (B.V1, B.V2, B.V3), blocks))
-    exs = cv_exchanger(par, backend, map(B -> (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12), blocks))
+    vel(B) = (B.V1, B.V2, B.V3)                                 # the velocities and stresses of a block
+    str(B) = ac ? (B.P,) : (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)
+    fields(B) = (vel(B)..., str(B)...)
+    exv = cv_exchanger(par, backend, map(vel, blocks))
+    exs = cv_exchanger(par, backend, map(str, blocks))
     exchange_v!() = cv_exchange!(exv)
     exchange_s!() = cv_exchange!(exs)
     owned(A) = view(A, hx+1:hx+nox, hx+1:hx+noy, :)
-    vnorm2() = cv_sum(par, value(sum(B -> sum(abs2, owned(B.V1)) + sum(abs2, owned(B.V2)) + sum(abs2, owned(B.V3)), blocks)))
+    vnorm2() = cv_sum(par, value(sum(B -> sum(V -> sum(abs2, owned(V)), vel(B)), blocks)))
     if dt === nothing
         rng = Random.Xoshiro(20261126 + me)                 # (seeded: the same time step in every run)
-        foreach(B -> foreach(A -> copyto!(A, FT.(randn(rng, size(A)))), (B.V1, B.V2, B.V3)), blocks)
+        foreach(B -> foreach(A -> copyto!(A, FT.(randn(rng, size(A)))), vel(B)), blocks)
         exchange_v!()
         λ = 0.0
         for _ in 1:100
-            foreach(B -> foreach(A -> fill!(A, 0), (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)), blocks)
+            foreach(B -> foreach(A -> fill!(A, 0), str(B)), blocks)
             stress!(nothing, one(FT))
             exchange_s!()
             nrm0 = sqrt(vnorm2())
-            foreach(B -> foreach(A -> fill!(A, 0), (B.V1, B.V2, B.V3)), blocks)
+            foreach(B -> foreach(A -> fill!(A, 0), vel(B)), blocks)
             momentum!(one(FT), false)
             KernelAbstractions.synchronize(backend)
             exchange_v!()
             nrm = sqrt(vnorm2())
             λ = nrm / nrm0
-            foreach(B -> foreach(A -> (A ./= FT(nrm)), (B.V1, B.V2, B.V3)), blocks)
+            foreach(B -> foreach(A -> (A ./= FT(nrm)), vel(B)), blocks)
         end
         foreach(B -> foreach(A -> fill!(A, 0), fields(B)), blocks)
         dt = 0.9 * 2 / sqrt(λ)
@@ -636,7 +747,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     Wf, Wm = source_window(amp_f, length(forces), nt, dev, FT, backend), source_window(amp_m, length(moments), nt, dev, FT, backend)
     FS = (; b=dev(ft.b), i=dev(ft.i), j=dev(ft.j), k=dev(ft.k), c=dev(FT.(ft.c)), n=dev(ft.n), seg=dev(ft.seg), F=dev(FT[s.F[c] for s in forces, c in 1:3]),
           s=Wf.s)
-    MS = (; b=dev(mt.b), i=dev(mt.i), j=dev(mt.j), k=dev(mt.k), c=dev(FT.(mt.c)), n=dev(mt.n), seg=dev(mt.seg), M=dev(FT[s.M0 * s.M[c] for s in moments, c in 1:6]),
+    MS = (; b=dev(mt.b), i=dev(mt.i), j=dev(mt.j), k=dev(mt.k), c=dev(FT.(mt.c)), n=dev(mt.n), seg=dev(mt.seg), M=dev(ac ? FT[s.M0 * isotropic_moment(s.M, 3) for s in moments, _ in 1:1] : FT[s.M0 * s.M[c] for s in moments, c in 1:6]),
           s=Wm.s)
     nst = length(stations)
     st = map(stations) do s
@@ -655,7 +766,8 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     St = (; b=dev([s[1] for s in st]), i0=dev([s[2] - ox for s in st]), j0=dev([s[3] - oy for s in st]), k0=dev([s[4] for s in st]),
           wx=dev(FT[s[5][a] for a in 1:6, s in st]), wy=dev(FT[s[6][a] for a in 1:6, s in st]), wz=dev(FT[s[7][a] for a in 1:6, s in st]))
     nrec = cld(nt, record_every)
-    rec = KernelAbstractions.zeros(backend, FT, nrec, 18, nst)
+    ncol = ac ? 8 : 18                                          # (v, u, stress, strain)
+    rec = KernelAbstractions.zeros(backend, FT, nrec, ncol, nst)
     acc = KernelAbstractions.zeros(backend, FT, 3, nst)
     prev = KernelAbstractions.zeros(backend, FT, 3, nst)
     function velocity_field()                       # (with MPI: gathered on rank 0, `nothing` elsewhere)
@@ -682,8 +794,8 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     movie = (snapshot_every > 0 && callback === nothing && snapshots === nothing && me == 0) ?
             movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     verbose &= me == 0
-    verbose && @printf("SeismicWavePC: 3D on a curvilinear grid, %d × %d × %d nodes in %d block(s) (interfaces at rows %s), %d steps of %.4g s%s%s\n",
-                       nx, ny, nzt, nb, isempty(rows) ? "–" : join(rows, ", "), nt, dt, attenuation ? ", attenuation" : "",
+    verbose && @printf("SeismicWavePC: %s on a curvilinear grid, %d × %d × %d nodes in %d block(s) (interfaces at rows %s), %d steps of %.4g s%s%s\n",
+                       ac ? "acoustic 3D" : "3D", nx, ny, nzt, nb, isempty(rows) ? "–" : join(rows, ", "), nt, dt, attenuation ? ", attenuation" : "",
                        absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom")
     # one step (n = it - 1); recording if `record`
     function step!(it, record)
@@ -692,25 +804,27 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         itw > 0 && nst > 0 && foreach_item!(backend, vprev3_cv!, (prev, recB, St), nst)
         momentum!(dtT, true)
         ntw > 0 && foreach_item!(backend, tf_momentum3!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
-        absorber === :cerjan && foreach(B -> (B.V1 .*= B.gs; B.V2 .*= B.gs; B.V3 .*= B.gs), blocks)
+        absorber === :cerjan && foreach(B -> foreach(V -> V .*= B.gs, vel(B)), blocks)
         length(FS.seg) > 1 && foreach_item!(backend, force3_cv!, (forceB, FS, window_step!(Wf, it), dtT), length(FS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
         exchange_v!()
-        record && nst > 0 && foreach_item!(backend, record3_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
+        record && nst > 0 && foreach_item!(backend, ac ? record3_ac_cv! : record3_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
         stress!(vc, dtT)
         ntw > 0 && foreach_item!(backend, tf_stress3!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
-        absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, (B.S11, B.S22, B.S33, B.S23, B.S13, B.S12)), blocks)
-        length(MS.seg) > 1 && foreach_item!(backend, moment3_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
+        absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, str(B)), blocks)
+        length(MS.seg) > 1 && foreach_item!(backend, ac ? moment3_ac_cv! : moment3_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
         exchange_s!()
     end
     function all_traces(part=identity)
-        traces = zeros(nrec, 18, length(stations))
+        traces = zeros(nrec, ncol, length(stations))
         traces[:, :, own] .= part.(Array(rec))
         par === nothing || MPI.Allreduce!(traces, +, par.comm)
         return traces
     end
-    seismograms(traces, wf=nothing) = Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:3, :], traces[:, 4:6, :],
+    seismograms(traces, wf=nothing) = ac ?
+        Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:3, :], traces[:, 4:6, :], traces[:, 7:7, :],
+                    traces[:, 8:8, :], collect(stations), (:x, :y, :z), (:p,), wf) : Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:3, :], traces[:, 4:6, :],
                                                   traces[:, 7:12, :], traces[:, 13:18, :], collect(stations), (:x, :y, :z),
                                                   (:xx, :yy, :zz, :yz, :xz, :xy), wf)
     driver === nothing || return drive_curvilinear3(driver, (; backend, FT, blocks, hostblocks, nb, nx, ny, nzt, nlx, nly, nox, noy,
@@ -722,7 +836,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
     # (MPI: a missing or unreadable file of one process raises the error on all (`ss_collective`), and their steps must agree)
     restart && ss_collective(() -> (ckp === nothing || !isfile(ckp)) && error("restart = true needs the checkpoint file $ckp"), par)
-    fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^[VSR][0-9]+$", string(k)))..., pml_arrays(B)...)
+    fields_of(B) = (Tuple(getfield(B, k) for k in keys(B) if occursin(r"^([VSR][0-9]+|P)$", string(k)))..., pml_arrays(B)...)
     state = (Iterators.flatten(map(fields_of, blocks))..., rec, acc, prev,
              (planes === nothing ? () : Iterators.flatten((p.U, p.PK) for p in planes))...)
     it0 = restart ? ss_collective(() -> load_state!(state, ckp, nt), par) + 1 : 1
@@ -755,7 +869,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
             end
         end
         if (verbose || par !== nothing) && (it % max(1, nt ÷ 10) == 0 || it == nt)
-            vmax = cv_max(par, Float64(maximum(B -> max(maximum(abs, owned(B.V1)), maximum(abs, owned(B.V2)), maximum(abs, owned(B.V3))), blocks)))
+            vmax = cv_max(par, Float64(maximum(B -> maximum(V -> maximum(abs, owned(V)), vel(B)), blocks)))
             isfinite(vmax) || error("curvilinear grid: the simulation became unstable at step $it")
             verbose && @printf("  step %6d/%d  t = %8.4f s  max|v| = %.3e m/s\n", it, nt, tbeg + it * dt, vmax)
         end
