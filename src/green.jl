@@ -6,7 +6,8 @@
 Result of [`reciprocal_green`](@ref). Fields:
 - `t`: times [s]
 - `G`: `G[it, m, n]`, Green's function `m` at point `n`; `components` are `(:xx, :yy, :zz, :yz, :xz, :xy)` in 3D (only the
-  ones of the 2D solver in 2D) and, with `displacement = true`, also `(:fx, [:fy,] :fz)`
+  ones of the 2D solver in 2D; `(:p,)` with `wave = :acoustic`: the volumetric strain) and, with `displacement = true`, also
+  `(:fx, [:fy,] :fz)`
 - `points`, `receiver` (x, y, z [km]) and `component` (`:x`, `:y` or `:z`) of the receiver
 
 By reciprocity, the velocity [m/s] of the receiver `component` caused by a moment tensor source `M` [N m] (with the source time
@@ -40,11 +41,10 @@ source locations). One simulation then gives the seismograms at the receiver for
 """
 function reciprocal_green(model::CartData, receiver, points; component=:z, trise=1.0, displacement=false, kwargs...)
     component in (:x, :y, :z) || error("component must be :x, :y or :z, got :$component")
-    get(kwargs, :wave, :psv) === :acoustic && error("reciprocal_green: not with wave = :acoustic (yet)")
     x, y, z = receiver
     force = ForceSource(x, y, z; fx=Float64(component === :x), fy=Float64(component === :y), fz=Float64(component === :z), trise)
     r = simulate(model; sources=force, stations=collect(Station, points), kwargs...)
-    shear = [c in (:xx, :yy, :zz) ? 1.0 : 2.0 for c in r.tensor_components]
+    shear = [c in (:xx, :yy, :zz, :p) ? 1.0 : 2.0 for c in r.tensor_components]
     G = r.strain .* reshape(shear, 1, :, 1)
     components = r.tensor_components
     if displacement
@@ -61,6 +61,7 @@ Velocity [m/s] of the receiver component of `green` for `source` at point `n`, b
 point `n`; its time function is the one of the Green's functions).
 """
 function seismogram(g::ReciprocalGreen, n::Integer, s::MomentTensorSource)
+    :p in g.components && return s.M0 * s.M[3] .* g.G[:, 1, n]      # (wave = :acoustic: the volumetric strain, isotropic sources)
     names = (:xx, :yy, :zz, :yz, :xz, :xy)
     return sum(s.M0 * s.M[findfirst(==(c), names)] .* g.G[:, m, n] for (m, c) in enumerate(g.components) if c in names)
 end

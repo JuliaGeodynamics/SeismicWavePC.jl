@@ -57,7 +57,6 @@ end
         @test_throws "interpolation" simulate(f; kw..., sources=src, interpolation=:sinc)
         @test_throws "Born" born(f, f; kw..., sources=src)
         @test_throws "derivatives" simulate(f; kw..., sources=src, derivatives=true)
-        @test_throws "acoustic" reciprocal_green(f, (0.0, 0.0, -1.0), [Station("a", 1.0, 0.0, -1.0)]; kw...)
         mesh = curvilinear_mesh(range(-5, 5, length=41), [x -> 0.3exp(-x^2)]; dz=0.25, bottom=-5)
         o = ones(size(mesh.z.val))
         cv = addfield(mesh, (; rho=1000 .* o, vp=1.5 .* o))
@@ -104,6 +103,21 @@ end
             late = compare(a, e)
             println("collocated SBP 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
         end
+    end
+
+    @testset "reciprocal Green's functions" begin
+        m = fluid(test_model(:psv))
+        p, rcv = (0.5, 0.0, -1.5), (-1.2, 0.0, -0.3)
+        src = ExplosionSource(p...; M0=1e13, trise=0.3)
+        kw = (; wave=:acoustic, dt=DT, nt=NT, verbose=false)
+        forward = simulate(m; kw..., sources=src, stations=[Station("R", rcv...)])
+        g = reciprocal_green(m, rcv, [Station("P", p...)]; kw..., component=:z, trise=0.3, displacement=true)
+        @test g.components == (:p, :fx, :fz)
+        v = seismogram(g, 1, src)                                     # reciprocity
+        err = maximum(abs, v .- forward.v[:, 2, 1]) / maximum(abs, forward.v[:, 2, 1])
+        println("acoustic reciprocity: relative error ", err)
+        @test err < 0.06                                    # (the tolerance of the elastic test)
+        @test basename(write_sac(g, mktempdir(); station="R")[1]) == "swpc__00000001__R__z__mp__.sac"
     end
 
     @testset "staggered Cartesian 3D: half-space" begin
