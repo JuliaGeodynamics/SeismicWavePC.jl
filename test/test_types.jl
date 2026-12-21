@@ -55,6 +55,34 @@ end
     @test isempty(hot)
 end
 
+# The acoustic kernels of the collocated curvilinear solver (they run on GPUs): one call at a boundary node with a block
+# below (all SAT branches) and one in the interior, 2D and 3D
+# (behind a function barrier, as below)
+kernel_allocated(f, args) = (f(args...); @allocated f(args...))
+@testset "type stability: acoustic kernels of the collocated curvilinear solver" begin
+    SW = SeismicWavePC
+    for T in (Float32, Float64), N in (2, 3)
+        dims = N == 2 ? (14, 14) : (14, 14, 14)
+        A() = rand(T, dims...) .+ 1
+        B = N == 2 ? (; V1=A(), V2=A(), P=A(), J=A(), Jx=A(), iρJ=A(), lam=A(), a1=A(), a2=A(), hξ=T(0.1), hη=T(0.1), ox=0, nxg=14, fluid=true) :
+                     (; V1=A(), V2=A(), V3=A(), P=A(), J=A(), Jx=A(), Jy=A(), iρJ=A(), lam=A(), a1=A(), a2=A(), a3=A(), hξ=T(0.1), hψ=T(0.1),
+                        hη=T(0.1), ox=0, oy=0, nxg=14, nyg=14, fluid=true)
+        nbr = N == 2 ? SW.neighbour_ac : SW.neighbour3_ac
+        mom, prs = N == 2 ? (SW.momentum_ac_cv!, SW.pressure_ac_cv!) : (SW.momentum3_ac_cv!, SW.pressure3_ac_cv!)
+        edge, int = N == 2 ? (Val(false), Val(:int)) : (Val((false, false, false)), Val((true, true, true)))
+        node(k) = N == 2 ? (1, k) : (1, 1, k)
+        for (f, args) in ((mom, (B, nbr(B), nothing, T(0.01), true, edge, node(1)...)), (mom, (B, nothing, nbr(B), T(0.01), true, edge, node(14)...)),
+                          (mom, (B, nothing, nothing, T(0.01), true, int, (N == 2 ? (7, 7) : (7, 7, 7))...)),
+                          (prs, (B, nbr(B), nbr(B), nothing, T(0.01), edge, node(1)...)),
+                          (prs, (B, nothing, nothing, nothing, T(0.01), int, (N == 2 ? (7, 7) : (7, 7, 7))...)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+            @test kernel_allocated(f, args) == 0
+        end
+    end
+end
+
 # The plane kernel of the curvilinear solver runs on GPUs, which cannot compile runtime dispatch (CUDA, Metal): SH, P-SV and
 # 3D, without and with the divergence and rotation (:ps)
 # (behind a function barrier: Julia 1.10's @allocated also counts the dynamic call with splatted arguments, 48 bytes)
@@ -422,6 +450,8 @@ end
     pts = [ForceSource(2.0, 0.0, -5.0; fz=1e15, fx=5e14, trise=0.8), DoubleCoupleSource(-2.0, 0.0, -6.0; Mw=3.0, strike=0, dip=45, rake=90, trise=1.0)]
     sh = [ForceSource(2.0, 0.0, -5.0; fy=1e15, trise=0.8), MomentTensorSource(-2.0, 0.0, -6.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0)]
     st = [Station("a", 3.0, 0.0, 0.0; surface=true), Station("b", -1.0, 0.0, -7.0)]
+    ac = [ForceSource(2.0, 0.0, -5.0; fz=1e15, fx=5e14, trise=0.8), ExplosionSource(-2.0, 0.0, -6.0; M0=1e15, trise=1.0)]
+    fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
     wave = TeleseismicWave(:p; angle=30.0, box=(-5.0, 5.0, -9.0), backazimuth=270.0, t0=1.5, trise=1.0)
     shwave = TeleseismicWave(:sh; angle=30.0, box=(-5.0, 5.0, -9.0), backazimuth=270.0, t0=1.5, trise=1.0)
     st3 = [Station("a", 2.0, 1.0, 0.0; surface=true), Station("b", -1.0, 2.0, -5.0)]
@@ -440,6 +470,10 @@ end
              "SH wave TTI Q body" => (med(flat; q=true, tti=true, body=true), (; sources=shwave, stations=st, wave=:sh)),
              "3D" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3)),
              "3D wave" => (med(mesh3w), (; dims=3, sources=wave3, stations=st3)),
+             # (acoustic: the fluid of the same medium, an explosion and a force)
+             "acoustic" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic)),
+             "acoustic cerjan" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic, absorber=:cerjan, na=8)),
+             "acoustic 3D" => (fluid(med(mesh3)), (; dims=3, sources=ac, stations=st3, wave=:acoustic)),
              # (snapshot planes: written at n = 0 only, the files allocate; the divergence and rotation on their own below)
              "planes" => (med(hill; tti=true), (; sources=pts, stations=st, snapshot_every=1000, snapshot_dir=mktempdir(),
                                                 snapshots=Snapshots(xz=true, quantities=(:v, :u, :ps)))),

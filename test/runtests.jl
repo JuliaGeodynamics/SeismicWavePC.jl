@@ -7,7 +7,7 @@ include("setup.jl")
 const TESTS = ["mpi", "basics", "openswpc", "files", "types", "gradient", "born", "anisotropy", "inversion", "interpolation", "distributed", "rayleigh", "sources", "validation", "models", "curvilinear"]
 # CI runs the groups as parallel jobs (environment variable SWPC_TEST_GROUP; unset: all tests)
 const GROUPS = Dict("mpi1" => ["mpi:forward,gradient,born"],
-                    "mpi2" => ["mpi:vti,mpml,other"],
+                    "mpi2" => ["mpi:vti,mpml,other,acoustic"],
                     "mpi3" => ["mpi:curvilinear"],
                     "mpi4" => ["mpi:curvilinear3d"],
                     "mpi5" => ["mpi:staggered,staggered3d"],
