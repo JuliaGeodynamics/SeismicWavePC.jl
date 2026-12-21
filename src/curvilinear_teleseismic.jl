@@ -13,6 +13,7 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     (; hostblocks, gx, nx, ia, ib, ow, ox, dev, FT, dt, nt, tbeg, stf, blocks, na, pml) = c
     gy, ny, ja, jb, owy, oy = N == 3 ? (c.gy, c.ny, c.ja, c.jb, c.owy, c.oy) : (nothing, 1, 1, 1, 0, 0)
     aniso = c.aniso                                    # VTI/TTI layers: the incoming field from aniso_layers.jl
+    acoustic = get(c, :acoustic, false)                # (wave = :acoustic: the tables of a fluid background, with P)
     sh && w.wave !== :sh && error("TeleseismicWave: SH simulations need wave = :sh")
     !sh && N == 2 && w.wave === :sh && error("TeleseismicWave: P-SV simulations need wave = :p or :sv")
     length(w.box) == (N == 3 ? 5 : 3) || error("TeleseismicWave: box needs $(N == 3 ? 5 : 3) values in $(N)D")
@@ -34,7 +35,7 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     kl = kB - r0[bB]
     (kl - 5 > SBP_NB + (pml && bB == 1 ? na : 0) && kl + 5 <= hostblocks[bB].nz - SBP_NB) ||
         error("TeleseismicWave: the bottom of the box must be 5 nodes inside a block (away from interfaces, the bottom, the PML)")
-    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, N, sh, gx, gy, dt, nt, tbeg, stf, FT)
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, N, sh, gx, gy, dt, nt, tbeg, stf, FT; acoustic)
     # the nodes to correct (owned): a stencil (±4) reaches across the box boundary
     inside(ig, jg, kg) = i1 <= ig <= i2 && j1 <= jg <= j2 && kg >= kB
     band = (b=Int32[], i=Int32[], j=Int32[], k=Int32[])
@@ -171,9 +172,9 @@ end
 The tables of the incoming field of the background `bg` (`tf_background`; z up, SI) of a TeleseismicWave in `N` dimensions:
 the depth grid `zt` (`nreg` regular columns: the rows of the column, each interval split in 4; then the one-sided columns at
 the layer boundaries), the slowness `pv`, the delays (`tshift`, the table start `τ0`, step `dτ`), the tables `tabs` and their
-signs `flip`. `gx` (`gy`): the columns of the mesh [m].
+signs `flip`. `gx` (`gy`): the columns of the mesh [m]. `acoustic`: a fluid background, the tables Vx, (Vy,) Vz, P.
 """
-function tf_tables(w::TeleseismicWave, bg, N, sh, gx, gy, dt, nt, tbeg, stf, ::Type{FT}) where {FT}
+function tf_tables(w::TeleseismicWave, bg, N, sh, gx, gy, dt, nt, tbeg, stf, ::Type{FT}; acoustic=false) where {FT}
     (; Zcol, zs, kB, L, al) = bg
     # the depth grid of the tables: the depths of the rows of this column (the nodes along the box lie on them where the rows
     # are flat), each interval split in 4 (rows that are not flat: interpolated), to one interval below the bottom. (A
@@ -213,11 +214,11 @@ function tf_tables(w::TeleseismicWave, bg, N, sh, gx, gy, dt, nt, tbeg, stf, ::T
     τ1 = tbeg + (nt + 1) * dt - tshift - pmin + 2dt
     fcap = grid_fcap(L, minimum(diff(gx)))             # (gx [m], L in SI)
     dτ = table_step(w, stf, τ0, τ1, dt; fcap)
-    fk = w.wave === :sh ? Val(:sh) : Val(:psv)
+    fk = acoustic ? Val(:ac) : w.wave === :sh ? Val(:sh) : Val(:psv)
     e = N == 2 ? (e3[1], 0.0) : e3
     θ = N == 2 ? (0.0, e3[1]) : (-e3[2], e3[1])
     rot = rotation(fk, e, θ)
-    names = sh ? (:Vy, :Syz, :Sxy) : N == 2 ? (:Vx, :Vz, :Sxx, :Szz, :Sxz) : (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
+    names = acoustic ? (N == 2 ? (:Vx, :Vz, :P) : (:Vx, :Vy, :Vz, :P)) : sh ? (:Vy, :Syz, :Sxy) : N == 2 ? (:Vx, :Vz, :Sxx, :Szz, :Sxz) : (:Vx, :Vy, :Vz, :Sxx, :Syy, :Szz, :Syz, :Sxz, :Sxy)
     tabs = al ? teleseismic_tables_cv(w, L, (p * e[1], p * e[2]), e, zt, names, τ0, τ1, dτ, stf, FT; fcap)[1] :
                 teleseismic_tables_cv(w, fk, rot, p, L, zt, names, τ0, τ1, dτ, stf, FT; fcap)
     # z up: vz, σxz, σyz change sign (the tables: z down)
@@ -330,6 +331,34 @@ Base.@propagate_inbounds function tf_stress_psv!(blocks, W, vc, t, dt, n)
     stress_update_cv!(blocks[b], vc, dt, I[1], I[2], r...)
 end
 
+# --- acoustic (wave = :acoustic): σxx = σzz = -P, σxz = 0; the pressure update reads Dξ v1, Dη v1, Dη v2 of `tf_raw_psv`
+"The corrections of the momentum update (acoustic) at band node `n`: (block, local node, the two divergences of -P)."
+Base.@propagate_inbounds function tf_div_ac(blocks, W, t, n)
+    b, i, k = W.b[n], W.i[n], W.k[n]
+    B = blocks[b]
+    (; J, Jx, hξ, hη, ox) = B
+    T = eltype(B.V1)
+    r0 = W.r0[b]
+    χ(ii, kk) = T(tf_inside(W, ii + ox, 1, r0 + kk))
+    χn = χ(i, k)
+    s(ii, kk) = (xp = tf_px(W, ii + ox, 1); tf_field(W, Val(:P), b, CartesianIndex(ii, kk), xp, t))
+    x1 = dminus_int(j -> (χn - χ(j, k)) * J[j, k] * s(j, k), i, T) / hξ
+    bot = tf_bottom(W, b, r0 + k)
+    z1 = bot ? dminus_int(j -> (χn - χ(i, j)) * Jx[i, j] * s(i, j), k, T) / hη : zero(T)
+    z2 = bot ? dminus_int(j -> (χn - χ(i, j)) * s(i, j), k, T) / hη : zero(T)
+    return b, CartesianIndex(i, k), (-(x1 + z1), -z2)
+end
+Base.@propagate_inbounds function tf_momentum_ac!(blocks, W, t, dt, n)
+    b, I, d = tf_div_ac(blocks, W, t, n)
+    B = blocks[b]
+    B.V1[I] += dt * B.iρJ[I] * d[1]
+    B.V2[I] += dt * B.iρJ[I] * d[2]
+end
+Base.@propagate_inbounds function tf_stress_ac!(blocks, W, vc, t, dt, n)
+    b, I, (a, bb, _, e) = tf_raw_psv(blocks, W, t, n)
+    pressure_update_cv!(blocks[b], dt, I[1], I[2], a, bb, e)
+end
+
 # --- SH: vy (V1), σxy (S1), σyz (S2)
 Base.@propagate_inbounds function tf_div_sh(blocks, W, t, n)
     b, i, k = W.b[n], W.i[n], W.k[n]
@@ -418,6 +447,35 @@ end
 Base.@propagate_inbounds function tf_stress3!(blocks, W, vc, t, dt, n)
     b, I, e = tf_strain3(blocks, W, t, n)
     stress3_update_cv!(anisotropic(blocks[b]), blocks[b], vc, dt, I, e...)
+end
+
+# --- acoustic 3D: σ11 = σ22 = σ33 = -P, no shear; the pressure update from the divergence of `tf_strain3`
+Base.@propagate_inbounds function tf_div3_ac(blocks, W, t, n)
+    b, i, j, k = W.b[n], W.i[n], W.j[n], W.k[n]
+    B = blocks[b]
+    (; J, Jx, Jy, hξ, hψ, hη, ox, oy) = B
+    T = eltype(B.V1)
+    r0 = W.r0[b]
+    χ(ii, jj, kk) = T(tf_inside(W, ii + ox, jj + oy, r0 + kk))
+    χn = χ(i, j, k)
+    s(ii, jj, kk) = (xp = tf_px(W, ii + ox, jj + oy); tf_field(W, Val(:P), b, CartesianIndex(ii, jj, kk), xp, t))
+    bot = tf_bottom(W, b, r0 + k)
+    x = dminus_int(q -> (χn - χ(q, j, k)) * J[q, j, k] * s(q, j, k), i, T) / hξ
+    y = dminus_int(q -> (χn - χ(i, q, k)) * J[i, q, k] * s(i, q, k), j, T) / hψ
+    z1 = bot ? dminus_int(q -> (χn - χ(i, j, q)) * Jx[i, j, q] * s(i, j, q), k, T) / hη : zero(T)
+    z2 = bot ? dminus_int(q -> (χn - χ(i, j, q)) * Jy[i, j, q] * s(i, j, q), k, T) / hη : zero(T)
+    z3 = bot ? dminus_int(q -> (χn - χ(i, j, q)) * s(i, j, q), k, T) / hη : zero(T)
+    return b, CartesianIndex(i, j, k), (-(x + z1), -(y + z2), -z3)
+end
+Base.@propagate_inbounds function tf_momentum3_ac!(blocks, W, t, dt, n)
+    b, I, d = tf_div3_ac(blocks, W, t, n)
+    B = blocks[b]
+    r = dt * B.iρJ[I]
+    B.V1[I] += r * d[1]; B.V2[I] += r * d[2]; B.V3[I] += r * d[3]
+end
+Base.@propagate_inbounds function tf_stress3_ac!(blocks, W, vc, t, dt, n)
+    b, I, e = tf_strain3(blocks, W, t, n)
+    blocks[b].P[I] -= blocks[b].lam[I] * (e[1] + e[2] + e[3]) * dt
 end
 
 # --- gradient: the corrections are sources that depend on the material at the band nodes: 1/(ρJ) (momentum) and the

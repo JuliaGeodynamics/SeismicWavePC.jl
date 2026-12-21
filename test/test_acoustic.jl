@@ -125,6 +125,54 @@ end
         @test_throws "no S waves" simulate(hs; kw..., sources=TeleseismicWave(:sv; angle=30.0, box=(4.0, 20.0, -8.0), trise=1.0))
     end
 
+    # teleseismic P wave on the curvilinear grids: a fluid layer over a fluid half-space; at a station in the box the incoming
+    # field of the layered background (with the reflections at the free surface and the interface), outside only leakage
+    @testset "teleseismic wave (curvilinear)" begin
+        SW = SeismicWavePC
+        Lf = SW.Layers([0.0, 3000.0], [2400.0, 2800.0], [2400 * 4000.0^2, 2800 * 6000.0^2], [0.0, 0.0])
+        sts = [Station("in", 2.0, 0.0, 0.0; surface=true), Station("out", 14.0, 0.0, 0.0; surface=true)]
+        w = TeleseismicWave(:p; angle=20.0, box=(-8.0, 8.0, -12.0), backazimuth=270.0, t0=1.0, trise=2.0)
+        p = sind(20.0) / 6000.0
+        ηs = [real(SW.vslow(v, p)) for v in (4000.0, 6000.0)]
+        tshift = w.t0 - p * (-8000.0) - SW.vertical_delay(Lf, ηs, 12000.0)
+        tab = SW.teleseismic_tables_cv(w, Val(:ac), SW.rotation(Val(:ac), (1.0, 0.0), (0.0, 1.0)), p, Lf, [0.0], (:Vx, :Vz), -5.0, 14.0, 1e-3,
+                                       :kupper, Float64)
+        exact(A, x, t) = (f = (t - tshift - p * 1e3x + 5.0) / 1e-3; j = floor(Int, f); a = f - j; (1 - a) * A[j+1, 1] + a * A[j+2, 1])
+        for sbp in (:collocated,)
+            mesh = curvilinear_mesh(range(-20, 20, length=201), [x -> 0.0, x -> -3.0]; dz=0.2, bottom=-25, sbp)
+            low = mesh.z.val .< -3.0
+            m = addfield(mesh, (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0)))
+            r = simulate(m; wave=:acoustic, grid=:curvilinear, sbp, tmax=9.0, sources=w, stations=sts, T=Float64, absorber=:pml, verbose=false)
+            ex = hcat([exact(tab.Vx, 2.0, t) for t in r.t], [-exact(tab.Vz, 2.0, t) for t in r.t])       # (z up)
+            err = maximum(c -> maximum(abs, r.v[:, c, 1] .- ex[:, c]), 1:2) / maximum(abs, ex)
+            leak = maximum(abs, r.v[:, :, 2]) / maximum(abs, r.v[:, :, 1])
+            println("teleseismic ($sbp SBP 2D): error in the box ", err, ", outside ", leak)
+            @test err < 0.005                               # (the tolerance of the elastic test)
+            @test leak < 1e-3
+        end
+        # 3D: P from the backazimuth 240°, all components in the box against the incoming field, outside only leakage
+        w3 = TeleseismicWave(:p; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -9.0), backazimuth=240.0, t0=1.0, trise=3.0)
+        e3 = (-sind(240.0), -cosd(240.0))
+        pv = p .* e3
+        tshift3 = w3.t0 - sum(pv .* (pv[1] >= 0 ? -5000.0 : 5000.0, pv[2] >= 0 ? -5000.0 : 5000.0)) - SW.vertical_delay(Lf, ηs, 9000.0)
+        tab3 = SW.teleseismic_tables_cv(w3, Val(:ac), SW.rotation(Val(:ac), e3, (-e3[2], e3[1])), p, Lf, [0.0], (:Vx, :Vy, :Vz), -5.0, 25.0, 1e-3,
+                                        :kupper, Float64)
+        ex3(A, t) = (f = (t - tshift3 - pv[1] * 2000.0 - pv[2] * 1500.0 + 5.0) / 1e-3; j = floor(Int, f); a = f - j; (1 - a) * A[j+1, 1] + a * A[j+2, 1])
+        for sbp in (:collocated,)
+            mesh = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-16, sbp)
+            low = mesh.z.val .< -3.0 - 1e-9
+            m = addfield(mesh, (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0)))
+            r = simulate(m; wave=:acoustic, grid=:curvilinear, sbp, tmax=10.0, sources=w3, T=Float64, verbose=false, check_resolution=false,
+                         stations=[Station("in", 2.0, 1.5, 0.0; surface=true), Station("out", 7.5, -2.0, 0.0; surface=true)])
+            ex = hcat([ex3(tab3.Vx, t) for t in r.t], [ex3(tab3.Vy, t) for t in r.t], [-ex3(tab3.Vz, t) for t in r.t])
+            err = maximum(c -> maximum(abs, r.v[:, c, 1] .- ex[:, c]), 1:3) / maximum(abs, ex)
+            leak = maximum(abs, r.v[:, :, 2]) / maximum(abs, r.v[:, :, 1])
+            println("teleseismic ($sbp SBP 3D): error in the box ", err, ", outside ", leak)
+            @test err < 2e-3                                # (the tolerance of the elastic test)
+            @test leak < 1e-3
+        end
+    end
+
     @testset "staggered SBP 2D = elastic fluid" begin
         for absorber in (:impedance, :cerjan, :pml, :mpml)
             a, e = cv_pair(:staggered; absorber)

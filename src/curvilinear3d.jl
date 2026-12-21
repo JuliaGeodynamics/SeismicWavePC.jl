@@ -473,7 +473,6 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("curvilinear grids: one TeleseismicWave at a time")
     ac = wave === :acoustic                                     # acoustic: v (V1, V2, V3), pressure P
-    ac && !isempty(tws) && error("curvilinear grids, wave = :acoustic: no TeleseismicWave (yet)")
     allsrcs, srcs = srcs, filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
@@ -775,7 +774,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), deg2rad(fz(:azimuth, q))) for q in axes(cz[1], 3)]))
     TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
               teleseismic_cv(tws[1], 3, false, (; hostblocks, gx, nx, ia, ib, ow, ox, gy, ny, ja, jb, owy, oy, dev, FT, dt, nt, tbeg, stf, aniso,
-                                                 blocks, na, pml, column, rows, par, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock)
+                                                 blocks, na, pml, column, rows, par, acoustic=ac, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     mine(t) = (q = findall(n -> ia <= t.i[n] <= ib && ja <= t.j[n] <= jb, eachindex(t.i));
@@ -845,14 +844,14 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         itw = record && n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, vprev3_cv!, (prev, recB, St), nst)
         momentum!(dtT, true)
-        ntw > 0 && foreach_item!(backend, tf_momentum3!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, ac ? tf_momentum3_ac! : tf_momentum3!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(V -> V .*= B.gs, vel(B)), blocks)
         length(FS.seg) > 1 && foreach_item!(backend, force3_cv!, (forceB, FS, window_step!(Wf, it), dtT), length(FS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
         exchange_v!()
         record && nst > 0 && foreach_item!(backend, ac ? record3_ac_cv! : record3_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
         stress!(vc, dtT)
-        ntw > 0 && foreach_item!(backend, tf_stress3!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, ac ? tf_stress3_ac! : tf_stress3!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, str(B)), blocks)
         length(MS.seg) > 1 && foreach_item!(backend, ac ? moment3_ac_cv! : moment3_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
