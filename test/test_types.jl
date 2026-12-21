@@ -65,6 +65,27 @@ plane_allocated(args) = (SeismicWavePC.plane_cv!(args..., 1); @allocated Seismic
     end
 end
 
+# The gradient of the teleseismic stress corrections of the curvilinear solver (a kernel; P-SV, isotropic and TTI): no
+# captured variable boxed by a closure (Metal refuses the kernel), no runtime dispatch, no allocations. (A mock box: one
+# band node, its stencils across the box side.)
+tf_grad_allocated(args) = (SeismicWavePC.tf_grad_stress!(args..., 1); @allocated SeismicWavePC.tf_grad_stress!(args..., 1))
+@testset "type stability: gradient of the teleseismic corrections of the curvilinear solver" begin
+    for T in (Float32, Float64), tti in (false, true)
+        z() = rand(T, 20, 20)
+        blk = merge((; hξ=T(0.5), hη=T(0.5), ox=0, V1=z(), J=z() .+ 1, Jx=z()), tti ? (; tilt=z()) : (;))
+        W = (; tab=(Vx=rand(T, 50, 20), Vz=rand(T, 50, 20)), flip=(Vx=one(T), Vz=-one(T)), pxi=Int32.(1:20), pxf=rand(T, 20),
+             pyi=nothing, pyf=nothing, i1=Int32(8), i2=Int32(14), j1=Int32(1), j2=Int32(1), kB=Int32(10), bB=Int32(1),
+             r0=(Int32(0),), Zn=(10 .* z(),), b=Int32[1], i=Int32[8], j=Int32[1], k=Int32[10])
+        A = ((; S11=z(), S22=z(), S12=z()),)
+        G = ((; wx=z(), wz=z(), s13=z(), mu=z(), m66=z(), tilt=z(), azim=z()),)
+        args = (G, A, (blk,), (ntuple(_ -> z(), 5),), W, (Int32(20), T(0.3)), T(0.01), Val(:psv))
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) SeismicWavePC.tf_grad_stress!(args..., 1))
+        foreach(r -> println(sprint(show, r)), reports)
+        @test isempty(reports)
+        @test tf_grad_allocated(args) == 0
+    end
+end
+
 # The kernels of the staggered SBP 2/1 operators (sbp = :staggered) also run on GPUs: no runtime dispatch
 @testset "type stability: staggered SBP kernels" begin
     mesh = curvilinear_mesh(range(-5, 5, length=21), [x -> 0.3exp(-x^2)]; dz=0.5, bottom=-5, sbp=:staggered)
