@@ -310,7 +310,8 @@ neighbour3_ac(B) = (; V1=B.V1, V2=B.V2, V3=B.V3, P=B.P, Jx=B.Jx, Jy=B.Jy)
 neighbour3_ac(::Nothing) = nothing
 @inline Base.@propagate_inbounds function momentum3_ac_cv!(B, Bd, Bu, dt, damp, ::Val{F}, i, j, k) where {F}
     (; V1, V2, V3, P, J, Jx, Jy, iρJ, a1, a2, a3, hξ, hψ, hη, ox, oy, nxg, nyg) = B
-    fx, fy, fz = Val(F[1]), Val(F[2]), Val(F[3])
+    flags = flags3(F)
+    fx, fy, fz = Val(flags[1]), Val(flags[2]), Val(flags[3])
     nz = size(V1, 3)
     T = eltype(V1)
     w = T(SBP_W[1])
@@ -319,13 +320,13 @@ neighbour3_ac(::Nothing) = nothing
     z1 = dmin(q -> @inbounds(Jx[i, j, q] * P[i, j, q]), k, 0, nz, fz, T) / hη
     z2 = dmin(q -> @inbounds(Jy[i, j, q] * P[i, j, q]), k, 0, nz, fz, T) / hη
     z3 = dmin(q -> @inbounds(P[i, j, q]), k, 0, nz, fz, T) / hη
-    if !F[1] && (i + ox == 1 || i + ox == nxg)          # sides x: J P removed
+    if !flags[1] && (i + ox == 1 || i + ox == nxg)      # sides x: J P removed
         x1 += (i + ox == 1 ? 1 : -1) * J[i, j, k] / (w * hξ) * P[i, j, k]
     end
-    if !F[2] && (j + oy == 1 || j + oy == nyg)
+    if !flags[2] && (j + oy == 1 || j + oy == nyg)
         y2 += (j + oy == 1 ? 1 : -1) * J[i, j, k] / (w * hψ) * P[i, j, k]
     end
-    if !F[3] && (k == 1 || k == nz)                    # free surface (P = 0), bottom, interfaces
+    if !flags[3] && (k == 1 || k == nz)                # free surface (P = 0), bottom, interfaces
         g1, g2, g3 = Jx[i, j, k] * P[i, j, k], Jy[i, j, k] * P[i, j, k], P[i, j, k]
         if k == nz
             if Bu === nothing
@@ -345,9 +346,26 @@ neighbour3_ac(::Nothing) = nothing
             end
         end
     end
+    p = part(B)
+    usexi(p) || (x1 = zero(T))
+    usepsi(p) || (y2 = zero(T))
+    useeta(p) || (z1 = z2 = z3 = zero(T))
+    L = pmlof(B)                                       # (PML: the parts stretched, memory xv1, yv2, zv1..3)
+    if flags[4] && L !== nothing
+        x1 = stretch_x3(L, i, j, k, i + ox, j + oy, layers3(F), Val(:xv1), Val(:xvy), Val(:xvz), 1, pml_xgamma3(L, i + ox, j + oy, k), x1, dt)
+    end
+    if flags[5] && L !== nothing
+        y2 = stretch_y3(L, i, j, k, i + ox, j + oy, layers3(F), Val(:yv2), Val(:yvx), Val(:yvz), 2, pml_ygamma3(L, i + ox, j + oy, k), y2, dt)
+    end
+    if flags[6] && L !== nothing
+        γ, g = pml_zgamma3(L, i + ox, j + oy, k), (L, i, j, k, i + ox, j + oy, layers3(F))
+        z1 = stretch_z3(g..., Val(:zv1), Val(:zvx), Val(:zvy), 1, γ, z1, dt)
+        z2 = stretch_z3(g..., Val(:zv2), Val(:zvx), Val(:zvy), 2, γ, z2, dt)
+        z3 = stretch_z3(g..., Val(:zv3), Val(:zvx), Val(:zvy), 3, γ, z3, dt)
+    end
     d1, d2, d3 = x1 + z1, y2 + z2, z3
     r = iρJ[i, j, k]
-    if F[1] && F[2] && F[3]
+    if flags[1] && flags[2] && flags[3]
         V1[i, j, k] -= dt * r * d1; V2[i, j, k] -= dt * r * d2; V3[i, j, k] -= dt * r * d3
     else
         b1, b2, b3 = damp ? (a1[i, j, k] * dt / 2, a2[i, j, k] * dt / 2, a3[i, j, k] * dt / 2) : (zero(T), zero(T), zero(T))
@@ -359,7 +377,8 @@ end
 "P -= dt λ ∇·v (the divergence of `stress3_cv!`, the welded velocity SAT terms at interfaces)."
 @inline Base.@propagate_inbounds function pressure3_ac_cv!(B, Bd, Bu, vc, dt, ::Val{F}, i, j, k) where {F}
     (; V1, V2, V3, P, J, Jx, Jy, lam, hξ, hψ, hη, ox, oy, nxg, nyg) = B
-    fx, fy, fz = Val(F[1]), Val(F[2]), Val(F[3])
+    flags = flags3(F)
+    fx, fy, fz = Val(flags[1]), Val(flags[2]), Val(flags[3])
     nz = size(V1, 3)
     T = eltype(V1)
     w = T(SBP_W[1])
@@ -368,7 +387,7 @@ end
     z1 = dpl(q -> @inbounds(V1[i, j, q]), k, 0, nz, fz, T) / hη
     z2 = dpl(q -> @inbounds(V2[i, j, q]), k, 0, nz, fz, T) / hη
     z3 = dpl(q -> @inbounds(V3[i, j, q]), k, 0, nz, fz, T) / hη
-    if !F[3]
+    if !flags[3]
         if k == nz && Bu !== nothing
             z1 -= (V1[i, j, k] - Bu.V1[i, j, 1]) / (2w * hη); z2 -= (V2[i, j, k] - Bu.V2[i, j, 1]) / (2w * hη)
             z3 -= (V3[i, j, k] - Bu.V3[i, j, 1]) / (2w * hη)
@@ -378,6 +397,23 @@ end
             z1 += (V1[i, j, k] - Bd.V1[i, j, n]) / (2w * hη); z2 += (V2[i, j, k] - Bd.V2[i, j, n]) / (2w * hη)
             z3 += (V3[i, j, k] - Bd.V3[i, j, n]) / (2w * hη)
         end
+    end
+    p = part(B)
+    usexi(p) || (x1 = zero(T))
+    usepsi(p) || (y2 = zero(T))
+    useeta(p) || (z1 = z2 = z3 = zero(T))
+    L = pmlof(B)                                       # (PML: memory xa1, ya2, za1..3)
+    if flags[4] && L !== nothing
+        x1 = stretch_x3(L, i, j, k, i + ox, j + oy, layers3(F), Val(:xa1), Val(:xay), Val(:xaz), 1, pml_xgamma3(L, i + ox, j + oy, k), x1, dt)
+    end
+    if flags[5] && L !== nothing
+        y2 = stretch_y3(L, i, j, k, i + ox, j + oy, layers3(F), Val(:ya2), Val(:yax), Val(:yaz), 2, pml_ygamma3(L, i + ox, j + oy, k), y2, dt)
+    end
+    if flags[6] && L !== nothing
+        γ, g = pml_zgamma3(L, i + ox, j + oy, k), (L, i, j, k, i + ox, j + oy, layers3(F))
+        z1 = stretch_z3(g..., Val(:za1), Val(:zax), Val(:zay), 1, γ, z1, dt)
+        z2 = stretch_z3(g..., Val(:za2), Val(:zax), Val(:zay), 2, γ, z2, dt)
+        z3 = stretch_z3(g..., Val(:za3), Val(:zax), Val(:zay), 3, γ, z3, dt)
     end
     I = CartesianIndex(i, j, k)
     iJ = 1 / J[I]
@@ -437,7 +473,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     tws = filter(s -> s isa TeleseismicWave, srcs)
     length(tws) <= 1 || error("curvilinear grids: one TeleseismicWave at a time")
     ac = wave === :acoustic                                     # acoustic: v (V1, V2, V3), pressure P
-    ac && (!isempty(tws) || absorber in (:pml, :mpml)) && error("curvilinear grids, wave = :acoustic: no TeleseismicWave or PML (yet)")
+    ac && !isempty(tws) && error("curvilinear grids, wave = :acoustic: no TeleseismicWave (yet)")
     allsrcs, srcs = srcs, filter(s -> !(s isa TeleseismicWave), srcs)  # (point sources)
     wall = time()
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
@@ -577,7 +613,13 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     blocks = Tuple(map(enumerate(hostblocks)) do (bi, H)
         zs(n...) = KernelAbstractions.zeros(backend, FT, n...)
         nzp = bi == 1 ? na : 0
-        player = pml ? (; pml=(; gx=dev(fill(ident, nx)), gy=dev(fill(ident, ny)), gz=dev(fill(ident, H.nz)), np=na, nxg=nx, nyg=ny,
+        player = pml && ac ? (; pml=(; gx=dev(fill(ident, nx)), gy=dev(fill(ident, ny)), gz=dev(fill(ident, H.nz)), np=na, nxg=nx, nyg=ny,
+                                             xv1=zs(2na, nly, H.nz), xa1=zs(2na, nly, H.nz), yv2=zs(nlx, 2na, H.nz), ya2=zs(nlx, 2na, H.nz),
+                                             zv1=zs(nlx, nly, nzp), zv2=zs(nlx, nly, nzp), zv3=zs(nlx, nly, nzp), za1=zs(nlx, nly, nzp),
+                                             za2=zs(nlx, nly, nzp), za3=zs(nlx, nly, nzp),
+                                             (mp ? (; xvy=zs(nlx, 2na, H.nz, 3), xvz=zs(nlx, nly, nzp, 3), yvx=zs(2na, nly, H.nz, 3), yvz=zs(nlx, nly, nzp, 3), zvx=zs(2na, nly, H.nz, 3), zvy=zs(nlx, 2na, H.nz, 3),
+                                                    xay=zs(nlx, 2na, H.nz, 3), xaz=zs(nlx, nly, nzp, 3), yax=zs(2na, nly, H.nz, 3), yaz=zs(nlx, nly, nzp, 3), zax=zs(2na, nly, H.nz, 3), zay=zs(nlx, 2na, H.nz, 3), mpml=FT(mpml_ratio), mdt=zs(1)) : (;))...)) :
+                 pml ? (; pml=(; gx=dev(fill(ident, nx)), gy=dev(fill(ident, ny)), gz=dev(fill(ident, H.nz)), np=na, nxg=nx, nyg=ny,
                                  xv1=zs(2na, nly, H.nz), xv2=zs(2na, nly, H.nz), xv3=zs(2na, nly, H.nz), xa1=zs(2na, nly, H.nz),
                                  xa2=zs(2na, nly, H.nz), xa3=zs(2na, nly, H.nz), yv1=zs(nlx, 2na, H.nz), yv2=zs(nlx, 2na, H.nz),
                                  yv3=zs(nlx, 2na, H.nz), ya1=zs(nlx, 2na, H.nz), ya2=zs(nlx, 2na, H.nz), ya3=zs(nlx, 2na, H.nz),
@@ -594,7 +636,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         sponge = absorber === :cerjan ? (; gs=loc([cerjan_factor(i + ow, nx, na) * cerjan_factor(j + owy, ny, na) * cerjan_factor(r0 + k, typemax(Int), na)
                                                    for i in 1:nwx, j in 1:nwy, k in 1:H.nz])) : (;)
         ac && return merge((; V1=z(), V2=z(), V3=z(), P=z(), J=loc(H.J), Jx=loc(H.Jx), Jy=loc(H.Jy), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam),
-                            a1=loc(H.a1), a2=loc(H.a2), a3=loc(H.a3), hξ=FT(hξ), hψ=FT(hψ), hη=FT(H.hη), ox, oy, nxg=nx, nyg=ny, fluid=H.fluid), sponge)
+                            a1=loc(H.a1), a2=loc(H.a2), a3=loc(H.a3), hξ=FT(hξ), hψ=FT(hψ), hη=FT(H.hη), ox, oy, nxg=nx, nyg=ny, fluid=H.fluid), sponge, player)
         merge((; V1=z(), V2=z(), V3=z(), S11=z(), S22=z(), S33=z(), S23=z(), S13=z(), S12=z(), G1=z(), G2=z(), G3=z(), J=loc(H.J),
                Jx=loc(H.Jx), Jy=loc(H.Jy), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam), mu=loc(aniso ? H.mu55 : H.mu),
                tp=attenuation ? loc(H.taup) : nothing, ts=attenuation ? loc(H.taus) : nothing, a1=loc(H.a1), a2=loc(H.a2),

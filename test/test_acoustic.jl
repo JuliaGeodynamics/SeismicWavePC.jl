@@ -60,7 +60,7 @@ end
         mesh = curvilinear_mesh(range(-5, 5, length=41), [x -> 0.3exp(-x^2)]; dz=0.25, bottom=-5)
         o = ones(size(mesh.z.val))
         cv = addfield(mesh, (; rho=1000 .* o, vp=1.5 .* o))
-        @test_throws "PML" simulate(cv; kw..., sources=src, absorber=:pml)
+        @test_throws "PML" simulate(cv; kw..., sources=src, absorber=:pml, sbp=:staggered)
     end
 
     # acoustic = elastic with vs = 0, to rounding: pressure = -σxx, volumetric strain = εxx + εzz
@@ -98,7 +98,7 @@ end
     end
 
     @testset "collocated SBP 2D = elastic fluid" begin
-        for absorber in (:impedance, :cerjan)
+        for absorber in (:impedance, :cerjan, :pml, :mpml)
             a, e = cv_pair(:collocated; absorber)
             late = compare(a, e)
             println("collocated SBP 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
@@ -154,19 +154,19 @@ end
 
     # 3D, curvilinear: the metric terms in y and the interface terms (a hill, a curved interface), against the elastic fluid
     @testset "curvilinear 3D = elastic fluid" begin
-        for sbp in (:collocated, :staggered)
+        for (sbp, absorber) in ((:collocated, :impedance), (:collocated, :pml), (:staggered, :impedance))
             m = curvilinear_mesh(range(-3, 3, length=31), range(-3, 3, length=31), [(x, y) -> 0.4exp(-x^2 - y^2), (x, y) -> -1.5 + 0.2sin(x)];
-                                 dz=0.2, bottom=-4, sbp)
+                                 dz=0.2, bottom=-5, sbp)
             low = m.z.val .< -1.5 .+ 0.2 .* sin.(m.x.val)
             m = addfield(m, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5), vs=zero(m.z.val)))
             st = [Station("a", 1.0, 0.5, -0.5), Station("b", -1.0, 0.3, -2.0), Station("s", 0.3, -0.4, 0.0; surface=true)]
             kw = (; grid=:curvilinear, sbp, sources=ExplosionSource(0.2, 0.1, -1.0; M0=1e15, trise=0.5), stations=st, T=Float64,
-                  verbose=false, check_resolution=false)
+                  absorber, na=6, verbose=false, check_resolution=false)
             a = simulate(m; kw..., wave=:acoustic, tmax=1.5)
             e = simulate(m; kw..., dt=a.t[2] - a.t[1], nt=length(a.t))
             @test isapprox(a.v, e.v; rtol=1e-8)
             @test isapprox(a.stress[:, 1, :], -e.stress[:, 1, :]; rtol=1e-8)
-            println("$sbp SBP 3D: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v))
+            println("$sbp SBP 3D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v))
         end
     end
 end
