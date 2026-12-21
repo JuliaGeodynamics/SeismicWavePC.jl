@@ -235,7 +235,9 @@ end
             @test e < 1e-9
         end
         mt3 = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-16, sbp)
-        e = tele(sbp, mt3, TeleseismicWave(:sv; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -9.0), backazimuth=240.0, t0=1.0, trise=3.0), tst3; tmax=4.0)
+        # (the wave reaches the surface at about 3.3 s, its peak at 4.7 s: the window holds it, the Sp conversion at the interface
+        # and the free-surface reflection)
+        e = tele(sbp, mt3, TeleseismicWave(:sv; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -9.0), backazimuth=240.0, t0=0.2, trise=1.5), tst3; tmax=5.5)
         println("TeleseismicWave $sbp 3D sv: Cij - TTI ", e)
         @test e < 1e-9
     end
