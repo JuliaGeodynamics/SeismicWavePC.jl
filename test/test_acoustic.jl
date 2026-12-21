@@ -56,7 +56,7 @@ end
         f = fluid(m)
         src = ExplosionSource(0.0, 0.0, -1.0; M0=1e12)
         @test_throws "interpolation" simulate(f; kw..., sources=src, interpolation=:sinc)
-        @test_throws "Born" born(f, f; kw..., sources=src)
+        @test_throws "δm may have the fields rho and vp" born(f, f; kw..., sources=src)
         @test_throws "derivatives" simulate(f; kw..., sources=src, derivatives=true)
     end
 
@@ -233,6 +233,33 @@ end
         err = halfspace_error(r)
         println("collocated SBP 3D half-space: relative L2 error of the pressure ", err)
         @test err < 0.06                                    # (measured: 0.045; 0.011 with 81 nodes and dz = 0.075)
+    end
+
+    # Born modelling (δm: rho, vp) = the central difference of `simulate` (the tolerance of the elastic tests), per solver
+    @testset "Born modelling" begin
+        bump(m, c, s) = (X = m.x.val; Z = m.z.val; @. exp(-((X - c[1])^2 + (Z - c[2])^2) / s) * (m.fields.vp > 0))
+        shifted(m, δ, h) = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, map((a, b) -> a .+ h .* b, (; rho=m.fields.rho, vp=m.fields.vp), δ)))
+        mc = fluid(test_model(:psv; step=true))
+        cases = ((:cartesian, mc, (; rho=200 .* bump(mc, (0.3, -1.0), 0.16), vp=0.3 .* bump(mc, (-0.5, -1.6), 0.25)),
+                  (; sources=ExplosionSource(-0.3, 0.0, -1.0; M0=1e12, trise=0.3), stations=test_stations(:psv), dt=DT, nt=400)),
+                 map((:collocated, :staggered)) do sbp
+                     m = cv_fluid(sbp)
+                     (sbp, m, (; rho=50 .* bump(m, (0.5, -2), 4), vp=0.1 .* bump(m, (-2, -4), 3)),
+                      (; grid=:curvilinear, sbp, sources=ExplosionSource(1.0, 0.0, -3.0; M0=1e15, trise=0.8), stations=curvilinear_test_stations(2),
+                       tmax=3.0))
+                 end...)
+        for (name, m, δ, kw0) in cases
+            r0 = simulate(m; kw0..., wave=:acoustic, T=Float64, verbose=false)
+            kw = (; Base.structdiff(kw0, NamedTuple{(:tmax,)})..., wave=:acoustic, T=Float64, dt=r0.t[2] - r0.t[1], nt=length(r0.t))
+            b0, δd = born(m, CartData(m.x.val, m.y.val, m.z.val, δ); kw...)
+            @test b0.v == r0.v && δd.tensor_components == (:p,)
+            ε = 1e-3
+            P, M = simulate(shifted(m, δ, ε); kw..., verbose=false), simulate(shifted(m, δ, -ε); kw..., verbose=false)
+            ev = maximum(abs, δd.v .- (P.v .- M.v) ./ 2ε) / maximum(abs, δd.v)
+            ep = maximum(abs, δd.stress .- (P.stress .- M.stress) ./ 2ε) / maximum(abs, δd.stress)
+            println("Born ($name): relative error against the central difference, v ", ev, ", pressure ", ep)
+            @test ev < 1e-6 && ep < 1e-6
+        end
     end
 
     # 3D, curvilinear: the metric terms in y and the interface terms (a hill, a curved interface), against the elastic fluid

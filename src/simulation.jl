@@ -104,10 +104,11 @@ Keyword arguments
 - `wave = :psv`: `:psv` or `:sh`, for 2D models; or `:acoustic` (2D and 3D, all grids): a purely acoustic medium (fluid,
   faster than the elastic solvers), pressure and velocity only. The model needs `rho` and `vp` (`vs`, `Qs`, `gamma` are
   ignored; finite `Qp` and anisotropy are errors). Sources: `ExplosionSource` (or an isotropic `MomentTensorSource`: a
-  positive moment gives positive pressure) and `ForceSource`; the pressure [Pa, positive in compression] is
-  `result.stress[:, 1, :]` (`tensor_components = (:p,)`), the volumetric strain `result.strain[:, 1, :]`. Not (yet) with
-  attenuation, plane or teleseismic waves, misfit gradients, Born modelling, `derivatives`, netCDF `snapshots`,
-  checkpoints, a `DistributedModel`, `periodic`, `interpolation = :sinc`, and on curvilinear grids `absorber = :pml`/`:mpml`.
+  positive moment gives positive pressure), `ForceSource`, `TeleseismicWave(:p)` and `PlaneWave(:p)` (staggered grid);
+  the pressure [Pa, positive in compression] is `result.stress[:, 1, :]` (`tensor_components = (:p,)`), the volumetric
+  strain `result.strain[:, 1, :]`. Also with a `DistributedModel`, [`born`](@ref) (δm: `rho`, `vp`) and
+  [`reciprocal_green`](@ref). Not (yet) with attenuation, misfit gradients, `derivatives`, netCDF `snapshots`,
+  checkpoints, `periodic` and `interpolation = :sinc`.
 - `grid = :auto`: a deformed 2D model (a terrain-following mesh, see [`curvilinear_mesh`](@ref)) runs on a curvilinear grid
   ([`SeismicWavePC.simulate_curvilinear`](@ref): SBP finite differences, the free surface at the true topography),
   any other on the staggered grid; `:curvilinear` or `:staggered` to choose. On curvilinear grids `sbp = :collocated`
@@ -197,7 +198,9 @@ function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
     no(what) = error("wave = :acoustic: $what")
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
     derivatives && no("no derivatives (yet)")
-    get(kwargs, :driver, nothing) === nothing || no("no misfit gradients or Born modelling (yet)")
+    d = get(kwargs, :driver, nothing)
+    d === nothing || d isa BornDriver || no("no misfit gradients (yet)")
+    d isa BornDriver && !(keys(d.δm.fields) ⊆ (:rho, :vp, :z, :Z)) && no("born: δm may have the fields rho and vp, got $(keys(d.δm.fields))")
     for k in (:checkpoint, :snapshots)
         get(kwargs, k, nothing) === nothing || no("no `$k` (yet)")
     end

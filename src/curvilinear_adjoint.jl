@@ -712,6 +712,7 @@ function born_curvilinear(d::BornDriver, c)
             δ[Symbol(:a, m)] = @. d[1] * δvp + d[2] * δvs + d[3] * δε + d[4] * δγ
         end
         for (k, δk) in δ
+            haskey(B, k) || continue                    # (acoustic: no mu)
             A = getfield(B, k)
             copyto!(A, Tan.(value.(Array(A)), F0.(loc(δk))))
         end
