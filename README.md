@@ -55,7 +55,7 @@ gradients for full-waveform inversion. It started as a Julia port of [OpenSWPC](
   bottom; a curved bottom or topography within `na` nodes of the sides costs it its advantage; unstable cases stop with an
   error; no misfit gradients).
 - **Acoustic waves (`wave = :acoustic`):** pressure and velocity only, on the staggered grid and both curvilinear solvers,
-  2D and 3D: 1.3–14× faster per step than the elastic solvers and half the device memory or less in 3D (see Performance),
+  2D and 3D: 1.1–14× faster per step than the elastic solvers, with 40–60 % of their device memory in 3D (see Performance),
   with explosions, forces, teleseismic and plane P waves, PML, MPI, GPUs, Born modelling, reciprocal Green's functions and
   misfit gradients (also with teleseismic waves).
 - **Fast everywhere:** Julia threads (faster than OpenSWPC), GPUs from NVIDIA, AMD and Apple, and MPI for several GPUs or nodes.
