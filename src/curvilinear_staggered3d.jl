@@ -753,6 +753,7 @@ function ssac3_stress_on!(backend, F, G, dtT, nd, R)
     ssbp_launch!(backend, ssbp3_grad!, (F,), nd, R, false)
     ssbp_launch!(backend, ssac3_pressure!, (F, G.Gp, dtT), nd, R, true)
 end
+ssac3_stress_on!(backend, F, G, ::Nothing, dtT, nd, R) = ssac3_stress_on!(backend, F, G, dtT, nd, R)  # (TF/SF: as `ssbp3_stress_on!`)
 
 # The updates on a set of fields `F` (the solution, or the scratch fields of a teleseismic wave) with the coefficients `G` of
 # `ssbp3_operators`, on the whole grid (`R = nothing`) or on node ranges `R = ((lo, ndr), …)` (`ssbp_launch!`).

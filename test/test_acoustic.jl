@@ -138,17 +138,17 @@ end
         tab = SW.teleseismic_tables_cv(w, Val(:ac), SW.rotation(Val(:ac), (1.0, 0.0), (0.0, 1.0)), p, Lf, [0.0], (:Vx, :Vz), -5.0, 14.0, 1e-3,
                                        :kupper, Float64)
         exact(A, x, t) = (f = (t - tshift - p * 1e3x + 5.0) / 1e-3; j = floor(Int, f); a = f - j; (1 - a) * A[j+1, 1] + a * A[j+2, 1])
-        for sbp in (:collocated,)
+        # (the absorbers and tolerances of the elastic tests: vx, vz at "in" / the peak, outside / peak. At the free surface of a
+        # fluid vx of a plane wave is zero: the pressure and its horizontal gradient vanish there)
+        for (sbp, absorber, tol) in ((:collocated, :pml, (0.005, 0.005, 1e-3)), (:staggered, :cerjan, (0.013, 0.004, 6e-4)))
             mesh = curvilinear_mesh(range(-20, 20, length=201), [x -> 0.0, x -> -3.0]; dz=0.2, bottom=-25, sbp)
-            low = mesh.z.val .< -3.0
+            low = mesh.z.val .< -3.0 - 1e-9
             m = addfield(mesh, (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0)))
-            r = simulate(m; wave=:acoustic, grid=:curvilinear, sbp, tmax=9.0, sources=w, stations=sts, T=Float64, absorber=:pml, verbose=false)
+            r = simulate(m; wave=:acoustic, grid=:curvilinear, sbp, tmax=9.0, sources=w, stations=sts, T=Float64, absorber, verbose=false)
             ex = hcat([exact(tab.Vx, 2.0, t) for t in r.t], [-exact(tab.Vz, 2.0, t) for t in r.t])       # (z up)
-            err = maximum(c -> maximum(abs, r.v[:, c, 1] .- ex[:, c]), 1:2) / maximum(abs, ex)
-            leak = maximum(abs, r.v[:, :, 2]) / maximum(abs, r.v[:, :, 1])
-            println("teleseismic ($sbp SBP 2D): error in the box ", err, ", outside ", leak)
-            @test err < 0.005                               # (the tolerance of the elastic test)
-            @test leak < 1e-3
+            err = (ntuple(c -> maximum(abs, r.v[:, c, 1] .- ex[:, c]) / maximum(abs, ex), 2)..., maximum(abs, r.v[:, :, 2]) / maximum(abs, r.v[:, :, 1]))
+            println("teleseismic ($sbp SBP 2D): errors of vx, vz in the box, outside ", err)
+            @test all(err .< tol)
         end
         # 3D: P from the backazimuth 240°, all components in the box against the incoming field, outside only leakage
         w3 = TeleseismicWave(:p; angle=20.0, box=(-5.0, 5.0, -5.0, 5.0, -9.0), backazimuth=240.0, t0=1.0, trise=3.0)
@@ -158,18 +158,17 @@ end
         tab3 = SW.teleseismic_tables_cv(w3, Val(:ac), SW.rotation(Val(:ac), e3, (-e3[2], e3[1])), p, Lf, [0.0], (:Vx, :Vy, :Vz), -5.0, 25.0, 1e-3,
                                         :kupper, Float64)
         ex3(A, t) = (f = (t - tshift3 - pv[1] * 2000.0 - pv[2] * 1500.0 + 5.0) / 1e-3; j = floor(Int, f); a = f - j; (1 - a) * A[j+1, 1] + a * A[j+2, 1])
-        for sbp in (:collocated,)
+        # (the tolerances of the elastic tests: vx, vy, vz at "in" / the peak, outside / peak)
+        for (sbp, tol) in ((:collocated, (2e-3, 2e-3, 2e-3, 1e-3)), (:staggered, (0.008, 0.006, 0.009, 3.5e-3)))
             mesh = curvilinear_mesh(range(-10, 10, length=41), range(-10, 10, length=41), [(x, y) -> 0.0, (x, y) -> -3.0]; dz=0.5, bottom=-16, sbp)
             low = mesh.z.val .< -3.0 - 1e-9
             m = addfield(mesh, (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0)))
             r = simulate(m; wave=:acoustic, grid=:curvilinear, sbp, tmax=10.0, sources=w3, T=Float64, verbose=false, check_resolution=false,
                          stations=[Station("in", 2.0, 1.5, 0.0; surface=true), Station("out", 7.5, -2.0, 0.0; surface=true)])
             ex = hcat([ex3(tab3.Vx, t) for t in r.t], [ex3(tab3.Vy, t) for t in r.t], [-ex3(tab3.Vz, t) for t in r.t])
-            err = maximum(c -> maximum(abs, r.v[:, c, 1] .- ex[:, c]), 1:3) / maximum(abs, ex)
-            leak = maximum(abs, r.v[:, :, 2]) / maximum(abs, r.v[:, :, 1])
-            println("teleseismic ($sbp SBP 3D): error in the box ", err, ", outside ", leak)
-            @test err < 2e-3                                # (the tolerance of the elastic test)
-            @test leak < 1e-3
+            err = (ntuple(c -> maximum(abs, r.v[:, c, 1] .- ex[:, c]) / maximum(abs, ex), 3)..., maximum(abs, r.v[:, :, 2]) / maximum(abs, r.v[:, :, 1]))
+            println("teleseismic ($sbp SBP 3D): errors of vx, vy, vz in the box, outside ", err)
+            @test all(err .< tol)
         end
     end
 

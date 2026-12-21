@@ -741,8 +741,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     me = par === nothing ? 0 : par.me
     verbose = verbose && me == 0
     kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump, par, δm, tilted)
-    wave === :acoustic && (!isempty(tws) || snapshots !== nothing) &&
-        error("sbp = :staggered, wave = :acoustic: no TeleseismicWave or snapshot planes (yet)")
+    wave === :acoustic && snapshots !== nothing && error("sbp = :staggered, wave = :acoustic: no snapshot planes (yet)")
     O = dims == 3 ? ssbp3_operators(model; kw..., acoustic=wave === :acoustic) : wave === :sh ? ssbp_sh_operators(model; kw...) :
         wave === :acoustic ? ssbp_acoustic_operators(model; kw...) : ssbp_operators(model; kw...)
     (; N, gax, Zm, F, vel, str, momentum!, stress!, off, gsz, ownr) = O
@@ -1274,6 +1273,7 @@ function ssac_momentum_on!(backend, F, G, dtT, damp, nd, R=nothing)
 end
 "Acoustic: P -= dt K 𝔅ₙ v."
 ssac_stress_on!(backend, F, G, dtT, nd, R=nothing) = ssbp_launch!(backend, ssac_pressure!, (F, G.Gp, dtT), nd, R, true)
+ssac_stress_on!(backend, F, G, ::Nothing, dtT, nd, R) = ssac_stress_on!(backend, F, G, dtT, nd, R)    # (TF/SF: as `ssbp_stress_on!`)
 
 "The absorbers of the staggered SBP solvers."
 ss_absorber_check(absorber) = absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||
