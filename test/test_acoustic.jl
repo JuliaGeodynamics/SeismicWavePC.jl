@@ -316,14 +316,14 @@ end
 
     moved(m, δ, h) = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, NamedTuple{keys(δ)}(map(k -> m.fields[k] .+ h .* δ[k], keys(δ)))))
     @testset "misfit gradient (curvilinear)" begin
-        for sbp in (:collocated,)
+        for (sbp, absorbers) in ((:collocated, (:impedance, :pml)), (:staggered, (:impedance, :cerjan)))   # (staggered: no PML adjoint)
             m = cv_fluid(sbp)
             X, Z = m.x.val, m.z.val
             bump(c, w) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / w)
             src = ExplosionSource(1.0, 0.0, -3.0; M0=1e15, trise=0.8)
             st = curvilinear_test_stations(2)
             r0 = simulate(m; wave=:acoustic, grid=:curvilinear, sbp, sources=src, tmax=0.05, T=Float64, verbose=false)
-            for absorber in (:impedance, :pml)
+            for absorber in absorbers
                 kw = (; wave=:acoustic, grid=:curvilinear, sbp, sources=src, dt=r0.t[2] - r0.t[1], tmax=3.0, T=Float64, absorber)
                 obs = simulate(slower(m); kw..., stations=st, verbose=false)
                 misfit(mm; s=src) = (r = simulate(mm; kw..., sources=s, stations=st, verbose=false); sum(abs2, r.v .- obs.v) / 2)

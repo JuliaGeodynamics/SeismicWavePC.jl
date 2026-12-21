@@ -648,7 +648,8 @@ function ssbp3_operators(model::Union{CartData,DistributedModel}; absorber=:impe
     iMx, iMy, iMz = 1 ./ (mat(1, tvx) .* WVx), 1 ./ (mat(1, tvy) .* WVy), 1 ./ (mat(1, tvz) .* WVz)
     # (acoustic, `wave = :acoustic`: the model has vs = 0; the coefficients of the pressure and the velocities only)
     acoustic && return ssbp3_acoustic((; nx, ny, nz, gxg, gyg, gx, gy, Zm, Zw, rows, ts, part, mat, dims, Jc, Bxc, Byc, Cc, xξc, yψc,
-                                         ax, ay, az, iMx, iMy, iMz, WVx, WVy, WVz, nodemed, dev, loc, absorber), backend, FT)
+                                         ax, ay, az, iMx, iMy, iMz, WVx, WVy, WVz, nodemed, dev, loc, absorber, DN, UP, dual, sz, below,
+                                         nodes, moduli, rng), backend, FT)
     wxc, wzc, s13c, mu55c, mu66c, tpc, tsc = mat(4, tc), mat(5, tc), mat(6, tc), mat(7, tc), mat(8, tc), mat(9, tc), mat(10, tc)
     Grec = (; lam=loc(wzc .^ 2 .- 2mu55c), mu=loc(mu55c))
     Axc, Ayc, Axv, Ayv = 1 ./ xξc, 1 ./ yψc, 1 ./ xξv, 1 ./ yψv
@@ -741,7 +742,8 @@ function ssbp3_acoustic(S, backend, ::Type{FT}) where {FT}
                   iW=(1 ./ Jc,), grec=(loc(K),), greck=(tc,), rec_strain=ss_strain_ac, vnames=(:x, :y, :z), snames=(:p,), ksponge=nothing,
                   nx, ny, nz, gx=S.gx, gy=S.gy, Zm=S.Zm, Zw=S.Zw, rows=S.rows, attenuation=false, tti=false, ts=S.ts, F, G, nd, vel, str,
                   ckfields=(:Vx, :Vy, :Vz, :P), momentum!, stress!, ranges, pmlmem=(s=(:exx, :eyy, :ezz), m=(:vxx, :vyy, :vzz)), iMx, iMy, iMz, Jc, divrot=nothing, nodemed=S.nodemed, dev=S.dev, loc, z,
-                  host=(; absorber=S.absorber, Jc, WVx=S.WVx, WVy=S.WVy, WVz=S.WVz, part)), ss_layout(part))
+                  host=(; S.absorber, S.DN, S.UP, S.mat, S.dual, Jc, S.WVx, S.WVy, S.WVz, S.sz, rows=S.rows, S.below, S.nodes, S.moduli, part,
+                        gx=S.gx, gy=S.gy, Zm=S.Zm, S.rng, dims)), ss_layout(part))
 end
 "Acoustic: v += dt M⁻¹ 𝔅ₙᵀ W P (`damp`: with the impedance terms)."
 function ssac3_momentum_on!(backend, F, G, dtT, damp, nd, R)

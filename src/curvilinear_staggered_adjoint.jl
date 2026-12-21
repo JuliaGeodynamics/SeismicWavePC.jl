@@ -588,6 +588,32 @@ function ss_adjoint_ops(O, backend, ::Val{3})
     return (; g, cst!, grad!, strains!, momentum_on! = ssbp3_momentum_on!, afull, rn=(:R11, :R22, :R33, :R23, :R13, :R12), coefficients=ssbp3_coefficients_adjoint)
 end
 
+# Acoustic (wave = :acoustic): the stress P, σ += dt K 𝔅̃ v with 𝔅̃ v = -(exx + ezz) (3D: -(exx + eyy + ezz)) and r(P) =
+# -𝔅̃ᵀ W P = 𝔅ₙᵀ W P (`ssac_momentum_on!`); the stored coefficient is K = wz² of the cells.
+"Acoustic: the strain 𝔅̃ v of the cell (i, k) or (i, j, k) (3D: after `ssbp3_grad!`) into `E`."
+@inline Base.@propagate_inbounds ssac_strains!(E, F, G, i, k) = (E[1][i, k] = -sum(ss_normal_strain(F, G, i, k)); nothing)
+@inline Base.@propagate_inbounds ssac_strains!(E, F, G, i, j, k) = (E[1][i, j, k] = -sum(ss3_normal_strain(F, G, i, j, k)); nothing)
+"Acoustic: Y = K E1 (no attenuation) in a cell."
+@inline Base.@propagate_inbounds ssac_const!(Y, E1, G, I::Vararg{Int,N}) where {N} = (Y[1][I...] = G.K[I...] * E1[1][I...]; nothing)
+"Acoustic: g += dt ∂/∂K ⟨H, K E⟩ in a cell."
+@inline Base.@propagate_inbounds ssac_grad!(g, H, E, G, dt, I::Vararg{Int,N}) where {N} = (g.K[I...] += dt * H[1][I...] * E[1][I...]; nothing)
+
+"The parts of the adjoint that depend on the solver: acoustic, 2D (`Val(:ac)`) and 3D (`Val(:ac3)`), the stress P."
+function ss_adjoint_ops(O, backend, v::Union{Val{:ac},Val{:ac3}})
+    (; G, nd, F) = O
+    g = (; K=fill!(similar(F.P), 0))
+    cst!(Y, E1, E2) = ssbp_launch!(backend, ssac_const!, (Y, E1, G.Gp), nd, nothing, true)
+    grad!(H, H2, E, dt) = ssbp_launch!(backend, ssac_grad!, (g, H, E, G.Gp, dt), nd, nothing, true)
+    strains! = v isa Val{:ac3} ?
+        ((E, Fv) -> (ssbp_launch!(backend, ssbp3_grad!, (Fv,), nd, nothing, false);
+                     ssbp_launch!(backend, ssac_strains!, (E, Fv, G.Gp), nd, nothing, true))) :
+        ((E, Fv) -> ssbp_launch!(backend, ssac_strains!, (E, Fv, G.Gp), nd, nothing, true))
+    afull = v isa Val{:ac3} ? (G.Gm.ax, G.Gm.ay, G.Gm.az) :
+            (O.loc(ss_edge_full(G.Gm.ax, size(F.Vx))), O.loc(ss_edge_full(G.Gm.az, size(F.Vz))))
+    return (; g, cst!, grad!, strains!, momentum_on! = v isa Val{:ac3} ? ssac3_momentum_on! : ssac_momentum_on!, afull, rn=(),
+            coefficients=ssac_coefficients_adjoint)
+end
+
 """
 Misfit gradients with the staggered SBP solvers (`misfit_gradient`): the forward simulation with checkpoints, the adjoint
 backwards (see above), the gradient with respect to the model fields and the sources.
@@ -602,7 +628,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     (; backend, nt, vel, str, F, record_every, dtT, vc, nst) = P
     FT = eltype(vel[1])
     nV, nS = length(vel), length(str)
-    A = ss_adjoint_ops(O, backend, O.N == 3 ? Val(3) : haskey(F, :Vy) ? Val(:sh) : Val(:psv))
+    A = ss_adjoint_ops(O, backend, haskey(F, :P) ? (O.N == 3 ? Val(:ac3) : Val(:ac)) : O.N == 3 ? Val(3) : haskey(F, :Vy) ? Val(:sh) : Val(:psv))
     z(X) = (B = similar(X); fill!(B, 0); B)
     # 1. forward, with checkpoints (host) every K steps; the misfit and its residual. K balances the memory of the
     # checkpoints (host: nt/K states) and of the steps of a segment (device: per step v and r(σ), 2 velocity sets)
@@ -679,7 +705,7 @@ function drive_ssbp(d::CurvilinearGradient, model; kw...)
     tF = ss_union_table(unitF((0.0, 0.0, 0.0)), [unitF(shift(forces, a, s)) for a in axs for s in (1, -1)])
     tM = ss_union_table(unitM((0.0, 0.0, 0.0)), [unitM(shift(moments, a, s)) for a in axs for s in (1, -1)])
     cF = [forces[tF.n[m]].F[O.fcol[tF.q[m]]] for m in eachindex(tF.n)]
-    cM = [moments[tM.n[m]].M0 * moments[tM.n[m]].M[O.mcol[tM.q[m]]] for m in eachindex(tM.n)]
+    cM = [moments[tM.n[m]].M0 * ss_mcomp(moments[tM.n[m]].M, O.mcol[tM.q[m]]) for m in eachindex(tM.n)]
     nF, nM = length(forces), length(moments)
     gmF, gmM = zeros(nF, nt), zeros(nM, nt)
     collect_gm(gm) = (outs, steps, _) -> (gm[:, steps] .+= view(outs[1], :, 1:length(steps)))
@@ -932,7 +958,7 @@ function ss_model_gradient(O, gn, model, density_unit, L)
          azimuth=O.N == 3 ? gn[10] .* u[10] : nothing, Qp=gn[4], Qs=gn[5])
     aniso = has_anisotropy(model)
     tilt = haskey(model.fields, :tilt) ? (O.N == 3 ? (:tilt, :azimuth) : (:tilt,)) : ()       # (3D: also the azimuth, as the collocated solver)
-    names = (:rho, :vp, :vs, (aniso ? (:epsilon, :delta, :gamma) : ())..., tilt..., :Qp, :Qs)
+    names = haskey(O.F, :P) ? (:rho, :vp) : (:rho, :vp, :vs, (aniso ? (:epsilon, :delta, :gamma) : ())..., tilt..., :Qp, :Qs)   # (acoustic: ρ, vp)
     fields = NamedTuple{names}(map(k -> shape(getfield(f, k)), names))
     if L !== nothing
         nodes = zeros(size(O.Zm))
@@ -1044,6 +1070,22 @@ function ssbp_coefficients_adjoint(O, g)
     end
     foreach(q -> cellT!(q, gc[q]), keys(gc))
     return ss_nodes_adjoint(gD, gU, nodes, moduli, rows, below)
+end
+
+"""
+The transpose of the coefficients of the acoustic operators (2D and 3D): from the gradient `g` with respect to K = wz² of the
+cells, 1/M and the impedance to that with respect to the node fields, as the P-SV and 3D methods with zero shear terms.
+"""
+function ssac_coefficients_adjoint(O, g)
+    Z = zero(g.K)
+    if O.N == 3
+        e(t) = zeros(O.host.dims(t))
+        return ssbp3_coefficients_adjoint(O, (; wx=Z, wz=2 .* O.host.mat(5, (true, true, true)) .* g.K, s13=Z, mu66=Z, tp=nothing,
+                                              ts=nothing, mux=e((true, false, false)), muy=e((false, true, false)), muz=e((false, false, true)),
+                                              tsx=nothing, iM=g.iM, a=g.a))
+    end
+    return ssbp_coefficients_adjoint(O, (; wx=Z, wz=2 .* O.host.S2.cellv(5) .* g.K, s13=Z, tp=nothing, ts=nothing, muv=zeros(O.nx, O.nz),
+                                         tsv=nothing, iM=g.iM, a=g.a))
 end
 
 """
@@ -1336,7 +1378,10 @@ function ss_source_gradients(P, O, AF, AM, gmF, gmM, tF, tM, cF, cM, unitF, unit
     mts = map(enumerate(moments)) do (l, src)
         dP = zeros(6)
         for m in eachindex(tM.n)
-            tM.n[m] == l && (dP[O.mcol[tM.q[m]]] -= AM[m] * tM.a[m])
+            c = O.mcol[tM.q[m]]                       # (acoustic: the diagonal, the pressure -Σ M_c / n, `ss_mcomp`)
+            for j in c
+                tM.n[m] == l && (dP[j] -= AM[m] * tM.a[m] * (c isa Int ? 1 : -1 / length(c)))
+            end
         end
         x, y, z = xyz(l, 2)
         t0, trise = stf_timing(gmM[l, :], tm, src, stf)
