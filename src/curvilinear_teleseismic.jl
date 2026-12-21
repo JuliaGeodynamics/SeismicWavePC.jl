@@ -86,7 +86,14 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
     W = (; tab=map(dev, tabs), flip, zs=FT(zs), pxi, pxf, pyi, pyf,
          i1=Int32(i1), i2=Int32(i2), j1=Int32(j1), j2=Int32(j2), kB=Int32(kB), bB=Int32(bB), r0=Tuple(Int32.(r0)), Zn,
          b=dev(band.b), i=dev(band.i), j=dev(band.j), k=dev(band.k))
-    return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift, clock=(; tshift, τ0, dτ))
+    # the band nodes of each block apart, with their count (3D: a launch per block; Metal's compiler fails on the
+    # corrections of several blocks in one kernel)
+    perblock = N == 3 ? Tuple(map(1:nb) do q
+        s = findall(==(q), band.b)
+        (merge(W, (; bB=Int32(q == bB), r0=(W.r0[q],), Zn=(Zn[q],), b=dev(ones(Int32, length(s))), i=dev(band.i[s]), j=dev(band.j[s]),
+                    k=dev(band.k[s]))), length(s))
+    end) : ()
+    return W, length(band.b), (; layers=L, zs, kB, i1, i2, j1, j2, p=pv, tshift, clock=(; tshift, τ0, dτ), perblock)
 end
 
 """
