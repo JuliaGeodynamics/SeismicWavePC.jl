@@ -314,6 +314,48 @@ end
         @test a ≈ b rtol = 1e-10
     end
 
+    moved(m, δ, h) = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, NamedTuple{keys(δ)}(map(k -> m.fields[k] .+ h .* δ[k], keys(δ)))))
+    @testset "misfit gradient (curvilinear)" begin
+        for sbp in (:collocated,)
+            m = cv_fluid(sbp)
+            X, Z = m.x.val, m.z.val
+            bump(c, w) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / w)
+            src = ExplosionSource(1.0, 0.0, -3.0; M0=1e15, trise=0.8)
+            st = curvilinear_test_stations(2)
+            r0 = simulate(m; wave=:acoustic, grid=:curvilinear, sbp, sources=src, tmax=0.05, T=Float64, verbose=false)
+            for absorber in (:impedance, :pml)
+                kw = (; wave=:acoustic, grid=:curvilinear, sbp, sources=src, dt=r0.t[2] - r0.t[1], tmax=3.0, T=Float64, absorber)
+                obs = simulate(slower(m); kw..., stations=st, verbose=false)
+                misfit(mm; s=src) = (r = simulate(mm; kw..., sources=s, stations=st, verbose=false); sum(abs2, r.v .- obs.v) / 2)
+                J, g, sg = misfit_gradient(m, obs; kw...)
+                @test J ≈ misfit(m) && keys(g.fields) == (:rho, :vp)
+                for (f, δ, ε) in ((:vp, 0.1 .* bump((-2, -4), 3), 1e-3), (:rho, 50 .* bump((0.5, -2), 4), 1e-3))
+                    fd = (misfit(moved(m, NamedTuple{(f,)}((δ,)), ε)) - misfit(moved(m, NamedTuple{(f,)}((δ,)), -ε))) / 2ε
+                    println("$sbp gradient ($absorber), $f: adjoint ", sum(g.fields[f] .* δ), ", central difference ", fd)
+                    @test sum(g.fields[f] .* δ) ≈ fd rtol = 1e-6
+                end
+                fdM0 = (misfit(m; s=ExplosionSource(src.x, src.y, src.z; M0=src.M0 * (1 + 1e-4), trise=src.trise)) -
+                        misfit(m; s=ExplosionSource(src.x, src.y, src.z; M0=src.M0 * (1 - 1e-4), trise=src.trise))) / (2e-4 * src.M0)
+                println("$sbp gradient ($absorber), M0: adjoint ", sg[1].M0, ", central difference ", fdM0)
+                @test sg[1].M0 ≈ fdM0 rtol = 1e-5
+                a, b = dot_test(m, (; rho=50 .* bump((0.5, -2), 4), vp=0.1 .* bump((-2, -4), 3)), (; kw..., stations=st))
+                println("$sbp dot test ($absorber): ", a, " ", b)
+                @test a ≈ b rtol = 1e-10
+            end
+            # 3D
+            m3 = curvilinear_mesh(range(-3, 3, length=21), range(-3, 3, length=21), [(x, y) -> 0.3exp(-x^2 - y^2)]; dz=0.3, bottom=-4, sbp)
+            X3, Y3, Z3 = m3.x.val, m3.y.val, m3.z.val
+            m3 = addfield(m3, (; rho=fill(2600.0, size(Z3)), vp=fill(5.5, size(Z3))))
+            δ3 = (; rho=50 .* exp.(-((X3 .- 0.5) .^ 2 .+ Y3 .^ 2 .+ (Z3 .+ 1) .^ 2)), vp=0.1 .* exp.(-(X3 .^ 2 .+ (Y3 .+ 0.5) .^ 2 .+ (Z3 .+ 2) .^ 2)))
+            kw3 = (; wave=:acoustic, grid=:curvilinear, sbp, sources=ExplosionSource(0.2, 0.1, -1.5; M0=1e15, trise=0.5), tmax=1.0, T=Float64,
+                   check_resolution=false, stations=[Station("a", 1.0, 0.5, -0.5), Station("s", -0.5, 0.3, 0.0; surface=true)])
+            r3 = simulate(m3; kw3..., verbose=false)
+            a, b = dot_test(m3, δ3, (; kw3..., dt=r3.t[2] - r3.t[1]))
+            println("$sbp 3D dot test: ", a, " ", b)
+            @test a ≈ b rtol = 1e-10
+        end
+    end
+
     # 3D, curvilinear: the metric terms in y and the interface terms (a hill, a curved interface), against the elastic fluid
     @testset "curvilinear 3D = elastic fluid" begin
         for (sbp, absorber) in ((:collocated, :impedance), (:collocated, :pml), (:staggered, :impedance), (:staggered, :pml))
