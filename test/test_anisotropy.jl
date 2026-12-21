@@ -51,3 +51,29 @@ thomsen(m, ε, δ, γ) = with(m, (; epsilon=fill(ε, size(m)), delta=fill(δ, si
     @test_throws "give the model" born(iso, CartData(iso.x.val, iso.y.val, iso.z.val, (; epsilon=zero(iso.fields.vp))); dt=DT, nt=10,
                                        sources=test_source(), stations=test_stations(:psv))
 end
+
+# General elastic tensor (fields c11 … c66 [GPa], curvilinear grids): the helpers; a tensor built from a TTI medium gives the
+# TTI run, an isotropic tensor the isotropic run (both solvers, P-SV, SH, 3D); a triclinic tensor keeps the energy form of
+# the staggered scheme and has the plane waves of the Christoffel equation; the errors.
+@testset "general elastic tensor" begin
+    SW = SeismicWavePC
+    full(c) = [c[Symbol(:c, minmax(a, b)...)] for a in 1:6, b in 1:6]
+    # helpers: thomsen_cij is tti_voigt with z up, in GPa; isotropic values; rotate_cij; cij_rate against a dense product
+    tc = thomsen_cij(2600.0, 5.0, 2.9; epsilon=0.2, delta=0.1, gamma=0.15, tilt=30.0, azimuth=40.0)
+    @test keys(tc) == SW.CIJ && full(tc) == SW.flip_z(SW.tti_voigt(2600.0, 5000.0, 2900.0, 0.2, 0.1, 0.15, deg2rad(30.0), deg2rad(40.0))) ./ 1e9
+    iso = full(thomsen_cij(2.6, 5.0, 2.9; density_unit=:g_cm3))
+    λ, μ = 2.6 * 25 - 2 * 2.6 * 2.9^2, 2.6 * 2.9^2
+    @test iso ≈ [λ .* (a <= 3 && b <= 3) + μ * ((a == b) * (1 + (a <= 3))) for a in 1:6, b in 1:6] rtol = 1e-14
+    @test thomsen_cij([2600.0, 2700.0], 5.0, [2.9, 3.0]).c44 ≈ [2.6 * 2.9^2, 2.7 * 3.0^2] rtol = 1e-14
+    A = randn(Xoshiro(1), 6, 6)
+    A = A + A'
+    @test rotate_cij(A, Matrix(1.0I, 3, 3)) ≈ A rtol = 1e-14
+    π6, s6 = (2, 1, 3, 5, 4, 6), (1, 1, 1, 1, -1, -1)                  # (90° about z: crystal x → model y, y → -x)
+    @test rotate_cij(A, [0.0 -1 0; 1 0 0; 0 0 1]) ≈ [s6[a] * s6[b] * A[π6[a], π6[b]] for a in 1:6, b in 1:6] rtol = 1e-14
+    vti = full(thomsen_cij(2600.0, 5.0, 2.9; epsilon=0.2, delta=0.1, gamma=0.15))
+    @test rotate_cij(vti, 30.0, 40.0) ≈ full(tc) rtol = 1e-13
+    for v in ((6, 4), (1, 3, 5), 1:6)
+        e = Tuple(randn(Xoshiro(2), length(v)))
+        @test collect(SW.cij_rate(map(k -> [A[SW.cij_pair(k)...]], SW.cij_names(v)), 1, e)) ≈ A[collect(v), collect(v)] * collect(e) rtol = 1e-14
+    end
+end

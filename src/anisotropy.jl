@@ -14,11 +14,11 @@
 # s13 = (C13 − √(C11 C33))/χs², mu = C44 = C55 and mu66 = C66 (/χs²), and lam = wz² − 2mu (λ of vertical P waves: air,
 # water, free surfaces, snapshots).
 
-"Is the medium VTI (`Val(true)`) or isotropic? From the fields of the NamedTuple (a compile-time constant)."
-@generated anisotropic(::NamedTuple{K}) where {K} = :wx in K ? :(Val(true)) : :(Val(false))
+"Is the medium VTI (`Val(true)`), a general tensor (`Val(:cij)`) or isotropic? From the fields of the NamedTuple (a compile-time constant)."
+@generated anisotropic(::NamedTuple{K}) where {K} = :cij in K ? :(Val(:cij)) : :wx in K ? :(Val(true)) : :(Val(false))
 
-"Does the model have VTI fields (`epsilon`, `delta`, `gamma`) or a tilted symmetry axis (`tilt`, `azimuth`: TTI)?"
-has_anisotropy(model) = any(f -> haskey(model.fields, f), (:epsilon, :delta, :gamma, :tilt, :azimuth))
+"Does the model have VTI fields (`epsilon`, `delta`, `gamma`), a tilted symmetry axis (`tilt`, `azimuth`: TTI) or a general tensor (`c11` … `c66`)?"
+has_anisotropy(model) = any(f -> haskey(model.fields, f), (:epsilon, :delta, :gamma, :tilt, :azimuth, CIJ...))
 "Does the model tilt the symmetry axis (TTI: fields `tilt`, `azimuth`)?"
 has_tilt(model) = model isa CartData && any(f -> haskey(model.fields, f), (:tilt, :azimuth))
 has_anisotropy(model::DistributedModel) = model.anisotropy
@@ -64,8 +64,8 @@ end
 # parts relaxing with Qp and Qs is rotated with it (qP along the axis relaxes with Qp). The memory variables of the
 # attenuation live in the frame of the axis (the axis does not change in time). The grid stores θ (and φ) [rad] per node.
 
-"Is the block tilted (TTI: an array `tilt`)? (a compile-time constant)"
-@generated tilted(::NamedTuple{K}) where {K} = :tilt in K ? :(Val(true)) : :(Val(false))
+"Is the block tilted (TTI: an array `tilt`), or a general tensor (`Val(:cij)`)? (a compile-time constant)"
+@generated tilted(::NamedTuple{K}) where {K} = :cij in K ? :(Val(:cij)) : :tilt in K ? :(Val(true)) : :(Val(false))
 
 "A T Aᵀ of the symmetric 2 × 2 tensor (xx, zz, xz), A = [c -s; s c] (`s → -s`: the inverse)."
 @inline function rot2(c, s, xx, zz, xz)
@@ -353,4 +353,104 @@ function medium_perturbation_vti(s, δm)
     T = map(I -> vti_tangent(f, I, map(A -> A[I], δx), ts, fq), CartesianIndices(f.rho))
     wx, wz, s13, mu, mu66 = ntuple(q -> getindex.(T, q), 5)
     return (; rho=δrho, wx, wz, s13, mu, mu66, taup=δtp, taus=δts)
+end
+
+# ------------------------------------------------------------------ general anisotropic tensor (curvilinear grids)
+# Model fields c11 … c66 [GPa]: the upper triangle of the stiffness in Voigt order (xx, yy, zz, yz, xz, xy), axes x, y, z up
+# (missing constants: 0), with `rho`; elastic. The stress update is σ̇ = C e (e: the strain rates, engineering shear). 2D P-SV
+# takes (c11, c13, c33, c15, c35, c55), SH (c66, c46, c44): the x-z plane must be a symmetry plane. The node pipelines of the
+# solvers (interfaces, fluid checks, impedance terms, λ and μ of the stations) see surrogate fields from the diagonal
+# (`cij_columns`); the constants themselves go to the kernels as one tuple `cij`.
+
+"The names of the constants of the Voigt indices `v`: the packed upper triangle by columns (the order of `cij_rate`)."
+cij_names(v) = Tuple(Symbol(:c, minmax(v[a], v[b])...) for b in eachindex(v) for a in 1:b)
+const CIJ = cij_names(1:6)
+const CIJ_PSV = cij_names((1, 3, 5))        # for e = (exx, ezz, γxz)
+const CIJ_SH = cij_names((6, 4))            # for e = (γxy, γyz)
+"Does the NamedTuple of fields hold any of the 21 constants?"
+has_cij(fields) = any(k -> haskey(fields, k), CIJ)
+"Does the coefficient set hold a general tensor (`cij`)? (`Val`: a compile-time constant)"
+@generated isgeneral(::NamedTuple{K}) where {K} = :cij in K ? :(Val(true)) : :(Val(false))
+"The Voigt indices (a, b) of the name `cab`."
+cij_pair(name) = (s = String(name); (s[2] - '0', s[3] - '0'))
+"The packed index of (a, b), a ≤ b (`cij_names`)."
+cij_tri(a, b) = (b - 1) * b ÷ 2 + a
+
+"The expression of `cij_rate` for n strain rates, unrolled (a plain function: a generated body may hold no generators)."
+function cij_rate_expr(n)
+    rows = [Expr(:call, :+, (:(C[$(cij_tri(minmax(a, b)...))][I] * e[$b]) for b in 1:n)...) for a in 1:n]
+    return quote
+        Base.@_propagate_inbounds_meta
+        ($(rows...),)
+    end
+end
+"σ̇ = C e at the point `I`: `C` the packed upper triangle (arrays, `cij_names`), `e` the n strain rates (engineering shear)."
+@generated cij_rate(C::NTuple{M,Any}, I, e::NTuple{n,Any}) where {M,n} = cij_rate_expr(n)
+
+# collocated solvers (curvilinear.jl, curvilinear3d.jl): σ += C e dt
+@inline Base.@propagate_inbounds function stress_update_cv!(::Val{:cij}, B, vc, dt, I, exx, ezz, exz)
+    d = cij_rate(B.cij, I, (exx, ezz, exz))
+    B.S11[I] += d[1] * dt
+    B.S22[I] += d[2] * dt
+    B.S12[I] += d[3] * dt
+end
+@inline Base.@propagate_inbounds sh_increment(::Val{:cij}, B, vc, dt, I, exy, eyz) = cij_rate(B.cij, I, (exy, eyz)) .* dt
+@inline Base.@propagate_inbounds function stress3_update_cv!(::Val{:cij}, B, vc, dt, I, dxV1, dyV2, dzV3, eyz, exz, exy)
+    d = cij_rate(B.cij, I, (dxV1, dyV2, dzV3, eyz, exz, exy))
+    B.S11[I] += d[1] * dt
+    B.S22[I] += d[2] * dt
+    B.S33[I] += d[3] * dt
+    B.S23[I] += d[4] * dt
+    B.S13[I] += d[5] * dt
+    B.S12[I] += d[6] * dt
+end
+
+"""
+The general tensor of the model columns `f` (fields as arrays, heights `Zw` [km]; `names`: the constants the solver takes,
+`CIJ_PSV`, `CIJ_SH` or `CIJ`; `aniso`: `has_anisotropy(model)`). Without constants `(f, nothing)`; else the checks of the
+fields and `(f′, C)`: `C` the constants `names` [Pa], `f′` the fields with surrogates from the diagonal for the node
+pipelines of the solvers: P-SV, 3D vp = √(c33/ρ), vs = √(c55/ρ), epsilon = (c11 - c33)/2c33, gamma = (c66 - c55)/2c55; SH
+vp = √(c66/ρ), vs = √(c44/ρ), gamma = (c66 - c44)/2c44 (the impedance terms then take √(c11/ρ) and √(c66/ρ) exactly).
+"""
+function cij_columns(f, Zw, names, density_unit, aniso)
+    lower = filter(k -> occursin(r"^c[1-6][1-6]$", String(k)) && cij_pair(k)[1] > cij_pair(k)[2], collect(keys(f)))
+    isempty(lower) || error("give the upper triangle of the elastic tensor (c11, c12, …, c66), not $(join(lower, ", "))")
+    has_cij(f) || return f, nothing
+    any(k -> haskey(f, k), (:epsilon, :delta, :gamma, :tilt, :azimuth)) &&
+        error("c11 … c66 (a general elastic tensor) cannot be combined with epsilon, delta, gamma, tilt or azimuth")
+    (haskey(f, :vp) || haskey(f, :vs)) && error("c11 … c66 (a general elastic tensor) replace vp and vs: give rho and the tensor")
+    haskey(f, :rho) || error("the model needs the field rho with c11 … c66")
+    aniso || error("the DistributedModel returns c11 … c66: create it with `anisotropy = true`")
+    names === CIJ || all(k -> !haskey(f, k) || all(iszero, f[k]), (:c14, :c16, :c34, :c36, :c45, :c56)) ||
+        error("2D: c14, c16, c34, c36, c45 and c56 must be zero (the x-z plane must be a symmetry plane); use a 3D model")
+    ρ = f.rho .* (density_unit === :g_cm3 ? 1e3 : 1.0)
+    c(k) = haskey(f, k) ? 1e9 .* Float64.(f[k]) : zeros(size(ρ))          # [Pa]
+    C = map(c, names)
+    # positive definite (the part of the tensor the solver takes), per node: threaded, a buffer per chunk
+    n = findfirst(q -> q * (q + 1) ÷ 2 == length(names), 1:6)
+    function firstbad(ch)
+        S = zeros(n, n)
+        for L in ch
+            for b in 1:n, a in 1:n
+                S[a, b] = C[cij_tri(minmax(a, b)...)][L]
+            end
+            LinearAlgebra.isposdef!(S) || return L
+        end
+        return 0
+    end
+    bad = filter(>(0), fetch.([Threads.@spawn firstbad(ch) for ch in Iterators.partition(eachindex(ρ), cld(length(ρ), Threads.nthreads()))]))
+    if !isempty(bad)
+        L = first(bad)
+        S = [C[cij_tri(minmax(a, b)...)][L] / 1e9 for a in 1:n, b in 1:n]
+        v = [cij_pair(names[cij_tri(a, a)])[1] for a in 1:n]
+        error("the elastic tensor is not positive definite at node $(Tuple(CartesianIndices(ρ)[L])) (z = $(Zw[L]) km) of the model: " *
+              "the block of the Voigt indices $v is $S GPa (fluids, c44 = c55 = c66 = 0, are not supported)")
+    end
+    sh = names === CIJ_SH
+    cp, cs, ch = sh ? (c(:c66), c(:c44), c(:c66)) : (c(:c33), c(:c55), c(:c66))
+    vp, vs = sqrt.(cp ./ ρ) ./ 1e3, sqrt.(cs ./ ρ) ./ 1e3
+    all(v -> 0.05 <= v <= 30, vp) || error("c11 … c66 are in GPa (and rho in $(density_unit === :g_cm3 ? "g/cm³" : "kg/m³")): " *
+                                          "√($(sh ? :c66 : :c33)/ρ) = $(extrema(vp)) km/s")
+    epsilon = sh ? zeros(size(ρ)) : (c(:c11) .- cp) ./ 2cp
+    return merge(f, (; vp, vs, epsilon, gamma=(ch .- cs) ./ 2cs)), C
 end

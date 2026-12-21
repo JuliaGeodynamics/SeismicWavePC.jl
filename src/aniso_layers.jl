@@ -19,18 +19,18 @@ voigt(i, j) = i == j ? i : 9 - i - j                  # (2,3) → 4, (1,3) → 5
 const VOIGT_PAIRS = ((1, 1), (2, 2), (3, 3), (2, 3), (1, 3), (1, 2))
 @inline cijkl(C, i, j, k, l) = C[voigt(i, j), voigt(k, l)]
 
-"""
-The stiffness (Voigt, SI) of a transversely isotropic medium in the frame x, y, z down: the VTI moduli of ρ, vp, vs and the
-Thomsen parameters (elastic, as `vti_moduli`), rotated to the axis of tilt θ and azimuth φ [rad] (`axis_frame`).
-"""
-function tti_voigt(ρ, vp, vs, ε, δ, γ, θ, φ)
+"The stiffness (Voigt, SI) of a VTI medium (z axis) from ρ, vp, vs and the Thomsen parameters (elastic, as `vti_moduli`)."
+function vti_voigt(ρ, vp, vs, ε, δ, γ)
     c33, c55 = ρ * vp^2, ρ * vs^2
     c11, c66 = c33 * (1 + 2ε), c55 * (1 + 2γ)
     c13 = sqrt(max((c33 - c55) * (c33 * (1 + 2δ) - c55), 0.0)) - c55
     C0 = zeros(6, 6)
     C0[1, 1] = C0[2, 2] = c11; C0[3, 3] = c33; C0[1, 2] = C0[2, 1] = c11 - 2c66
     C0[1, 3] = C0[3, 1] = C0[2, 3] = C0[3, 2] = c13; C0[4, 4] = C0[5, 5] = c55; C0[6, 6] = c66
-    A = axis_frame(θ, φ)
+    return C0
+end
+"The stiffness `C0` (Voigt) of a frame whose axes are the rows `A[p]` (in the coordinates of the result)."
+function rotate_voigt(C0, A)
     C = zeros(6, 6)
     for I in 1:6, J in I:6
         (i, j), (k, l) = VOIGT_PAIRS[I], VOIGT_PAIRS[J]
@@ -40,12 +40,47 @@ function tti_voigt(ρ, vp, vs, ε, δ, γ, θ, φ)
         end
         C[I, J] = C[J, I] = s
     end
-    nz = (0, 0, 2, 1, 1, 0)                            # z down: an odd number of z indices changes the sign
+    return C
+end
+"The stiffness (Voigt) with z reflected (z up <-> z down): an odd number of z indices changes the sign."
+function flip_z(C)
+    C = copy(C)
+    nz = (0, 0, 2, 1, 1, 0)
     for I in 1:6, J in 1:6
         isodd(nz[I] + nz[J]) && (C[I, J] = -C[I, J])
     end
     return C
 end
+"""
+The stiffness (Voigt, SI) of a transversely isotropic medium in the frame x, y, z down: the VTI moduli of ρ, vp, vs and the
+Thomsen parameters (elastic, as `vti_moduli`), rotated to the axis of tilt θ and azimuth φ [rad] (`axis_frame`).
+"""
+tti_voigt(ρ, vp, vs, ε, δ, γ, θ, φ) = flip_z(rotate_voigt(vti_voigt(ρ, vp, vs, ε, δ, γ), axis_frame(θ, φ)))
+
+"""
+    C = thomsen_cij(rho, vp, vs; epsilon=0, delta=0, gamma=0, tilt=0, azimuth=0, density_unit=:kg_m3)
+
+The general tensor (model fields `c11` … `c66` [GPa], x, y, z up) of a transversely isotropic medium: density `rho`
+(`density_unit`), vertical velocities `vp`, `vs` [km/s], the Thomsen parameters and the tilt and azimuth [°] of the symmetry
+axis (as the TTI fields of a model; the defaults: isotropic). Scalars or arrays (broadcast); a NamedTuple of the 21 constants.
+"""
+function thomsen_cij(rho, vp, vs; epsilon=0, delta=0, gamma=0, tilt=0, azimuth=0, density_unit=:kg_m3)
+    du = density_unit === :g_cm3 ? 1e3 : 1.0
+    c = broadcast(rho, vp, vs, epsilon, delta, gamma, tilt, azimuth) do ρ, a, b, ε, δ, γ, θ, φ
+        C = rotate_voigt(vti_voigt(du * ρ, 1e3a, 1e3b, ε, δ, γ), axis_frame(deg2rad(θ), deg2rad(φ)))
+        map(n -> C[cij_pair(n)...] / 1e9, CIJ)
+    end
+    return NamedTuple{CIJ}(ntuple(q -> c isa Tuple ? c[q] : getindex.(c, q), length(CIJ)))
+end
+"""
+    rotate_cij(C, R)
+    rotate_cij(C, tilt, azimuth)
+
+The 6 × 6 stiffness `C` (Voigt: xx, yy, zz, yz, xz, xy) of a crystal in the model axes: the columns of `R` are the crystal
+axes in model coordinates, or the crystal z axis turns to the symmetry axis of `tilt` and `azimuth` [°] (as in a TTI model).
+"""
+rotate_cij(C::AbstractMatrix, R::AbstractMatrix) = rotate_voigt(C, ntuple(p -> ntuple(i -> R[i, p], 3), 3))
+rotate_cij(C::AbstractMatrix, tilt, azimuth) = rotate_voigt(C, axis_frame(deg2rad(tilt), deg2rad(azimuth)))
 
 "Reference polarizations (P, SV, SH) of a wave with horizontal slowness `p` along the unit vector `e` and vertical slowness `η` (z down)."
 function wave_refs(p, η, e)
