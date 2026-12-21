@@ -106,9 +106,11 @@ Keyword arguments
   ignored; finite `Qp` and anisotropy are errors). Sources: `ExplosionSource` (or an isotropic `MomentTensorSource`: a
   positive moment gives positive pressure), `ForceSource`, `TeleseismicWave(:p)` and `PlaneWave(:p)` (staggered grid);
   the pressure [Pa, positive in compression] is `result.stress[:, 1, :]` (`tensor_components = (:p,)`), the volumetric
-  strain `result.strain[:, 1, :]`. Also with a `DistributedModel`, [`born`](@ref) (δm: `rho`, `vp`) and
-  [`reciprocal_green`](@ref). Not (yet) with attenuation, misfit gradients, `derivatives`, netCDF `snapshots`,
-  checkpoints, `periodic` and `interpolation = :sinc`.
+  strain `result.strain[:, 1, :]`. Absorbers as for the elastic solvers (on curvilinear grids also the PML; with
+  `sbp = :staggered` experimental, as there). Also with a `DistributedModel`, [`born`](@ref) (δm: `rho`, `vp`),
+  [`reciprocal_green`](@ref) and [`misfit_gradient`](@ref) (`method = :adjoint`; the gradient fields `rho`, `vp`; also
+  with a `TeleseismicWave`). Not (yet) with attenuation, `method = :ad`, `derivatives`, netCDF `snapshots`, checkpoints,
+  `periodic` and `interpolation = :sinc`.
 - `grid = :auto`: a deformed 2D model (a terrain-following mesh, see [`curvilinear_mesh`](@ref)) runs on a curvilinear grid
   ([`SeismicWavePC.simulate_curvilinear`](@ref): SBP finite differences, the free surface at the true topography),
   any other on the staggered grid; `:curvilinear` or `:staggered` to choose. On curvilinear grids `sbp = :collocated`

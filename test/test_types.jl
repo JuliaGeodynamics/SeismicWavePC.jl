@@ -48,11 +48,14 @@ end
     m = test_model(:psv)
     f = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
     kw = (; dt=DT, nt=10, sources=ExplosionSource(0.0, 0.0, -1.0; M0=1e12, trise=0.3), stations=test_stations(:psv), verbose=false)
-    reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) simulate(f, Val(:ac), Val(:cell), Val(false); kw...))
     boundary = ("convert(::Array{Float64, 3}", "axis(", "CartData(", "format(", "fill_row!(", (VERSION < v"1.11" ? ("failed to optimize due to recursion",) : ())...)
-    hot = filter(r -> !any(b -> occursin(b, sprint(show, r)), boundary), reports)
-    foreach(r -> println(sprint(show, r)), hot)
-    @test isempty(hot)
+    # (also with a teleseismic wave)
+    for k in (kw, (; kw..., sources=TeleseismicWave(:p; angle=20.0, box=(-3.5, 3.5, -3.0), trise=0.3)))
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) simulate(f, Val(:ac), Val(:cell), Val(false); k...))
+        hot = filter(r -> !any(b -> occursin(b, sprint(show, r)), boundary), reports)
+        foreach(r -> println(sprint(show, r)), hot)
+        @test isempty(hot)
+    end
 end
 
 # The acoustic kernels of the collocated curvilinear solver (they run on GPUs): one call at a boundary node with a block
@@ -353,6 +356,22 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
             T === Float32 && @test !occursin("double", sprint(io -> code_llvm(io, f, typeof.((args..., I...)); debuginfo=:none)))
         end
     end
+    # acoustic (wave = :acoustic): the pressure, 2D and 3D
+    fl(m) = (o = ones(size(m.z.val)); addfield(m, (; rho=2600 .* o, vp=5.5 .* o, vs=0 .* o)))
+    for T in (Float32, Float64), (O, v, I) in ((SW.ssbp_acoustic_operators(fl(mesh); T), Val(:ac), (3, 4)),
+                                               (SW.ssbp3_operators(fl(mesh3); T, acoustic=true), Val(:ac3), (3, 4, 3)))
+        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), v)
+        E, H, Y = map(copy, O.str), map(copy, O.str), map(copy, O.str)
+        dt = T(0.01)
+        adjoint_step_allocated(A, O.F, E, H, nothing, Y, dt)
+        @test adjoint_step_allocated(A, O.F, E, H, nothing, Y, dt) == 0
+        for (f, args) in ((SW.ssac_strains!, (E, O.F, O.G.Gp)), (SW.ssac_grad!, (A.g, H, E, O.G.Gp, dt)), (SW.ssac_const!, (Y, H, O.G.Gp)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., I...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+            T === Float32 && @test !occursin("double", sprint(io -> code_llvm(io, f, typeof.((args..., I...)); debuginfo=:none)))
+        end
+    end
 end
 
 # The adjoint of the source terms of a teleseismic wave (gradients, 2D P-SV and SH): the kernels with their new arguments
@@ -474,6 +493,10 @@ end
              "acoustic" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic)),
              "acoustic cerjan" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic, absorber=:cerjan, na=8)),
              "acoustic 3D" => (fluid(med(mesh3)), (; dims=3, sources=ac, stations=st3, wave=:acoustic)),
+             "acoustic PML" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic, absorber=:pml, na=6)),
+             "acoustic M-PML 3D" => (fluid(med(mesh3)), (; dims=3, sources=ac, stations=st3, wave=:acoustic, absorber=:mpml, na=4)),
+             "acoustic wave" => (fluid(med(flat)), (; sources=wave, stations=st, wave=:acoustic)),
+             "acoustic 3D wave" => (fluid(med(mesh3w)), (; dims=3, sources=wave3, stations=st3, wave=:acoustic)),
              # (snapshot planes: written at n = 0 only, the files allocate; the divergence and rotation on their own below)
              "planes" => (med(hill; tti=true), (; sources=pts, stations=st, snapshot_every=1000, snapshot_dir=mktempdir(),
                                                 snapshots=Snapshots(xz=true, quantities=(:v, :u, :ps)))),
