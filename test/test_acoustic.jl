@@ -356,6 +356,39 @@ end
         end
     end
 
+    # the TF/SF terms of the gradients (they depend on the material at the box boundary): bumps on its right side and its
+    # bottom, against central differences (2D; away from the left strip, whose outer column gives the incoming field). The
+    # model must stay layered along the box boundary (Cartesian: to ≈, curvilinear: to 1e-6): tiny steps ε, the tolerance of
+    # the elastic test of boundary bumps (test_curvilinear.jl)
+    @testset "misfit gradient with a teleseismic wave" begin
+        function tf_check(name, m, kw, st, box, ε)
+            X, Z = m.x.val, m.z.val
+            bump(c) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / 0.3) * (m.fields.vp > 0)
+            obs = simulate(slower(m); kw..., stations=st, verbose=false)
+            misfit(mm) = (r = simulate(mm; kw..., stations=st, verbose=false); sum(abs2, r.v .- obs.v) / 2)
+            J, g, _ = misfit_gradient(m, obs; kw...)
+            @test J ≈ misfit(m)
+            for (f, δ) in ((:vp, 0.1 .* bump((box[2], 0.6box[3]))), (:rho, 50 .* bump((0.5, box[3]))))
+                fd = (misfit(moved(m, NamedTuple{(f,)}((δ,)), ε)) - misfit(moved(m, NamedTuple{(f,)}((δ,)), -ε))) / 2ε
+                println("$name gradient with a teleseismic wave, $f: adjoint ", sum(g.fields[f] .* δ), ", central difference ", fd)
+                @test sum(g.fields[f] .* δ) ≈ fd rtol = 1e-5
+            end
+        end
+        box = (-3.5, 3.5, -3.0)
+        w = TeleseismicWave(:p; angle=20.0, box, trise=0.3, t0=0.05)
+        tf_check("Cartesian", fluid(test_model(:psv)), (; wave=:acoustic, dt=DT, nt=600, sources=w, T=Float64), test_stations(:psv), box, 1e-7)
+        box = (-5.0, 5.0, -7.0)
+        w = TeleseismicWave(:p; angle=20.0, box, backazimuth=270.0, t0=0.3, trise=1.0)
+        for sbp in (:collocated, :staggered)
+            mesh = curvilinear_mesh(range(-10, 10, length=101), [x -> 0.0, x -> -3.0]; dz=0.2, bottom=-12, sbp)
+            low = mesh.z.val .< -3.0 - 1e-9
+            m = addfield(mesh, (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0)))
+            kw = (; wave=:acoustic, grid=:curvilinear, sbp, sources=w, T=Float64, absorber=:impedance)
+            r0 = simulate(m; kw..., tmax=0.05, verbose=false)
+            tf_check("$sbp SBP", m, (; kw..., dt=r0.t[2] - r0.t[1], tmax=4.0), [Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -4:2:4], box, 1e-6)
+        end
+    end
+
     # 3D, curvilinear: the metric terms in y and the interface terms (a hill, a curved interface), against the elastic fluid
     @testset "curvilinear 3D = elastic fluid" begin
         for (sbp, absorber) in ((:collocated, :impedance), (:collocated, :pml), (:staggered, :impedance), (:staggered, :pml))

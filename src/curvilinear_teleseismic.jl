@@ -479,11 +479,12 @@ Base.@propagate_inbounds function tf_stress3_ac!(blocks, W, vc, t, dt, n)
 end
 
 # --- gradient: the corrections are sources that depend on the material at the band nodes: 1/(ρJ) (momentum) and the
-# moduli in the VTI form (stress; the box boundary is elastic): dt V̄·d and dt σ̄·∂C e
+# moduli in the VTI form (stress; the box boundary is elastic): dt V̄·d and dt σ̄·∂C e (acoustic, kinds :ac and :ac3d: λ)
 Base.@propagate_inbounds function tf_grad_momentum!(G, A, blocks, W, t, dt, ::Val{kind}, n) where {kind}
-    b, I, d = kind === :psv ? tf_div_psv(blocks, W, t, n) : kind === :sh ? tf_div_sh(blocks, W, t, n) : tf_div3(blocks, W, t, n)
+    b, I, d = kind === :psv ? tf_div_psv(blocks, W, t, n) : kind === :sh ? tf_div_sh(blocks, W, t, n) :
+              kind === :ac ? tf_div_ac(blocks, W, t, n) : kind === :ac3d ? tf_div3_ac(blocks, W, t, n) : tf_div3(blocks, W, t, n)
     a = A[b]
-    v = kind === :psv ? (a.V1[I], a.V2[I]) : kind === :sh ? (a.V1[I],) : (a.V1[I], a.V2[I], a.V3[I])
+    v = kind === :psv || kind === :ac ? (a.V1[I], a.V2[I]) : kind === :sh ? (a.V1[I],) : (a.V1[I], a.V2[I], a.V3[I])
     G[b].iρJ[I] += dt * sum(v .* d)
 end
 "TTI: the gradient of the stress corrections with the adjoint stress P and the strain e (engineering 6-vectors) in the frame of the axis."
@@ -543,6 +544,13 @@ Base.@propagate_inbounds function tf_grad_stress!(G, A, blocks, Mv, W, t, dt, ::
         exy, eyz = rc + B.Jx[I] / B.J[I] * re, re / B.J[I]
         G[b].m66[I] += dt * A[b].S1[I] * exy
         G[b].mu[I] += dt * A[b].S2[I] * eyz
+    elseif kind === :ac                                # (P -= dt λ ∇·v, `tf_stress_ac!`)
+        b, I, (ra, rb, _, re) = tf_raw_psv(blocks, W, t, n)
+        B = blocks[b]
+        G[b].lam[I] -= dt * A[b].P[I] * ((ra + B.Jx[I] / B.J[I] * rb) + re / B.J[I])
+    elseif kind === :ac3d
+        b, I, e = tf_strain3(blocks, W, t, n)
+        G[b].lam[I] -= dt * A[b].P[I] * (e[1] + e[2] + e[3])
     else
         b, I, e = tf_strain3(blocks, W, t, n)
         a = A[b]

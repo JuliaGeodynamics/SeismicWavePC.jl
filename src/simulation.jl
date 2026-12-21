@@ -207,7 +207,6 @@ function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
     get(kwargs, :restart, false) && no("no restart (yet)")
     get(kwargs, :periodic, false) === false || no("no periodic boundaries (yet)")
     srcs = get(kwargs, :sources, MomentTensorSource[])
-    d isa Union{AdjointDriver,CurvilinearGradient} && any(s -> s isa TeleseismicWave, srcs isa AbstractVector ? srcs : [srcs]) && no("no misfit gradients with a TeleseismicWave (yet)")
     for s in (srcs isa Union{MomentTensorSource,ForceSource,PlaneWave,TeleseismicWave} ? [srcs] : srcs)
         s isa Union{PlaneWave,TeleseismicWave} && (s.wave === :p || no("an acoustic medium has no S waves (wave = :p)")) && continue
         s isa Union{MomentTensorSource,ForceSource} ||

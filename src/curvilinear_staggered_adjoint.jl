@@ -872,7 +872,7 @@ incoming field outside the box are added (inside it), 2 where those of the other
 """
 function ss_tfs3_adjoint(TS, vn, sn, O, sF)
     Rs = TS.addreg[1][3][3]
-    kind = (; Vx=:vx, Vy=:vy, Vz=:vz, Sxx=:c, Syy=:c, Szz=:c, Syz=:x, Sxz=:y, Sxy=:z)
+    kind = (; Vx=:vx, Vy=:vy, Vz=:vz, Sxx=:c, Syy=:c, Szz=:c, Syz=:x, Sxz=:y, Sxy=:z, P=:c)
     function codes(k)
         box, A = TS.P[kind[k]].box, getfield(TS.F, k)
         C = zeros(Int8, size(A))
@@ -918,7 +918,7 @@ end
 function ss_tfs_momentum_adjoint!(gM, λ, tf::NamedTuple{(:TS, :d3, :cv, :cs, :v0, :v1, :sF)}, iM, strains!::S, backend, t, dtT) where {S}
     (; TS) = tf
     tfs_launch!(backend, tfs3_fill!, (TS.momentum.fill, tf_steps(t / TS.dτ, typeof(dtT))), TS.fillreg)
-    ssbp3_momentum_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
+    TS.mom_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
     ssbp_launch!(backend, ss_tfs3_gradm!, (gM, λ, tf.v0, tf.v1, tf.cv, iM, tf.sF), TS.nd, nothing, false)
     tfs_launch!(backend, tfs3_add!, ((), (TS.momentum.src..., map(g -> g[2][1], TS.momentum.add)...)), TS.addreg)
     return nothing

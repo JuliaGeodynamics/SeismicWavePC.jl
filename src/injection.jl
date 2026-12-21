@@ -653,11 +653,16 @@ Base.@propagate_inbounds function inject_wave_vel_ac!(F, M, c, dt, W, t, i, j, k
     dzP = (p(I + ez, oz) - p(I, oz)) * azc - (p(I + 2ez, oz) - p(I - ez, oz)) * bzc
     vel_update_3d!(F, M, dt, i, j, k, -dxP, -dyP, -dzP)
 end
+"Part of the corrections in the model gradient (as `grad_ac!`), with the adjoint strains `E` of the step (acoustic)."
+Base.@propagate_inbounds inject_wave_grad_ac!(G, E, M, c, dt, W, t, i, k) =
+    (I = CartesianIndex(i, k); G.lam[I] += E[1][I] * dt * injection_strain_ac(M, c, W, t, i, k); nothing)
+Base.@propagate_inbounds inject_wave_grad_ac!(G, E, M, c, dt, W, t, i, j, k) =
+    (I = CartesianIndex(i, j, k); G.lam[I] += E[1][I] * dt * injection_strain_ac(M, c, W, t, i, j, k); nothing)
 
 injection_kernels(::Val{:psv}) = (inject_wave_stress_psv!, inject_wave_vel_psv!, inject_wave_grad_psv!)
 injection_kernels(::Val{:sh}) = (inject_wave_stress_sh!, inject_wave_vel_sh!, inject_wave_grad_sh!)
 injection_kernels(::Val{:p3d}) = (inject_wave_stress_3d!, inject_wave_vel_3d!, inject_wave_grad_3d!)
-injection_kernels(::Val{:ac}) = (inject_wave_stress_ac!, inject_wave_vel_ac!, nothing)        # (gradients: not yet)
+injection_kernels(::Val{:ac}) = (inject_wave_stress_ac!, inject_wave_vel_ac!, inject_wave_grad_ac!)
 injection_kernels(::Val{:ac3d}) = injection_kernels(Val(:ac))
 
 "Apply the corrections of the stress (`Val(:stress)`, incoming velocities at `t`) or velocity updates (incoming stresses)."
