@@ -8,7 +8,8 @@ A model is a GMG `CartData` (coordinates in km, z up; constant spacing in x and 
 - optionally `Qp`, `Qs` (without them the model is elastic). Q is constant between `fq_min` and `fq_max`, and the velocities
   apply at `fq_ref` (keywords of `simulate`; defaults 0.05, 5 and 1 Hz),
 - optionally `epsilon`, `delta`, `gamma`: VTI anisotropy, and on curvilinear grids `tilt`, `azimuth` [°]: a tilted
-  symmetry axis (TTI; see below).
+  symmetry axis (TTI; see below), or instead of `vp`, `vs` a general elastic tensor `c11` … `c66` [GPa] (see
+  [General elastic tensor](@ref)).
 
 Cells with `vp = vs = 0` are air: the free surface and topography follow from them. Cells with `vs = 0` and `vp > 0` are
 water (oceans, lakes). A `CartData` of size `(nx, 1, nz)` is a 2D model (P-SV by default, `wave = :sh` for SH waves).
@@ -85,7 +86,8 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
   works as on the staggered grid (also with attenuation, on GPUs and with MPI).
 - **Anisotropy (VTI)** as on the staggered grid (fields `epsilon`, `delta`, `gamma`; the symmetry axis stays vertical on the
   deformed mesh), also in gradients and Born modelling. **Tilted axes (TTI)** with the fields `tilt` and `azimuth` (see
-  [Tilted symmetry axis (TTI)](@ref)), with gradients, Born modelling, PMLs and teleseismic waves.
+  [Tilted symmetry axis (TTI)](@ref)), with gradients, Born modelling, PMLs and teleseismic waves. **A general elastic
+  tensor** (`c11` … `c66`, see [General elastic tensor](@ref)), elastic, with PMLs and teleseismic waves.
 - **Snapshots:** ParaView files and callbacks of the whole wavefield, and netCDF planes ([`Snapshots`](@ref): the free
   surface `fs` on the topography, `xy` planes and sections resampled at regular heights; `:v`, `:u`, `:ps`, also in pieces).
 - **Checkpoints** (`checkpoint`, `checkpoint_every`, `restart`) as on the staggered grid.
@@ -93,8 +95,8 @@ result = simulate(model; tmax=20.0, sources, stations)           # dt from the s
 - **Teleseismic waves** ([`TeleseismicWave`](@ref)) as on the staggered grid: total-field / scattered-field injection
   along a box (the box reaches up to the topography; the model must be horizontally layered and elastic along its sides
   and bottom, where the topography must be flat), with the exact gradient. `PlaneWave` (OpenSWPC's initial plane wave)
-  is not available on curvilinear grids: use `TeleseismicWave`. The background may be VTI or TTI (exact incoming field
-  of anisotropic layers, see [Tilted symmetry axis (TTI)](@ref)). Also with the staggered SBP operators (`sbp = :staggered`,
+  is not available on curvilinear grids: use `TeleseismicWave`. The background may be VTI, TTI or general tensors (exact
+  incoming field of anisotropic layers, see [Tilted symmetry axis (TTI)](@ref)). Also with the staggered SBP operators (`sbp = :staggered`,
   2D P-SV and SH, and 3D; no gradients; see [Curvilinear solver: method and related work](@ref)).
 
 ![A hill, a Moho-like interface and a magma chamber on a curvilinear grid](assets/2D_curvilinear.png)
@@ -179,6 +181,62 @@ model = addfield(mesh, (; rho, vp, vs, epsilon=fill(0.2, size(X)), delta=fill(0.
   Along the box boundary the model must be horizontally layered also in ε, δ, γ, tilt and azimuth.
 - **Not yet:** the staggered solver (its normal and shear stresses live at different points: TTI would need
   interpolation); teleseismic waves in anisotropic layers on the staggered grid.
+
+## General elastic tensor
+
+On curvilinear grids (`grid = :curvilinear`, also for a flat surface, both `sbp` operators) the medium may have any elastic
+tensor, node by node: single crystals, textured rock, layers with fractures of any orientation. Instead of `vp`, `vs` (and
+the Thomsen parameters) the model holds `rho` and the fields `c11`, `c12`, …, `c66`:
+- the upper triangle of the 6×6 stiffness matrix in Voigt order (xx, yy, zz, yz, xz, xy), in the axes of the model (x, y,
+  z up), so σ = C ε with engineering shear strains;
+- in **GPa** (as ρ [g/cm³] · v [km/s]², and as published tensors), with `rho` in kg/m³ or g/cm³ (`density_unit`); a
+  missing constant is 0. A tensor in Pa stops with an error.
+
+In 2D the x-z plane must be a symmetry plane (c14, c16, c34, c36, c45, c56 zero): P-SV takes c11, c13, c33, c15, c35, c55,
+SH c66, c46, c44. Two helpers build tensors: [`thomsen_cij`](@ref) gives the constants of a VTI or TTI medium (the same
+medium as the fields `vp`, `vs`, `epsilon`, `delta`, `gamma`, `tilt`, `azimuth`), and [`rotate_cij`](@ref) rotates a 6×6
+tensor into the model axes.
+
+```julia
+# San Carlos olivine (Abramson et al., 1997, J. Geophys. Res. 102, 12253; GPa, x y z = the crystal axes a b c),
+# its c axis tilted by 30° in the x-z plane
+C0 = [320.5  67.9  70.5   0    0    0
+       67.9 196.5  78.5   0    0    0
+       70.5  78.5 233.5   0    0    0
+        0     0     0   64.0   0    0
+        0     0     0     0  77.0   0
+        0     0     0     0    0  78.7]
+C = rotate_cij(C0, 30.0, 0.0)
+mesh = curvilinear_mesh(range(-20, 20, length=201), [x -> 0.5exp(-x^2 / 20)]; dz=0.2, bottom=-20)
+o = ones(size(mesh.x.val))
+model = addfield(mesh, merge((; rho=3355 .* o), (; (Symbol(:c, a, b) => C[a, b] .* o for a in 1:6 for b in a:6)...)))
+r = simulate(model; grid=:curvilinear, tmax=6.0, sources=ForceSource(0.0, 0.0, -5.0; fz=1e15, trise=0.5),
+             stations=[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -10:5:10])
+```
+
+- **The scheme.** The stress update applies the tensor itself, σ̇ = C ε̇ (21 constants per node in 3D, 6 in 2D P-SV, 3 in
+  SH, instead of the rotation of TTI). On the staggered operators the general tensor takes the path of TTI: the cells
+  apply the cell means of C to the full strain tensor, an edge adds C̄ γ with C̄ the J-weighted mean of the diagonal shear
+  constant of its cells; the stored energy and stability are as for TTI. The interfaces of the mesh, the impedance
+  absorber and λ, μ of the station strains see the diagonal of C (√(c33/ρ), √(c55/ρ), and √(c11/ρ) for horizontal qP; SH
+  √(c66/ρ), √(c44/ρ)): an interface is a jump in c33 or c55, not a change of orientation alone.
+- **Checks** (`test_anisotropy.jl`): the tensor of a TTI medium from `thomsen_cij` gives the TTI run, and an isotropic
+  tensor the isotropic run, to rounding (1e-15; 2D P-SV, SH, 3D; both solvers; with topography, an interface and on the
+  collocated grid an axis varying in space); TeleseismicWave in TTI layers likewise (1e-15 in 2D, 1e-12 in 3D). On the
+  staggered grid a triclinic tensor keeps the energy form (self-adjoint, negative definite), the operator on a plane wave
+  gives the Christoffel matrix to O(h²) (2.8 % at 250 m, 0.7 % at 125 m for a wavelength of 2 km), and both solvers agree
+  to 4–6 % (3D, 250 m, two triclinic layers and a hill).
+- **Cost.** In 3D the kernels read 21 constants per node instead of the moduli and angles of TTI: on Metal (Float32,
+  81 × 81 × 53 nodes) a step of the collocated solver costs 1.73 ms against 1.39 ms with TTI, on the CPU 12.5 against 15.4
+  ms. The setup of the staggered solver holds 2 × 21 node arrays more (Float64).
+- **Teleseismic waves** ([`TeleseismicWave`](@ref)) in layers of general tensors, on both solvers (2D and 3D): the
+  incoming field of anisotropic layers takes the tensor of each layer. Along the box boundary the model must be
+  horizontally layered in all constants. In 2D the background is solved in 3D: the column outside the box needs a
+  positive definite 6×6 tensor, also the constants out of the x-z plane (c22, c12, c23, c25, c44, c46, c66 for P-SV).
+- **Not yet** (errors): attenuation (`Qp`, `Qs`; a `DistributedModel` with `attenuation = false`), misfit gradients and
+  Born modelling, fluids (c44 = c55 = c66 = 0: the tensor must be positive definite at every node), Cartesian grids, the
+  resolution warning of `simulate` (skipped). A `DistributedModel` returns `rho` and the constants and is created with
+  `anisotropy = true`.
 
 ## Finer cells near the surface
 

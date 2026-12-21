@@ -47,6 +47,8 @@ flatten_earth
 flatten_depth
 reference_model
 add_attenuation
+thomsen_cij
+rotate_cij
 max_frequency
 points_per_wavelength
 grid_spacing

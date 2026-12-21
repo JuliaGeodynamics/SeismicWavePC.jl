@@ -126,7 +126,8 @@ The fewest grid points per wavelength at the frequency `fmax` [Hz] (e.g. from [`
 `model` (a `CartData`, also a deformed mesh or a grid stretched in depth): at each node the wavelength `v/fmax` of the
 slowest wave there (S, P in water; air is skipped) divided by the largest distance to a neighbouring node. `at` is a
 named tuple with the position `(x, y, z)`, velocity `v` and spacing `h` of the worst node. In anisotropic media the velocities
-are those of the model fields (along the symmetry axis).
+are those of the model fields (along the symmetry axis); a general elastic tensor (`c11` … `c66`, no `vp`, `vs`) is not
+supported (`simulate` skips its resolution check for such models).
 
 Below about 5 points per wavelength the numerical dispersion of both solvers grows quickly. Waves that travel many
 wavelengths need more (8 to 10 points per wavelength).

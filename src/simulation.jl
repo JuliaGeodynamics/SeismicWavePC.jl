@@ -89,7 +89,8 @@ Run a visco-elastic wave propagation simulation (OpenSWPC algorithm) on the velo
 `model` is a `CartData` (coordinates in km, z up; constant spacing in x and y, constant or smoothly varying in z) with
 fields `rho` [kg/m³], `vp`, `vs` [km/s] and optionally `Qp`, `Qs` (default: no attenuation) and the Thomsen parameters
 `epsilon`, `delta`, `gamma` (VTI anisotropy; `vp`, `vs` are then vertical velocities; on curvilinear grids also `tilt`,
-`azimuth` [°]: a tilted symmetry axis, TTI). Cells with `vp = vs = 0` are
+`azimuth` [°]: a tilted symmetry axis, TTI; or, on curvilinear grids, instead of `vp`, `vs` a general elastic tensor `c11`
+… `c66` [GPa], elastic: see [`thomsen_cij`](@ref) and the documentation of the models). Cells with `vp = vs = 0` are
 air: the free surface and topography follow from that. Cells with `vs = 0` and `vp > 0` are water. A `CartData` of size
 `(nx, 1, nz)` gives a 2D simulation in the x-z plane. A model too large to hold as a whole is given as a
 [`DistributedModel`](@ref), of which every MPI process builds only its own subdomain.
