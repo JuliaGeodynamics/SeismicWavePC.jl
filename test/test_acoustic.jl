@@ -57,10 +57,6 @@ end
         @test_throws "interpolation" simulate(f; kw..., sources=src, interpolation=:sinc)
         @test_throws "Born" born(f, f; kw..., sources=src)
         @test_throws "derivatives" simulate(f; kw..., sources=src, derivatives=true)
-        mesh = curvilinear_mesh(range(-5, 5, length=41), [x -> 0.3exp(-x^2)]; dz=0.25, bottom=-5)
-        o = ones(size(mesh.z.val))
-        cv = addfield(mesh, (; rho=1000 .* o, vp=1.5 .* o))
-        @test_throws "PML" simulate(cv; kw..., sources=src, absorber=:pml, sbp=:staggered)
     end
 
     # acoustic = elastic with vs = 0, to rounding: pressure = -σxx, volumetric strain = εxx + εzz
@@ -90,7 +86,7 @@ end
     end
 
     @testset "staggered SBP 2D = elastic fluid" begin
-        for absorber in (:impedance, :cerjan)
+        for absorber in (:impedance, :cerjan, :pml, :mpml)
             a, e = cv_pair(:staggered; absorber)
             late = compare(a, e)
             println("staggered SBP 2D, $absorber: max relative v error ", maximum(abs, a.v .- e.v) / maximum(abs, e.v), ", late/peak ", late)
@@ -154,7 +150,7 @@ end
 
     # 3D, curvilinear: the metric terms in y and the interface terms (a hill, a curved interface), against the elastic fluid
     @testset "curvilinear 3D = elastic fluid" begin
-        for (sbp, absorber) in ((:collocated, :impedance), (:collocated, :pml), (:staggered, :impedance))
+        for (sbp, absorber) in ((:collocated, :impedance), (:collocated, :pml), (:staggered, :impedance), (:staggered, :pml))
             m = curvilinear_mesh(range(-3, 3, length=31), range(-3, 3, length=31), [(x, y) -> 0.4exp(-x^2 - y^2), (x, y) -> -1.5 + 0.2sin(x)];
                                  dz=0.2, bottom=-5, sbp)
             low = m.z.val .< -1.5 .+ 0.2 .* sin.(m.x.val)

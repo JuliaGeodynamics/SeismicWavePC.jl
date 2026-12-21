@@ -209,10 +209,7 @@ function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
         s isa MomentTensorSource && !isotropic(s.M, size(model)[2] == 1 ? 2 : 3) &&
             no("an acoustic medium radiates only the isotropic part of a moment tensor; use ExplosionSource")
     end
-    curvilinear = acoustic_curvilinear(model, grid)
-    curvilinear && get(kwargs, :sbp, :collocated) === :staggered && get(kwargs, :absorber, :impedance) in (:pml, :mpml) &&
-        no("sbp = :staggered: absorber = :impedance, :cerjan or :none (no PML yet)")
-    !curvilinear && interpolation !== :cell && no("interpolation = :cell (no :sinc yet)")
+    !acoustic_curvilinear(model, grid) && interpolation !== :cell && no("interpolation = :cell (no :sinc yet)")
     return nothing
 end
 

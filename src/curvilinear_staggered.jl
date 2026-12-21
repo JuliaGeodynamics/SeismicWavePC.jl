@@ -266,9 +266,10 @@ end
 
 # Acoustic (wave = :acoustic): the P-SV layout with μ = 0, the pressure P (positive in compression) in the cells (σxx = σzz
 # = -P), no σxz; Ṗ = -K (exx + ezz), M v̇ = 𝔅ₙᵀ W P (the normal-strain part of 𝔅). K: the cell modulus of the P-SV kernels.
-"The pressure update P -= dt K (exx + ezz) in the cell (i, k)."
-@inline Base.@propagate_inbounds function ssac_pressure!(F, G, dt, i, k)
-    exx, ezz = ss_normal_strain(F, G, i, k)
+"The pressure update P -= dt K (exx + ezz) in the cell (i, k) (`_pml!`: the strain rates stretched in a region `L` of the PML)."
+@inline Base.@propagate_inbounds ssac_pressure!(F, G, dt, i, k) = ssac_pressure_pml!(F, G, dt, nothing, i, k)
+@inline Base.@propagate_inbounds function ssac_pressure_pml!(F, G, dt, L, i, k)
+    exx, ezz = ss_normal_strain(F, G, L, i, k)
     F.P[i, k] -= G.K[i, k] * (exx + ezz) * dt
     return nothing
 end
@@ -283,22 +284,47 @@ end
     Qx[i, k] = s / 4
     return nothing
 end
-"The momentum update M v̇ = 𝔅ₙᵀ W P, with the impedance damping implicit (as `ssbp_momentum!`)."
-@inline Base.@propagate_inbounds function ssac_momentum!(F, G, dt, damp, i, k)
-    (; Vx, Vz, P, Qx) = F
+"The momentum update M v̇ = 𝔅ₙᵀ W P, with the impedance damping implicit (as `ssbp_momentum!`; `_pml!`: in a region `L`)."
+@inline Base.@propagate_inbounds ssac_momentum!(F, G, dt, damp, i, k) = ssac_momentum_pml!(F, G, dt, damp, nothing, i, k)
+@inline Base.@propagate_inbounds function ssac_momentum_pml!(F, G, dt, damp, L, i, k)
+    (; Vx, Vz, Qx) = F
     nx, nz = size(Qx)
     T = eltype(Vx)
     if k < nz
-        r = ss_dcvT(a -> @inbounds(G.AWc[a, k] * P[a, k]), i, nx, T) + ss_dvcT(q -> @inbounds(Qx[i, q]), k, nz, T)
+        r = ssac_rx(F, G, L, i, k, T)
         d = damp ? ss_edge(G.ax, i, k, nx) * dt / 2 : zero(T)
         Vx[i, k] = ((1 - d) * Vx[i, k] + dt * G.iMx[i, k] * r) / (1 + d)
     end
     if i < nx
-        r = ss_dcvT(q -> @inbounds(G.CWc[i, q] * P[i, q]), k, nz, T)
+        r = ssac_rz(F, G, L, i, k, T)
         d = damp ? ss_edge(G.az, i, k, nx - 1) * dt / 2 : zero(T)
         Vz[i, k] = ((1 - d) * Vz[i, k] + dt * G.iMz[i, k] * r) / (1 + d)
     end
     return nothing
+end
+"𝔅ₙᵀ W P at the vx point (i, k) (`L`: stretched along x in a region of the PML, memory `vxx`)."
+@inline Base.@propagate_inbounds function ssac_rx(F, G, ::Nothing, i, k, ::Type{T}) where {T}
+    (; P, Qx) = F
+    nx, nz = size(Qx)
+    return ss_dcvT(a -> @inbounds(G.AWc[a, k] * P[a, k]), i, nx, T) + ss_dvcT(q -> @inbounds(Qx[i, q]), k, nz, T)
+end
+@inline Base.@propagate_inbounds function ssac_rx(F, G, L, i, k, ::Type{T}) where {T}
+    P = F.P
+    nx, nz = size(F.Qx)
+    BW = L.q.BWc
+    X = ss_dcvT(a -> @inbounds(G.AWc[a, k] * P[a, k]), i, nx, T) + ss_dvcT(b -> @inbounds(ss_qxx(BW, P, i, b, nx, nz)), k, nz, T)
+    gx, gz = L.px[i], ss_zp(L, i, k, 0, 1)
+    return ss_stretch(L.vxx, ss_mem(L, i, k), gx, gz[1], L, X)
+end
+"𝔅ₙᵀ W P at the vz point (i, k) (`L`: stretched along z, memory `vzz`)."
+@inline Base.@propagate_inbounds function ssac_rz(F, G, ::Nothing, i, k, ::Type{T}) where {T}
+    P = F.P
+    return ss_dcvT(q -> @inbounds(G.CWc[i, q] * P[i, q]), k, size(F.Qx, 2), T)
+end
+@inline Base.@propagate_inbounds function ssac_rz(F, G, L, i, k, ::Type{T}) where {T}
+    Z = ssac_rz(F, G, nothing, i, k, T)
+    gx, gz = L.pxc[i], ss_zp(L, i, k, 1, 0)
+    return ss_stretch(L.vzz, ss_mem(L, i, k), gz, gx[1], L, Z)
 end
 "The volumetric strain of the stations, -P/K."
 @inline ss_strain_ac(σ, g) = (-σ[1] / g[1],)
@@ -715,8 +741,8 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     me = par === nothing ? 0 : par.me
     verbose = verbose && me == 0
     kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump, par, δm, tilted)
-    wave === :acoustic && (!isempty(tws) || absorber in (:pml, :mpml) || snapshots !== nothing) &&
-        error("sbp = :staggered, wave = :acoustic: no TeleseismicWave, PML or snapshot planes (yet)")
+    wave === :acoustic && (!isempty(tws) || snapshots !== nothing) &&
+        error("sbp = :staggered, wave = :acoustic: no TeleseismicWave or snapshot planes (yet)")
     O = dims == 3 ? ssbp3_operators(model; kw..., acoustic=wave === :acoustic) : wave === :sh ? ssbp_sh_operators(model; kw...) :
         wave === :acoustic ? ssbp_acoustic_operators(model; kw...) : ssbp_operators(model; kw...)
     (; N, gax, Zm, F, vel, str, momentum!, stress!, off, gsz, ownr) = O
@@ -1232,11 +1258,14 @@ function ssbp_acoustic_operators(model::Union{CartData,DistributedModel}; absorb
     own = part.own                                            # (MPI: the stages on the own nodes ± their level)
     momentum!(dtT, damp, sp=nothing) = ssac_momentum_on!(backend, F, G, dtT, damp, nd, own)
     stress!(vc, dtT, sp=nothing) = ssac_stress_on!(backend, F, G, dtT, nd, own)
+    ranges(R) = ((dtT, damp, sp=nothing) -> ssac_momentum_on!(backend, F, G, dtT, damp, nd, R),       # (the PML, `ssbp_pml`)
+                 (vc, dtT, sp=nothing) -> ssac_stress_on!(backend, F, G, dtT, nd, R))
     tc = (true, true)
     return merge((; N=2, gax=(gxg,), velk=((false, true), (true, false)), strk=(tc,), fcol=(1, 3), iM=(iMx, iMz), mcol=((1, 3),),
                   iW=(1 ./ Jc,), grec=(loc(K),), greck=(tc,), rec_strain=ss_strain_ac, vnames=(:x, :z), snames=(:p,), ksponge=nothing,
                   nx, nz, gx, Zm, Zw, rows, attenuation=false, tti=false, ts, F, G, vel, str, ckfields=(:Vx, :Vz, :P), momentum!, stress!,
-                  iMx, iMz, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, host=(; S2, Wx, Wz, absorber)), ss_layout(part))
+                  ranges, pmlmem=(s=(:exx, :ezz), m=(:vxx, :vzz)), iMx, iMz, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z,
+                  host=(; S2, Wx, Wz, absorber)), ss_layout(part))
 end
 "Acoustic: v += dt M⁻¹ 𝔅ₙᵀ W P (`damp`: with the impedance terms; on the whole grid, `R = nothing`, or the ranges `R`)."
 function ssac_momentum_on!(backend, F, G, dtT, damp, nd, R=nothing)
