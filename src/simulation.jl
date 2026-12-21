@@ -143,7 +143,7 @@ Keyword arguments
 """
 function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolation=:cell, free_surface=:openswpc, grid=:auto,
                   derivatives=false, dh=nothing, check_resolution=true, kwargs...)
-    check_resolution && model isa CartData && !has_cij(model.fields) && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
+    check_resolution && model isa CartData && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
     derivatives && return simulate_derivatives(model, dh; wave, interpolation, free_surface, grid, kwargs...)
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
     if (model isa CartData && (grid === :curvilinear || (grid === :auto && is_curvilinear(model)))) || (model isa DistributedModel && is_curvilinear(model))

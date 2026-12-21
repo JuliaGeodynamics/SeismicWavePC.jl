@@ -96,7 +96,7 @@ end
     function compare(mesh, lay, srcs, sts; kw...)
         iso, th0 = lay(mesh)
         th = size(mesh.z.val, 2) == 1 ? Base.structdiff(th0, NamedTuple{(:azimuth,)}) : th0
-        run(f; o...) = simulate(addfield(mesh, f); grid=:curvilinear, T=Float64, verbose=false, sources=srcs, stations=sts, kw..., o...)
+        run(f; o...) = simulate(addfield(mesh, f); grid=:curvilinear, T=Float64, verbose=false, check_resolution=false, sources=srcs, stations=sts, kw..., o...)
         rt, ri = run(merge(iso, th)), run(iso)
         return rel(run(cijof(iso, th); dt=rt.t[2] - rt.t[1]).v, rt.v), rel(run(cijof(iso, (;)); dt=ri.t[2] - ri.t[1]).v, ri.v)
     end
@@ -205,8 +205,8 @@ end
     srcx = DoubleCoupleSource(-1.0, 0.5, -5.5; Mw=3.0, strike=30, dip=60, rake=70, trise=2.0)
     stsx = [Station("a", 2.5, 1.5, 0.0; surface=true), Station("c", -3.0, -2.0, -6.5)]
     mk(sbp) = (m = curvilinear_mesh(range(-7, 7, length=57), range(-7, 7, length=57), [hill3, moho3]; dz=0.25, bottom=-11, sbp); addfield(m, tlay(m)))
-    rc = simulate(mk(:collocated); grid=:curvilinear, tmax=5.6, sources=srcx, stations=stsx, T=Float32, verbose=false)
-    rs = simulate(mk(:staggered); grid=:curvilinear, sbp=:staggered, tmax=5.6, sources=srcx, stations=stsx, T=Float32, verbose=false)
+    rc = simulate(mk(:collocated); grid=:curvilinear, tmax=5.6, sources=srcx, stations=stsx, T=Float32, verbose=false, check_resolution=false)
+    rs = simulate(mk(:staggered); grid=:curvilinear, sbp=:staggered, tmax=5.6, sources=srcx, stations=stsx, T=Float32, verbose=false, check_resolution=false)
     at3(r, u) = [(j = clamp(searchsortedlast(r.t, τ), 1, length(r.t) - 1); u[j] + (u[j+1] - u[j]) * (τ - r.t[j]) / (r.t[j+1] - r.t[j])) for τ in 0.05:0.01:5.5]
     for s in 1:2
         a, b = reduce(vcat, at3(rs, rs.v[:, c, s]) for c in 1:3), reduce(vcat, at3(rc, rc.v[:, c, s]) for c in 1:3)
@@ -220,7 +220,7 @@ end
         iso = (; rho=ifelse.(low, 2800.0, 2400.0), vp=ifelse.(low, 6.0, 4.0), vs=ifelse.(low, 3.4, 2.3))
         th = (; epsilon=ifelse.(low, 0.1, 0.2), delta=ifelse.(low, 0.03, 0.05), gamma=ifelse.(low, 0.08, 0.15), tilt=ifelse.(low, -20.0, 35.0),
               (size(low, 2) > 1 ? (; azimuth=ifelse.(low, 60.0, -30.0)) : (;))...)
-        run(f; o...) = simulate(addfield(mesh, f); grid=:curvilinear, sbp, absorber=:none, T=Float64, verbose=false, sources=w, stations=sts, kw..., o...)
+        run(f; o...) = simulate(addfield(mesh, f); grid=:curvilinear, sbp, absorber=:none, T=Float64, verbose=false, check_resolution=false, sources=w, stations=sts, kw..., o...)
         rt = run(merge(iso, th))
         return rel(run(cijof(iso, th); dt=rt.t[2] - rt.t[1]).v, rt.v)
     end
@@ -244,7 +244,7 @@ end
     o2 = ones(size(m2.z.val))
     iso2, th2 = smooth(m2)
     cm = addfield(m2, cijof(iso2, Base.structdiff(th2, NamedTuple{(:azimuth,)})))
-    ek = (; grid=:curvilinear, tmax=0.1, sources=mt2, verbose=false)
+    ek = (; grid=:curvilinear, tmax=0.1, sources=mt2, verbose=false, check_resolution=false)
     with2(f) = CartData(cm.x.val, cm.y.val, cm.z.val, merge(cm.fields, f))
     @test_throws "cannot be combined with epsilon" simulate(with2((; gamma=0.1 .* o2)); ek...)
     @test_throws "replace vp and vs" simulate(with2((; vp=iso2.vp)); ek...)
@@ -261,6 +261,11 @@ end
     @test_throws "needs grid = :curvilinear" simulate(cm; ek..., grid=:staggered, dt=0.01, nt=1)
     @test_throws "no misfit gradients" misfit_gradient(cm, simulate(cm; ek..., stations=st2); grid=:curvilinear, tmax=0.1, sources=mt2)
     @test_throws "no Born" born(cm, cm; grid=:curvilinear, tmax=0.1, sources=mt2, stations=st2)
+    # the resolution helpers take √(c55/ρ), √(c33/ρ) (an isotropic tensor: vs, vp); no Q for a general tensor
+    ci, mi = addfield(m2, cijof(iso2, (;))), addfield(m2, iso2)
+    @test points_per_wavelength(ci, 2.0)[1] ≈ points_per_wavelength(mi, 2.0)[1] rtol = 1e-12
+    @test grid_spacing(ci, 2.0) ≈ grid_spacing(mi, 2.0) rtol = 1e-12
+    @test_throws "no Qp, Qs" add_attenuation(cm)
     X1, Z1 = m2.x.val[:, 1, 1], m2.z.val
     dm(; kw...) = DistributedModel((ix, iy) -> merge(map(A -> A[ix, iy, :], cm.fields), (; Z=Z1[ix, iy, :])), X1, [0.0], size(cm)[3]; kw...)
     @test_throws "no Qp, Qs" simulate(dm(; anisotropy=true); ek..., grid=:auto)

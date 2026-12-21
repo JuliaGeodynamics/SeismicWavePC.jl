@@ -60,6 +60,7 @@ Water and air (`vs = 0`) get `Qp = Qs = Inf` (no attenuation). Q is constant bet
 of [`simulate`](@ref).
 """
 function add_attenuation(model::CartData; Qs=vs -> 50vs, Qp=Qs -> 2Qs)
+    has_cij(model.fields) && error("a general elastic tensor (c11 … c66) is elastic: no Qp, Qs")
     vs = model.fields.vs
     qs = map(v -> v > 0 ? Float64(Qs(v)) : Inf, vs)
     qp = map((v, q) -> v > 0 ? Float64(Qp(q)) : Inf, vs, qs)
@@ -113,9 +114,14 @@ function max_frequency(sources; stf=:kupper, level=0.05)
     return f
 end
 
-"The S velocity (P in fluids) at every node of the model, 0 in air."
+"""
+The S velocity (P in fluids) at every node of the model, 0 in air. A general tensor (`c11` … `c66` [GPa]): the speeds
+√(c55/ρ), √(c33/ρ) that the solvers take for it (`cij_columns`; ρ in g/cm³ if below 100, as `density_scale` assumes).
+"""
 function slowest_velocity(model::CartData)
-    vp, vs = model.fields.vp, model.fields.vs
+    f = model.fields
+    speed(k) = (u = maximum(f.rho) < 100 ? 1.0 : 1e3; @. sqrt(u * $get(f, k, 0.0) / f.rho))
+    vp, vs = has_cij(f) ? (speed(:c33), speed(:c55)) : (f.vp, f.vs)
     return map((p, s) -> s > 0 ? Float64(s) : Float64(max(p, 0)), vp, vs)
 end
 
@@ -126,8 +132,8 @@ The fewest grid points per wavelength at the frequency `fmax` [Hz] (e.g. from [`
 `model` (a `CartData`, also a deformed mesh or a grid stretched in depth): at each node the wavelength `v/fmax` of the
 slowest wave there (S, P in water; air is skipped) divided by the largest distance to a neighbouring node. `at` is a
 named tuple with the position `(x, y, z)`, velocity `v` and spacing `h` of the worst node. In anisotropic media the velocities
-are those of the model fields (along the symmetry axis); a general elastic tensor (`c11` … `c66`, no `vp`, `vs`) is not
-supported (`simulate` skips its resolution check for such models).
+are those of the model fields (along the symmetry axis); for a general elastic tensor (`c11` … `c66`) √(c55/ρ) and
+√(c33/ρ), the speeds of the solvers for it.
 
 Below about 5 points per wavelength the numerical dispersion of both solvers grows quickly. Waves that travel many
 wavelengths need more (8 to 10 points per wavelength).
