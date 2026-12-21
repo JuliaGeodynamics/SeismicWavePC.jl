@@ -1,6 +1,6 @@
 # Purely acoustic solver (wave = :acoustic) on all three grids: equal to the elastic solver with vs = 0 (2D), against the
 # exact solution of a half-space (3D), and the errors for what it does not support.
-using SeismicWavePC, GeophysicalModelGenerator, Test
+using SeismicWavePC, GeophysicalModelGenerator, Test, Random
 
 "The fields `rho`, `vp` of `m`, with `vs = 0` and no Q: the same medium for the elastic solver (fluid)."
 fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
@@ -260,6 +260,58 @@ end
             println("Born ($name): relative error against the central difference, v ", ev, ", pressure ", ep)
             @test ev < 1e-6 && ep < 1e-6
         end
+    end
+
+    # misfit gradients (rho, vp): central differences of the misfit, the elastic gradient of the vs = 0 model, the dot test
+    # against Born (⟨J δm, r⟩ = ⟨δm, Jᵀ r⟩), the source gradients
+    perturbed(m, field, I, d) = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, NamedTuple{(field,)}(((A = copy(m.fields[field]); A[I] += d; A),))))
+    slower(m) = CartData(m.x.val, m.y.val, m.z.val, merge(m.fields, (; vp=m.fields.vp .* 0.97)))
+    function dot_test(m, δ, kw)
+        d0, δd = born(m, CartData(m.x.val, m.y.val, m.z.val, δ); kw...)
+        r = randn(Random.MersenneTwister(1), size(d0.v))
+        g = misfit_gradient(m, d0; Base.structdiff(kw, NamedTuple{(:stations,)})..., misfit=(syn, obs, t) -> (sum(r .* syn), r))[2]
+        return sum(δd.v .* r), sum(k -> sum(g.fields[k] .* δ[k]), keys(δ))
+    end
+    @testset "misfit gradient (staggered Cartesian)" begin
+        m = fluid(test_model(:psv))
+        src = ExplosionSource(-0.3, 0.0, -1.0; M0=1e12, trise=0.3)
+        st = test_stations(:psv)
+        kw = (; wave=:acoustic, dt=DT, nt=150, sources=src, T=Float64)
+        obs = simulate(slower(m); kw..., stations=st, verbose=false)
+        misfit(mm; s=src) = (r = simulate(mm; kw..., sources=s, stations=st, verbose=false); sum(abs2, r.v .- obs.v) / 2)
+        J, g, sg = misfit_gradient(m, obs; kw...)
+        @test J ≈ misfit(m) && keys(g.fields) == (:rho, :vp)
+        I = CartesianIndex(110, 1, 75)
+        for (field, h) in ((:vp, 1e-4), (:rho, 1e-1))
+            fd = (misfit(perturbed(m, field, I, h)) - misfit(perturbed(m, field, I, -h))) / 2h
+            println("Cartesian gradient, $field: adjoint ", g.fields[field][I], ", central difference ", fd)
+            @test g.fields[field][I] ≈ fd rtol = 1e-4
+        end
+        ge = misfit_gradient(m, obs; Base.structdiff(kw, NamedTuple{(:wave,)})...)[2]          # (the elastic solver, vs = 0)
+        println("Cartesian gradient = elastic fluid: ", maximum(k -> maximum(abs, g.fields[k] .- ge.fields[k]) / maximum(abs, ge.fields[k]), (:rho, :vp)))
+        @test g.fields.rho ≈ ge.fields.rho rtol = 1e-6
+        @test g.fields.vp ≈ ge.fields.vp rtol = 1e-6
+        fdM0 = (misfit(m; s=ExplosionSource(src.x, src.y, src.z; M0=src.M0 * (1 + 1e-4), trise=src.trise)) -
+                misfit(m; s=ExplosionSource(src.x, src.y, src.z; M0=src.M0 * (1 - 1e-4), trise=src.trise))) / (2e-4 * src.M0)
+        fdx = (misfit(m; s=ExplosionSource(src.x + 0.05, src.y, src.z; M0=src.M0, trise=src.trise)) -
+               misfit(m; s=ExplosionSource(src.x - 0.05, src.y, src.z; M0=src.M0, trise=src.trise))) / 0.1
+        @test sg[1].M0 ≈ fdM0 rtol = 1e-5
+        @test sg[1].x ≈ fdx rtol = 0.05                     # (the tolerance of the elastic test: from the neighbour cells)
+        X, Z = m.x.val, m.z.val
+        bump(c, w) = @. exp(-((X - c[1])^2 + (Z - c[2])^2) / w^2) * (m.fields.vp > 0)
+        δ = (; rho=200 .* bump((0.3, -1.0), 0.4), vp=0.3 .* bump((-0.5, -1.6), 0.5))
+        for absorber in (:pml, :mpml)                       # (400 steps: the waves in the absorbers)
+            a, b = dot_test(m, δ, (; kw..., nt=400, stations=st, absorber))
+            println("Cartesian dot test ($absorber): ", a, " ", b)
+            @test a ≈ b rtol = 1e-10
+        end
+        m3 = fluid(test_model(:p3d))
+        X3, Y3, Z3 = m3.x.val, m3.y.val, m3.z.val
+        δ3 = (; rho=200 .* exp.(-((X3 .- 0.2) .^ 2 .+ Y3 .^ 2 .+ (Z3 .+ 1) .^ 2) ./ 0.2) .* (m3.fields.vp .> 0),
+              vp=0.3 .* exp.(-(X3 .^ 2 .+ (Y3 .- 0.2) .^ 2 .+ (Z3 .+ 1.4) .^ 2) ./ 0.3) .* (m3.fields.vp .> 0))
+        a, b = dot_test(m3, δ3, (; kw..., nt=100, sources=ExplosionSource(0.0, 0.0, -1.0; M0=1e15, trise=0.3), stations=test_stations(:p3d)))
+        println("Cartesian 3D dot test: ", a, " ", b)
+        @test a ≈ b rtol = 1e-10
     end
 
     # 3D, curvilinear: the metric terms in y and the interface terms (a hill, a curved interface), against the elastic fluid
