@@ -4,7 +4,8 @@
 
 `simulate` returns [`Seismograms`](@ref): `result.t` (times), `result.v` (velocity [m/s]), `result.u` (displacement [m]),
 `result.stress` [Pa] and `result.strain`, each as `[it, component, station]`, with z positive up; `result["name"]` gives the
-velocities of one station.
+velocities of one station. With `wave = :acoustic` the stress has a single component, the pressure (positive in compression,
+`result.tensor_components == (:p,)`), and the strain is the volumetric strain.
 
 **SAC files.** [`write_sac`](@ref)`(result, dir)` writes SAC files as OpenSWPC does (`swpc.3d.<station>.Vx.sac`, …, in
 nm/s), with x east, y north and z up. For receiver functions and other codes that read SAC (ObsPy, SAC, rf), the keywords

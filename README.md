@@ -54,6 +54,11 @@ gradients for full-waveform inversion. It started as a Julia port of [OpenSWPC](
   `:mpml`: on a flat model 0.1–0.5 % reflections (M-PML 3–6 %) against 10–20 % of the sponge, 0.5 % with a hill over a flat
   bottom; a curved bottom or topography within `na` nodes of the sides costs it its advantage; unstable cases stop with an
   error; no misfit gradients).
+- **Acoustic waves (`wave = :acoustic`):** pressure and velocity only, on the staggered grid and both curvilinear solvers,
+  2D and 3D: about 1.3–5× faster per step than the elastic solvers (up to about 8× on the staggered grid in 3D on the
+  CPU), with 40–60 % of their device memory in 3D (see Performance),
+  with explosions, forces, teleseismic and plane P waves, PML, MPI, GPUs, Born modelling, reciprocal Green's functions and
+  misfit gradients (also with teleseismic waves).
 - **Fast everywhere:** Julia threads (faster than OpenSWPC), GPUs from NVIDIA, AMD and Apple, and MPI for several GPUs or nodes.
 - **Any GMG model:** geology tools, geographic data, thermal models
   ([MagmaThermoKinematics.jl](https://github.com/boriskaus/MagmaThermoKinematics.jl)), phase diagrams

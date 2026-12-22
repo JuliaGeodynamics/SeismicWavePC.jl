@@ -101,6 +101,11 @@ function ExplosionSource(x, y, z; M0=nothing, Mw=nothing, t0=0.0, trise=1.0, stf
 end
 ExplosionSource(lon, lat, z, proj::ProjectionPoint; kwargs...) = ExplosionSource(project(lon, lat, z, proj)...; kwargs...)
 
+"The isotropic part (mean of the diagonal) of the moment tensor `M` (xx, yy, zz, yz, xz, xy) in `N` dimensions (2D: x, z)."
+isotropic_moment(M, N) = N == 2 ? (M[1] + M[3]) / 2 : (M[1] + M[2] + M[3]) / 3
+"Is the moment tensor `M` isotropic in `N` dimensions (no shear components, equal diagonal; 2D: xx and zz)?"
+isotropic(M, N) = M[4] == M[5] == M[6] == 0 && M[1] ≈ M[3] && (N == 2 || M[2] ≈ M[1])
+
 "The source time function as injected at the time step of time `t` (`dt`): `moment_rate`, and for `:delta` 1/dt in the
 step that contains `t0`."
 source_rate(stf, t, t0, tr, dt) = stf === :delta ? (t - dt / 2 <= t0 < t + dt / 2 ? 1 / dt : 0.0) : moment_rate(stf, t, t0, tr)

@@ -43,6 +43,49 @@ using Random: Xoshiro
     @test isempty(hot)
 end
 
+# The acoustic solver (wave = :acoustic): the staggered Cartesian grid
+@testset "type stability: acoustic" begin
+    m = test_model(:psv)
+    f = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
+    kw = (; dt=DT, nt=10, sources=ExplosionSource(0.0, 0.0, -1.0; M0=1e12, trise=0.3), stations=test_stations(:psv), verbose=false)
+    boundary = ("convert(::Array{Float64, 3}", "axis(", "CartData(", "format(", "fill_row!(", (VERSION < v"1.11" ? ("failed to optimize due to recursion",) : ())...)
+    # (also with a teleseismic wave)
+    for k in (kw, (; kw..., sources=TeleseismicWave(:p; angle=20.0, box=(-3.5, 3.5, -3.0), trise=0.3)))
+        reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) simulate(f, Val(:ac), Val(:cell), Val(false); k...))
+        hot = filter(r -> !any(b -> occursin(b, sprint(show, r)), boundary), reports)
+        foreach(r -> println(sprint(show, r)), hot)
+        @test isempty(hot)
+    end
+end
+
+# The acoustic kernels of the collocated curvilinear solver (they run on GPUs): one call at a boundary node with a block
+# below (all SAT branches) and one in the interior, 2D and 3D
+# (behind a function barrier, as below)
+kernel_allocated(f, args) = (f(args...); @allocated f(args...))
+@testset "type stability: acoustic kernels of the collocated curvilinear solver" begin
+    SW = SeismicWavePC
+    for T in (Float32, Float64), N in (2, 3)
+        dims = N == 2 ? (14, 14) : (14, 14, 14)
+        A() = rand(T, dims...) .+ 1
+        B = N == 2 ? (; V1=A(), V2=A(), P=A(), J=A(), Jx=A(), iρJ=A(), lam=A(), a1=A(), a2=A(), hξ=T(0.1), hη=T(0.1), ox=0, nxg=14, fluid=true) :
+                     (; V1=A(), V2=A(), V3=A(), P=A(), J=A(), Jx=A(), Jy=A(), iρJ=A(), lam=A(), a1=A(), a2=A(), a3=A(), hξ=T(0.1), hψ=T(0.1),
+                        hη=T(0.1), ox=0, oy=0, nxg=14, nyg=14, fluid=true)
+        nbr = N == 2 ? SW.neighbour_ac : SW.neighbour3_ac
+        mom, prs = N == 2 ? (SW.momentum_ac_cv!, SW.pressure_ac_cv!) : (SW.momentum3_ac_cv!, SW.pressure3_ac_cv!)
+        edge, int = N == 2 ? (Val(false), Val(:int)) : (Val((false, false, false)), Val((true, true, true)))
+        node(k) = N == 2 ? (1, k) : (1, 1, k)
+        for (f, args) in ((mom, (B, nbr(B), nothing, T(0.01), true, edge, node(1)...)), (mom, (B, nothing, nbr(B), T(0.01), true, edge, node(14)...)),
+                          (mom, (B, nothing, nothing, T(0.01), true, int, (N == 2 ? (7, 7) : (7, 7, 7))...)),
+                          (prs, (B, nbr(B), nbr(B), nothing, T(0.01), edge, node(1)...)),
+                          (prs, (B, nothing, nothing, nothing, T(0.01), int, (N == 2 ? (7, 7) : (7, 7, 7))...)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+            VERSION < v"1.11" || @test kernel_allocated(f, args) == 0   # 144-320 bytes on Julia 1.10 (CI), with no JET report
+        end
+    end
+end
+
 # The plane kernel of the curvilinear solver runs on GPUs, which cannot compile runtime dispatch (CUDA, Metal): SH, P-SV and
 # 3D, without and with the divergence and rotation (:ps)
 # (behind a function barrier: Julia 1.10's @allocated also counts the dynamic call with splatted arguments, 48 bytes)
@@ -349,6 +392,22 @@ divrot_allocated(P, PL) = @allocated PL.divrot!(P.backend, PL.D, PL.F, PL.G, PL.
             T === Float32 && @test !occursin("double", sprint(io -> code_llvm(io, f, typeof.((args..., I...)); debuginfo=:none)))
         end
     end
+    # acoustic (wave = :acoustic): the pressure, 2D and 3D
+    fl(m) = (o = ones(size(m.z.val)); addfield(m, (; rho=2600 .* o, vp=5.5 .* o, vs=0 .* o)))
+    for T in (Float32, Float64), (O, v, I) in ((SW.ssbp_acoustic_operators(fl(mesh); T), Val(:ac), (3, 4)),
+                                               (SW.ssbp3_operators(fl(mesh3); T, acoustic=true), Val(:ac3), (3, 4, 3)))
+        A = SW.ss_adjoint_ops(O, SW.KernelAbstractions.CPU(), v)
+        E, H, Y = map(copy, O.str), map(copy, O.str), map(copy, O.str)
+        dt = T(0.01)
+        adjoint_step_allocated(A, O.F, E, H, nothing, Y, dt)
+        @test adjoint_step_allocated(A, O.F, E, H, nothing, Y, dt) == 0
+        for (f, args) in ((SW.ssac_strains!, (E, O.F, O.G.Gp)), (SW.ssac_grad!, (A.g, H, E, O.G.Gp, dt)), (SW.ssac_const!, (Y, H, O.G.Gp)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args..., I...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+            T === Float32 && @test !occursin("double", sprint(io -> code_llvm(io, f, typeof.((args..., I...)); debuginfo=:none)))
+        end
+    end
 end
 
 # The adjoint of the source terms of a teleseismic wave (gradients, 2D P-SV and SH): the kernels with their new arguments
@@ -446,6 +505,8 @@ end
     pts = [ForceSource(2.0, 0.0, -5.0; fz=1e15, fx=5e14, trise=0.8), DoubleCoupleSource(-2.0, 0.0, -6.0; Mw=3.0, strike=0, dip=45, rake=90, trise=1.0)]
     sh = [ForceSource(2.0, 0.0, -5.0; fy=1e15, trise=0.8), MomentTensorSource(-2.0, 0.0, -6.0, 1e15, (0.0, 0.0, 0.0, 1.0, 0.0, 0.6); trise=1.0)]
     st = [Station("a", 3.0, 0.0, 0.0; surface=true), Station("b", -1.0, 0.0, -7.0)]
+    ac = [ForceSource(2.0, 0.0, -5.0; fz=1e15, fx=5e14, trise=0.8), ExplosionSource(-2.0, 0.0, -6.0; M0=1e15, trise=1.0)]
+    fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
     wave = TeleseismicWave(:p; angle=30.0, box=(-5.0, 5.0, -9.0), backazimuth=270.0, t0=1.5, trise=1.0)
     shwave = TeleseismicWave(:sh; angle=30.0, box=(-5.0, 5.0, -9.0), backazimuth=270.0, t0=1.5, trise=1.0)
     st3 = [Station("a", 2.0, 1.0, 0.0; surface=true), Station("b", -1.0, 2.0, -5.0)]
@@ -464,6 +525,14 @@ end
              "SH wave TTI Q body" => (med(flat; q=true, tti=true, body=true), (; sources=shwave, stations=st, wave=:sh)),
              "3D" => (med(mesh3; q=true), (; dims=3, sources=pts, stations=st3)),
              "3D wave" => (med(mesh3w), (; dims=3, sources=wave3, stations=st3)),
+             # (acoustic: the fluid of the same medium, an explosion and a force)
+             "acoustic" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic)),
+             "acoustic cerjan" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic, absorber=:cerjan, na=8)),
+             "acoustic 3D" => (fluid(med(mesh3)), (; dims=3, sources=ac, stations=st3, wave=:acoustic)),
+             "acoustic PML" => (fluid(med(hill)), (; sources=ac, stations=st, wave=:acoustic, absorber=:pml, na=6)),
+             "acoustic M-PML 3D" => (fluid(med(mesh3)), (; dims=3, sources=ac, stations=st3, wave=:acoustic, absorber=:mpml, na=4)),
+             "acoustic wave" => (fluid(med(flat)), (; sources=wave, stations=st, wave=:acoustic)),
+             "acoustic 3D wave" => (fluid(med(mesh3w)), (; dims=3, sources=wave3, stations=st3, wave=:acoustic)),
              # (snapshot planes: written at n = 0 only, the files allocate; the divergence and rotation on their own below)
              "planes" => (med(hill; tti=true), (; sources=pts, stations=st, snapshot_every=1000, snapshot_dir=mktempdir(),
                                                 snapshots=Snapshots(xz=true, quantities=(:v, :u, :ps)))),

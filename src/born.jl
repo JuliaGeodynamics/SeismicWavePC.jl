@@ -136,7 +136,7 @@ function (d::BornDriver)(s)
         B = Tan{FT}.(value.(Array(A)), FT.(δ[R...]))
         return copyto!(similar(A), B)
     end
-    medium = keys(δM)
+    medium = Tuple(k for k in keys(δM) if haskey(M, k))         # (acoustic: no mu, taup, taus)
     Mp = merge(map(plain, Base.structdiff(M, NamedTuple{medium})),
                map(k -> perturbed(getfield(M, k), getfield(δM, k)), NamedTuple{medium}(medium)))
     # (the source amplitudes in plain numbers, in windows of their own: source_window.jl)
@@ -151,7 +151,7 @@ function (d::BornDriver)(s)
     KernelAbstractions.synchronize(backend)
     rec_host = Array(rec)
     ns = (size(rec_host, 2) - 2nc) ÷ 2
-    tensor = s.mode === :psv ? (:xx, :zz, :xz) : s.mode === :sh ? (:yz, :xy) : (:xx, :yy, :zz, :yz, :xz, :xy)
+    tensor = s.mode in (:ac, :ac3d) ? (:p,) : s.mode === :psv ? (:xx, :zz, :xz) : s.mode === :sh ? (:yz, :xy) : (:xx, :yy, :zz, :yz, :xz, :xy)
     t = collect(s.tbeg .+ (0:s.nrec-1) .* (s.record_every * s.dt))
     function seismograms(part)
         traces = zeros(s.nrec, 2nc + 2ns, length(s.stations))

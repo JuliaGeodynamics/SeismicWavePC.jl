@@ -42,7 +42,7 @@ them on its own nodes (± the level of a stage, `tfs_level`) and adds them to it
 function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, tbeg, stf, density_unit, T)
     (; nx, nz, gx, gax, Zm, rows, F, dev, par, off, ownr) = ops
     FT = typeof(value(zero(T)))                         # (Born: the tables in plain numbers, the incoming field has no tangent)
-    sh = !haskey(F, :Vx)
+    sh, ac = !haskey(F, :Vx), haskey(F, :P)            # (SH; acoustic: v, P, a fluid background)
     sh && w.wave !== :sh && error("TeleseismicWave: SH simulations need wave = :sh")
     !sh && w.wave === :sh && error("TeleseismicWave: P-SV simulations need wave = :p or :sv")
     length(w.box) == 3 || error("TeleseismicWave: box needs 3 values in 2D")
@@ -62,7 +62,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
     (; zs, kB) = bg
     kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
     kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
-    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 2, sh, gax[1], nothing, dt, nt, tbeg, stf, FT)
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 2, sh, gax[1], nothing, dt, nt, tbeg, stf, FT; acoustic=ac)
     # the strips (vertex ranges (lo, ndr), not overlapping; global): the sides down to the bottom strip, and the bottom strip
     R = (((i1 - W - 1, kB + W), (2W + 1, nz - kB - W)), ((i2 - W - 1, kB + W), (2W + 1, nz - kB - W)),
          ((i1 - W - 1, kB - W - 1), (i2 - i1 + 2W + 1, 2W + 1)))
@@ -79,7 +79,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
             mine(i) || continue
             q = i + o - first(cx) + 1
             elastic[q, k] || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
-            (mat[q, k] isa NamedTuple || mat[q, k][3] > 0) || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
+            (ac || mat[q, k] isa NamedTuple || mat[q, k][3] > 0) || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
             k == nz && abs(Zm[i, nz] - zs) > 1e-3 * hz &&
                 error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $ir outside it)")
             tf_layered(bg, mat[q, k], zs - Zm[i, k], hz) ||
@@ -118,7 +118,8 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
         end
         return P
     end
-    Sh = sh ? (; y=points(0, 0), xy=points(1, 0), yz=points(0, 1)) : (; x=points(0, 1), z=points(1, 0), c=points(1, 1), v=points(0, 0))
+    Sh = sh ? (; y=points(0, 0), xy=points(1, 0), yz=points(0, 1)) : ac ? (; x=points(0, 1), z=points(1, 0), c=points(1, 1)) :
+              (; x=points(0, 1), z=points(1, 0), c=points(1, 1), v=points(0, 0))
     # at rest at the start: the incoming velocities zero in the box (MPI: at the own points, the largest of all processes)
     ins(P) = findall(n -> P.χ[n] == 1 && mine(P.i[n]), eachindex(P.i))
     vk = sh ? (Sh.y,) : (Sh.x, Sh.z)
@@ -156,6 +157,10 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
                     reset=(rst((:Sxy,), S.xy), rst((:Syz,), S.yz)), nadd=max(n...))
         stress = (fill=(grp((:Vy,), S.y),), nfill=n.y, add=(add((:Sxy,), Sa.xy), add((:Syz,), Sa.yz)), reset=(rst((:Vy,), S.y),),
                   nadd=max(n...))
+    elseif ac
+        momentum = (fill=(grp((:P,), S.c),), nfill=n.c, add=(add((:Vx,), Sa.x), add((:Vz,), Sa.z)), reset=(rst((:P,), S.c),), nadd=max(n...))
+        stress = (fill=(grp((:Vx,), S.x), grp((:Vz,), S.z)), nfill=max(n.x, n.z), add=(add((:P,), Sa.c),),
+                  reset=(rst((:Vx,), S.x), rst((:Vz,), S.z)), nadd=max(n...))
     else
         cs, vs = (:Sxx, :Szz), (:Sxz,)
         momentum = (fill=(grp(cs, S.c), grp(vs, S.v)), nfill=max(n.c, n.v), add=(add((:Vx,), Sa.x), add((:Vz,), Sa.z)),
@@ -164,7 +169,7 @@ function teleseismic_ssbp(w::TeleseismicWave, ops, model; absorber, na, dt, nt, 
                   reset=(rst((:Vx,), S.x), rst((:Vz,), S.z)), nadd=max(n...))
     end
     # (the updates of the solver on the scratch fields: functions, so the calls resolve at compile time)
-    mom_on!, str_on! = sh ? (sssh_momentum_on!, sssh_stress_on!) : (ssbp_momentum_on!, ssbp_stress_on!)
+    mom_on!, str_on! = sh ? (sssh_momentum_on!, sssh_stress_on!) : ac ? (ssac_momentum_on!, ssac_stress_on!) : (ssbp_momentum_on!, ssbp_stress_on!)
     c66at = sh ? [CartesianIndex(Int(Sh.xy.i[n]), Int(Sh.xy.k[n])) for n in eachindex(Sh.xy.i) if Sh.xy.c[n]] : nothing
     return (; active=true, F, Fi, sets, momentum, stress, mom_on!, str_on!, G=ops.G, nd=(nx, nz), R, S, n, tab, flip, dτ, info, c66at)
 end
@@ -312,6 +317,7 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     scratch in (:strips, :full) || error("TeleseismicWave: scratch = :strips or :full")
     par === nothing || scratch === :strips || error("TeleseismicWave: scratch = :full on one process (nproc = 1)")
     W, H, Wr = TFS_W, TFS_H, TFS_R
+    ac = haskey(F, :P)                                  # (acoustic: v, P, a fluid background)
     # the box in nodes: columns with x in [xmin, xmax] and y in [ymin, ymax], the row nearest to zmin (`tf_background`)
     cols(g, a, b) = (something(findfirst(>=(1e3a - 1e-6), g), length(g) + 1), something(findlast(<=(1e3b + 1e-6), g), 0))
     (i1, i2), (j1, j2) = cols(gax[1], w.box[1], w.box[2]), cols(gax[2], w.box[3], w.box[4])
@@ -327,7 +333,7 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     (; zs, kB) = bg
     kB > margin || error("TeleseismicWave: the bottom of the box must keep $margin nodes from the bottom")
     kB + W < nz || error("TeleseismicWave: the box must reach deeper than $W rows below the surface")
-    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 3, false, gax[1], gax[2], dt, nt, tbeg, stf, FT)
+    (; hz, zt, nreg, pv, tshift, τ0, dτ, tabs, flip, peak0) = tf_tables(w, bg, 3, false, gax[1], gax[2], dt, nt, tbeg, stf, FT; acoustic=ac)
     # the regions of half-width w (first and last node, global): the source terms in those of Wr, the checks of the model in
     # those of W (MPI: on the own nodes, `own`; global indices)
     regions(w) = (((i1 - w, j1 - w, kB + w + 1), (i1 + w, j2 + w, nz)), ((i2 - w, j1 - w, kB + w + 1), (i2 + w, j2 + w, nz)),
@@ -345,7 +351,7 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
             for k in kB-W:nz, (q, i) in enumerate(cx)
                 inR((i, j, k)) || continue
                 elastic[q, 1, k] || error("TeleseismicWave: the model must be elastic (no Qp, Qs) along the box boundary")
-                (mat[q, 1, k] isa NamedTuple || mat[q, 1, k][3] > 0) || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
+                (ac || mat[q, 1, k] isa NamedTuple || mat[q, 1, k][3] > 0) || error("TeleseismicWave: fluids (vs = 0) only inside the box, not along its boundary")
                 k == nz && abs(Zm[i-off[1], j-off[2], nz] - zs) > 1e-3 * hz &&
                     error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $((ir, jr)) outside it)")
                 tf_layered(bg, mat[q, 1, k], zs - Zm[i-off[1], j-off[2], k], hz) ||
@@ -422,10 +428,14 @@ function teleseismic_ssbp3(w::TeleseismicWave, ops, model; absorber, na, dt, nt,
     src(names, kd) = (map(n -> Fi[n], names), map(n -> tab[n], names), map(n -> flip[n], names), P[kd], Dk[kd])
     add(names, Pk) = (map(n -> F[n], names), map(n -> Fi[n], names), Pk.box)
     cs, es, vs = (:Sxx, :Syy, :Szz), ((:Syz,), (:Sxz,), (:Sxy,)), ((:Vx,), (:Vy,), (:Vz,))
-    momentum = (fill=(src(cs, :c), map(src, es, (:x, :y, :z))...), add=map(add, vs, (P.vx, P.vy, P.vz)),
+    momentum = ac ? (fill=(src((:P,), :c),), add=map(add, vs, (P.vx, P.vy, P.vz)), src=(Fi.P,)) :
+               (fill=(src(cs, :c), map(src, es, (:x, :y, :z))...), add=map(add, vs, (P.vx, P.vy, P.vz)),
                 src=map(n -> Fi[n], (cs..., :Syz, :Sxz, :Sxy)))
-    stress = (fill=map(src, vs, (:vx, :vy, :vz)), add=(add(cs, P.c), map(add, es, (P.x, P.y, P.z))...), src=map(n -> Fi[n], (:Vx, :Vy, :Vz)))
-    return (; active=true, F, Fi, store, Dk, sets, fillreg, addreg, momentum, stress, G=ops.G, nd, dτ, P, tab, flip,
+    stress = ac ? (fill=map(src, vs, (:vx, :vy, :vz)), add=(add((:P,), P.c),), src=map(n -> Fi[n], (:Vx, :Vy, :Vz))) :
+             (fill=map(src, vs, (:vx, :vy, :vz)), add=(add(cs, P.c), map(add, es, (P.x, P.y, P.z))...), src=map(n -> Fi[n], (:Vx, :Vy, :Vz)))
+    # (the updates of the solver on the scratch fields: functions, so the calls resolve at compile time)
+    mom_on!, str_on! = ac ? (ssac3_momentum_on!, ssac3_stress_on!) : (ssbp3_momentum_on!, ssbp3_stress_on!)
+    return (; active=true, F, Fi, store, Dk, sets, fillreg, addreg, momentum, stress, mom_on!, str_on!, G=ops.G, nd, dτ, P, tab, flip,
             info=merge(info, (; nodes_windows=2L, nodes_updates=2sum(((_, K, _),) -> prod(ext(K)), parts),
                                 scratch=sum(sizeof, store) + sum(D -> sizeof(D.parent), Dk))))
 end
@@ -481,14 +491,14 @@ launch for all parts and both passes."
 function tfs3_momentum!(backend, TS, t, dtT)
     τ = tf_steps(t / TS.dτ, typeof(value(dtT)))
     tfs_launch!(backend, tfs3_fill!, (TS.momentum.fill, τ), TS.fillreg)
-    ssbp3_momentum_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
+    TS.mom_on!(backend, TS.Fi, TS.G, dtT, false, TS.nd, TS.sets)
     tfs_launch!(backend, tfs3_add!, (TS.momentum.add, TS.momentum.src), TS.addreg)
 end
 "The TF/SF source terms of the stress update (3D): the incoming velocities at the time `t` [s]."
 function tfs3_stress!(backend, TS, t, dtT)
     τ = tf_steps(t / TS.dτ, typeof(value(dtT)))
     tfs_launch!(backend, tfs3_fill!, (TS.stress.fill, τ), TS.fillreg)
-    ssbp3_stress_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
+    TS.str_on!(backend, TS.Fi, TS.G, nothing, dtT, TS.nd, TS.sets)
     tfs_launch!(backend, tfs3_add!, (TS.stress.add, TS.stress.src), TS.addreg)
 end
 
@@ -515,13 +525,13 @@ others (the gradients: TTI needs 2). Checked with random numbers in the stage ar
 terms on the whole grid): one level less for q, the gradients (TTI) or the TTI cells is no longer exact.
 """
 tfs_level(f) = TFS_H - 1
-tfs_level(::Union{typeof(ssbp3_momentum!),typeof(ssbp3_stress!),typeof(ssbp3_tti_edges!)}) = 0
-tfs_level(::Union{typeof(ssbp3_q!),typeof(ssbp3_strain!),typeof(ssbp3_tti_cells!)}) = 1
+tfs_level(::Union{typeof(ssbp3_momentum!),typeof(ssbp3_stress!),typeof(ssbp3_tti_edges!),typeof(ssac3_momentum!),typeof(ssac3_pressure!)}) = 0
+tfs_level(::Union{typeof(ssbp3_q!),typeof(ssbp3_strain!),typeof(ssbp3_tti_cells!),typeof(ssac3_q!)}) = 1
 # (2D: the regions are the same at all levels, `teleseismic_ssbp`; the levels for ranges that differ, as those of processes)
 tfs_level(::Union{typeof(ssbp_momentum!),typeof(ssbp_stress!),typeof(ssbp_tti_vertices!),typeof(sssh_momentum!),
-                  typeof(sssh_stress!),typeof(sssh_tti_points!)}) = 0
+                  typeof(sssh_stress!),typeof(sssh_tti_points!),typeof(ssac_momentum!),typeof(ssac_pressure!)}) = 0
 tfs_level(::Union{typeof(ssbp_q!),typeof(ssbp_strain!),typeof(ssbp_tti_cells!),typeof(sssh_q!),typeof(sssh_strain!),
-                  typeof(sssh_tti_cells!)}) = 1
+                  typeof(sssh_tti_cells!),typeof(ssac_q!)}) = 1
 Base.@propagate_inbounds tfs_on(f::F, Fs, args, w, I::Vararg{Int,N}) where {F,N} = f(tfs_fields(Fs, w), args..., I...)
 @inline tfs_fields(Fi::NamedTuple, w::Tuple) = map(W -> tfw_at(W, w), Fi)
 @inline tfs_fields(Fs::Tuple{S,S}, s::Integer) where {S} = s == 0 ? Fs[1] : Fs[2]

@@ -255,9 +255,13 @@ ss_pmlf(::typeof(sssh_strain!)) = sssh_strain_pml!
 ss_pmlf(::typeof(ssbp3_momentum!)) = ssbp3_momentum_pml!
 ss_pmlf(::typeof(ssbp3_stress!)) = ssbp3_stress_pml!
 ss_pmlf(::typeof(ssbp3_strain!)) = ssbp3_strain_pml!
-const SS_PML_M = Union{typeof(ssbp_momentum!),typeof(sssh_momentum!),typeof(ssbp3_momentum!)}
+ss_pmlf(::typeof(ssac_momentum!)) = ssac_momentum_pml!
+ss_pmlf(::typeof(ssac_pressure!)) = ssac_pressure_pml!
+ss_pmlf(::typeof(ssac3_momentum!)) = ssac3_momentum_pml!
+ss_pmlf(::typeof(ssac3_pressure!)) = ssac3_pressure_pml!
+const SS_PML_M = Union{typeof(ssbp_momentum!),typeof(sssh_momentum!),typeof(ssbp3_momentum!),typeof(ssac_momentum!),typeof(ssac3_momentum!)}
 const SS_PML_S = Union{typeof(ssbp_stress!),typeof(ssbp_strain!),typeof(ssbp_tti_cells!),typeof(sssh_stress!),typeof(sssh_strain!),
-                       typeof(ssbp3_stress!),typeof(ssbp3_strain!)}
+                       typeof(ssbp3_stress!),typeof(ssbp3_strain!),typeof(ssac_pressure!),typeof(ssac3_pressure!)}
 ssbp_launch!(backend, f, args, nd, R::SSPML, cells) = foreach_cell!(backend, f, args, (cells ? R.c : R.v)[tfs_level(f)+1]...)
 ssbp_launch!(backend, f::SS_PML_M, args, nd, R::SSPML, cells) = foreach_region!(backend, ss_pmlf(f), args, R.m[tfs_level(f)+1])
 ssbp_launch!(backend, f::SS_PML_S, args, nd, R::SSPML, cells) = foreach_region!(backend, ss_pmlf(f), args, (cells ? R.sc : R.s)[tfs_level(f)+1])

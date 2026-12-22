@@ -33,8 +33,9 @@ Result of [`simulate`](@ref). Fields:
 - `u`: displacements [m], like `v`
 - `stress` [Pa] and `strain`: `stress[it, component, station]`, components along `tensor_components`
 - `stations`: the `Station`s
-- `components`: `(:x, :z)` (P-SV), `(:y,)` (SH) or `(:x, :y, :z)` (3D)
-- `tensor_components`: `(:xx, :zz, :xz)` (P-SV), `(:yz, :xy)` (SH) or `(:xx, :yy, :zz, :yz, :xz, :xy)` (3D)
+- `components`: `(:x, :z)` (P-SV), `(:y,)` (SH) or `(:x, :y, :z)` (3D; `wave = :acoustic` as P-SV or 3D)
+- `tensor_components`: `(:xx, :zz, :xz)` (P-SV), `(:yz, :xy)` (SH) or `(:xx, :yy, :zz, :yz, :xz, :xy)` (3D); `(:p,)` with
+  `wave = :acoustic`: the pressure [Pa, positive in compression] in `stress`, the volumetric strain in `strain`
 - `wavefield`: velocity field `V` [m/s] at the end of the simulation as `CartData` (on MPI rank 0; `nothing` elsewhere)
 - `div`, `curl`: with `simulate(...; derivatives = true)`, the divergence `div[it, station]` and the curl
   `curl[it, component, station]` (components x, y, z) of the velocity [1/s]; otherwise `nothing`
@@ -101,7 +102,16 @@ Keyword arguments
 - `stations = Station[]`; seismograms (velocity, displacement, stress, strain) are recorded every `record_every = 1` steps.
 - `interpolation = :cell`: sources and stations at the cell that contains them (as OpenSWPC), or `:sinc` at their exact
   position, between grid points (Kaiser-windowed sinc interpolation, Hicks 2002; strain is then still taken at the cell).
-- `wave = :psv`: `:psv` or `:sh`, for 2D models.
+- `wave = :psv`: `:psv` or `:sh`, for 2D models; or `:acoustic` (2D and 3D, all grids): a purely acoustic medium (fluid,
+  faster than the elastic solvers), pressure and velocity only. The model needs `rho` and `vp` (`vs`, `Qs`, `gamma` are
+  ignored; finite `Qp` and anisotropy are errors). Sources: `ExplosionSource` (or an isotropic `MomentTensorSource`: a
+  positive moment gives positive pressure), `ForceSource`, `TeleseismicWave(:p)` and `PlaneWave(:p)` (staggered grid);
+  the pressure [Pa, positive in compression] is `result.stress[:, 1, :]` (`tensor_components = (:p,)`), the volumetric
+  strain `result.strain[:, 1, :]`. Absorbers as for the elastic solvers (on curvilinear grids also the PML; with
+  `sbp = :staggered` experimental, as there). Also with a `DistributedModel`, [`born`](@ref) (δm: `rho`, `vp`),
+  [`reciprocal_green`](@ref) and [`misfit_gradient`](@ref) (`method = :adjoint`; the gradient fields `rho`, `vp`; also
+  with a `TeleseismicWave`). Not (yet) with attenuation, `method = :ad`, `derivatives`, netCDF `snapshots`, checkpoints,
+  `periodic` and `interpolation = :sinc`; `free_surface` and `dh` are ignored.
 - `grid = :auto`: a deformed 2D model (a terrain-following mesh, see [`curvilinear_mesh`](@ref)) runs on a curvilinear grid
   ([`SeismicWavePC.simulate_curvilinear`](@ref): SBP finite differences, the free surface at the true topography),
   any other on the staggered grid; `:curvilinear` or `:staggered` to choose. On curvilinear grids `sbp = :collocated`
@@ -143,10 +153,11 @@ Keyword arguments
 """
 function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolation=:cell, free_surface=:openswpc, grid=:auto,
                   derivatives=false, dh=nothing, check_resolution=true, kwargs...)
+    wave === :acoustic && return simulate_acoustic(model; interpolation, grid, derivatives, check_resolution, kwargs...)
     check_resolution && model isa CartData && haskey(kwargs, :sources) && warn_resolution(model, kwargs[:sources], get(kwargs, :stf, :kupper))
     derivatives && return simulate_derivatives(model, dh; wave, interpolation, free_surface, grid, kwargs...)
     grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
-    if (model isa CartData && (grid === :curvilinear || (grid === :auto && is_curvilinear(model)))) || (model isa DistributedModel && is_curvilinear(model))
+    if on_curvilinear(model, grid)
         return size(model)[2] == 1 ? simulate_curvilinear(model; wave, kwargs...) : simulate_curvilinear3d(model; kwargs...)
     end
     has_tilt(model) && error("a tilted symmetry axis (`tilt`, `azimuth`: TTI) needs grid = :curvilinear (also for flat surfaces)")
@@ -156,6 +167,61 @@ function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolat
     interpolation in (:cell, :sinc) || error("interpolation must be :cell or :sinc, got :$interpolation")
     free_surface in (:openswpc, :corners) || error("free_surface must be :openswpc or :corners, got :$free_surface")
     return simulate(model, Val(mode), Val(interpolation), Val(has_attenuation(model)), Val(has_anisotropy(model)), Val(free_surface); kwargs...)
+end
+
+"""
+A purely acoustic simulation (`simulate(model; wave = :acoustic)`): the solvers get a model with `rho`, `vp` and `vs = 0` (all
+fluid) and run kernels for the pressure and the velocities only.
+"""
+function simulate_acoustic(model; interpolation, grid, derivatives, check_resolution, kwargs...)
+    acoustic_checks(model, interpolation, grid, derivatives, kwargs)
+    m = acoustic_model(model)
+    check_resolution && m isa CartData && haskey(kwargs, :sources) && warn_resolution(m, kwargs[:sources], get(kwargs, :stf, :kupper))
+    if on_curvilinear(m, grid)
+        return size(m)[2] == 1 ? simulate_curvilinear(m; wave=:acoustic, kwargs...) : simulate_curvilinear3d(m; wave=:acoustic, kwargs...)
+    end
+    return simulate(m, Val(size(m)[2] == 1 ? :ac : :ac3d), Val(:cell), Val(false), Val(false); kwargs...)
+end
+"Does `model` run on a curvilinear grid (`grid`: a CartData as chosen, deformed for `:auto`; a DistributedModel as built)?"
+on_curvilinear(model, grid) = (model isa CartData && (grid === :curvilinear || (grid === :auto && is_curvilinear(model)))) || (model isa DistributedModel && is_curvilinear(model))
+"The medium of `wave = :acoustic`: `rho`, `vp` and `vs = 0` (a fluid for the setup of the solvers); per block of a `DistributedModel`."
+acoustic_model(m::CartData) = CartData(m.x.val, m.y.val, m.z.val, acoustic_fields(m.fields))
+acoustic_model(m::DistributedModel) = DistributedModel((ix, iy) -> acoustic_columns(m.f(ix, iy)), m.x, m.y, m.z, false, false, m.nzc)
+acoustic_columns(b::CartData) = acoustic_model(b)
+acoustic_columns(b::NamedTuple) = haskey(b, :Z) ? merge(acoustic_fields(b), (; Z=b.Z)) : acoustic_fields(b)
+function acoustic_fields(f)
+    has_cij(f) && error("wave = :acoustic: no general elastic tensor (c11 … c66)")
+    haskey(f, :rho) && haskey(f, :vp) || error("wave = :acoustic: the model needs fields `rho` and `vp`")
+    haskey(f, :Qp) && any(isfinite, f.Qp) && error("wave = :acoustic: no attenuation (finite Qp) (yet)")
+    for k in (:epsilon, :delta, :tilt, :azimuth)
+        haskey(f, k) && any(!iszero, f[k]) && error("wave = :acoustic: no anisotropy (`$k`)")
+    end
+    return (; rho=f.rho, vp=f.vp, vs=zero(f.vp))
+end
+
+"What `wave = :acoustic` does not (yet) support: an error for each."
+function acoustic_checks(model, interpolation, grid, derivatives, kwargs)
+    no(what) = error("wave = :acoustic: $what")
+    grid in (:auto, :staggered, :curvilinear) || error("grid must be :auto, :staggered or :curvilinear, got :$grid")
+    derivatives && no("no derivatives (yet)")
+    d = get(kwargs, :driver, nothing)
+    d === nothing || d isa Union{BornDriver,AdjointDriver,CurvilinearGradient} || no("no misfit gradients with method = :ad (yet)")
+    d isa BornDriver && !(keys(d.δm.fields) ⊆ (:rho, :vp, :z, :Z)) && no("born: δm may have the fields rho and vp, got $(keys(d.δm.fields))")
+    for k in (:checkpoint, :snapshots)
+        get(kwargs, k, nothing) === nothing || no("no `$k` (yet)")
+    end
+    get(kwargs, :restart, false) && no("no restart (yet)")
+    any(Bool, get(kwargs, :periodic, false)) && no("no periodic boundaries (yet)")
+    srcs = get(kwargs, :sources, MomentTensorSource[])
+    for s in (srcs isa Union{MomentTensorSource,ForceSource,PlaneWave,TeleseismicWave} ? [srcs] : srcs)
+        s isa Union{PlaneWave,TeleseismicWave} && (s.wave === :p || no("an acoustic medium has no S waves (wave = :p)")) && continue
+        s isa Union{MomentTensorSource,ForceSource} ||
+            no("sources must be ForceSource, ExplosionSource, isotropic MomentTensorSource, TeleseismicWave(:p) or PlaneWave(:p) (staggered grid)")
+        s isa MomentTensorSource && !isotropic(s.M, size(model)[2] == 1 ? 2 : 3) &&
+            no("an acoustic medium radiates only the isotropic part of a moment tensor; use ExplosionSource")
+    end
+    !on_curvilinear(model, grid) && interpolation !== :cell && no("interpolation = :cell (no :sinc yet)")
+    return nothing
 end
 
 "Does the model have attenuation (finite `Qp` or `Qs` anywhere)? Without, the memory variables are left out."
@@ -169,7 +235,7 @@ function simulate(model::Union{CartData,DistributedModel}, ::Val{mode}, ::Val{in
                   density_unit=:kg_m3, snapshot_every=0, snapshot_dir="snapshots", callback=nothing,
                   snapshots=nothing, checkpoint=nothing, checkpoint_every=0, restart=false, driver=nothing, backend=CPU(), T::Type{FT}=Float32, nproc=1, verbose=true,
                   wavefield=model isa CartData, periodic=false) where {mode,interp,attenuation,aniso,fsurf,FT}
-    N = mode === :p3d ? 3 : 2
+    N = (mode === :p3d || mode === :ac3d) ? 3 : 2
     # periodic side boundaries per horizontal axis (x, y): the wavefield leaves on one side and enters on the other
     per = periodic isa Bool ? ntuple(_ -> periodic, Val(N - 1)) : ntuple(a -> Bool(periodic[a]), Val(N - 1))
     sources = sources isa Union{MomentTensorSource,ForceSource,PlaneWave,TeleseismicWave} ? [sources] : collect(sources)
@@ -206,8 +272,10 @@ function simulate(model::Union{CartData,DistributedModel}, ::Val{mode}, ::Val{in
     sponge(a) = map(v -> dev(FT.(v[R[a]])), absorber === :cerjan && !(a < N && per[a]) ? cerjan(g.n[a], g.d[a], na; top=a < N) : (ones(g.n[a] + 2H), ones(g.n[a] + 2H)))
     (gx_c, gx_b), (gz_c, gz_b) = sponge(1), sponge(N)
     G = N == 3 ? (; gx_c, gx_b, gy_c=sponge(2)[1], gy_b=sponge(2)[2], gz_c, gz_b) : (; gx_c, gx_b, gz_c, gz_b)
-    M = merge((; rho=loc(med.rho), lam=loc(med.lam), mu=loc(med.mu), taup=loc(med.taup), taus=loc(med.taus),
-                 fs_top=col(med.fs_top), fs_bot=col(med.fs_bot), ob_top=col(med.ob_top), ob_bot=col(med.ob_bot)), G,
+    # (acoustic: no shear modulus and relaxation times)
+    mat = (mode === :ac || mode === :ac3d) ? (; rho=loc(med.rho), lam=loc(med.lam)) :
+          (; rho=loc(med.rho), lam=loc(med.lam), mu=loc(med.mu), taup=loc(med.taup), taus=loc(med.taus))
+    M = merge(mat, (; fs_top=col(med.fs_top), fs_bot=col(med.fs_bot), ob_top=col(med.ob_top), ob_bot=col(med.ob_bot)), G,
               aniso ? (; wx=loc(med.wx), wz=loc(med.wz), s13=loc(med.s13), mu66=loc(med.mu66)) : (;), rule)
     # coefficients of the differences: constant along x (and y); per layer in depth, for fields at cell centres and at faces
     c = (ntuple(a -> (FT(9 / 8 / g.d[a]), FT(1 / 24 / g.d[a]), FT(1 / g.d[a])), N - 1)..., map(t -> map(dev, t), depth_coefficients(g, FT))...)
@@ -272,8 +340,8 @@ function simulate(model::Union{CartData,DistributedModel}, ::Val{mode}, ::Val{in
     SI = map(station_cell, stations)
     own, St = sinc ? sinc_stations(stations, SI, g, med, ipos, spec_v, spec_s, off, nl, dev, FT, Val(ijk)) :
                      cell_stations(SI, off, nl, dev, Val(ijk))
-    components = mode === :psv ? (:x, :z) : mode === :sh ? (:y,) : (:x, :y, :z)
-    tensor_components = mode === :psv ? (:xx, :zz, :xz) : mode === :sh ? (:yz, :xy) : (:xx, :yy, :zz, :yz, :xz, :xy)
+    components = (mode === :psv || mode === :ac) ? (:x, :z) : mode === :sh ? (:y,) : (:x, :y, :z)
+    tensor_components = (mode === :ac || mode === :ac3d) ? (:p,) : mode === :psv ? (:xx, :zz, :xz) : mode === :sh ? (:yz, :xy) : (:xx, :yy, :zz, :yz, :xz, :xy)
     nc, ns = length(components), length(tensor_components)
     nrec = (nt - 1) ÷ record_every + 1
     rec = KernelAbstractions.zeros(backend, FT, nrec, 2nc + 2ns, max(length(own), 1))   # velocity, displacement, stress, strain
@@ -283,6 +351,7 @@ function simulate(model::Union{CartData,DistributedModel}, ::Val{mode}, ::Val{in
     z() = KernelAbstractions.zeros(backend, FT, nl...)
     zr() = KernelAbstractions.zeros(backend, FT, NM, nl...)
     F0 = mode === :psv ? (; Vx=z(), Vz=z(), Sxx=z(), Szz=z(), Sxz=z()) : mode === :sh ? (; Vy=z(), Syz=z(), Sxy=z()) :
+         mode === :ac ? (; Vx=z(), Vz=z(), P=z()) : mode === :ac3d ? (; Vx=z(), Vy=z(), Vz=z(), P=z()) :
          (; Vx=z(), Vy=z(), Vz=z(), Sxx=z(), Syy=z(), Szz=z(), Syz=z(), Sxz=z(), Sxy=z())
     memvars() = mode === :psv ? (; Rxx=zr(), Rzz=zr(), Rxz=zr()) : mode === :sh ? (; Ryz=zr(), Rxy=zr()) :
                 (; Rxx=zr(), Ryy=zr(), Rzz=zr(), Ryz=zr(), Rxz=zr(), Rxy=zr())     # one per stress component
@@ -304,7 +373,8 @@ function simulate(model::Union{CartData,DistributedModel}, ::Val{mode}, ::Val{in
     pw_edges = !isempty(planewaves) && absorber === :pml
 
     if verbose && me == 0
-        @printf("SeismicWavePC: %s, %s cells (dx = %s km), %d steps of %g s, Courant number %.3f\n", mode === :p3d ? "3D" : uppercase(string(mode)),
+        label = mode === :p3d ? "3D" : mode === :ac ? "acoustic 2D" : mode === :ac3d ? "acoustic 3D" : uppercase(string(mode))
+        @printf("SeismicWavePC: %s, %s cells (dx = %s km), %d steps of %g s, Courant number %.3f\n", label,
                 join(g.n, "×"), join(round.(g.d, sigdigits=4), ", "), nt, dt, courant)
         @printf("  %d source(s) (%s), %d station(s), backend %s, %s, %d MPI rank(s)\n", nused,
                 isempty(forces) ? @sprintf("M0 = %.3e N m", M0) : @sprintf("%d moment tensor(s), %d force(s)", length(moments), length(forces)),
@@ -529,6 +599,8 @@ end
 function kernels(mode, sinc=false)
     k = mode === :psv ? (vel_psv!, stress_psv!, inject_psv!, force_psv!, record_psv!, plane_psv!) :
         mode === :sh ? (vel_sh!, stress_sh!, inject_sh!, force_sh!, record_sh!, plane_sh!) :
+        mode === :ac ? (vel_ac!, stress_ac!, inject_ac!, force_psv!, record_ac!, nothing) :
+        mode === :ac3d ? (vel_ac!, stress_ac!, inject_ac!, force_3d!, record_ac!, nothing) :
         (vel_3d!, stress_3d!, inject_3d!, force_3d!, record_3d!, plane_3d!)
     sinc || return k
     inject!, force!, _ = sinc_kernels(mode)
@@ -536,7 +608,7 @@ function kernels(mode, sinc=false)
 end
 
 velocities(F) = haskey(F, :Vx) ? (haskey(F, :Vy) ? (F.Vx, F.Vy, F.Vz) : (F.Vx, F.Vz)) : (F.Vy,)
-stresses(F) = haskey(F, :Sxx) ? (haskey(F, :Syy) ? (F.Sxx, F.Syy, F.Szz, F.Syz, F.Sxz, F.Sxy) : (F.Sxx, F.Szz, F.Sxz)) : (F.Syz, F.Sxy)
+stresses(F) = haskey(F, :P) ? (F.P,) : haskey(F, :Sxx) ? (haskey(F, :Syy) ? (F.Sxx, F.Syy, F.Szz, F.Syz, F.Sxz, F.Sxy) : (F.Sxx, F.Szz, F.Sxz)) : (F.Syz, F.Sxy)
 
 # Function barrier: everything below is concretely typed.
 function timeloop!(F, M, Src, FSrc, St, rec, acc, c, vc, dtT, (vel!, stress!, inject!, force!, record!, plane!), (regions, rows), nt, nosource, noforce, nown, record_every,
@@ -650,7 +722,7 @@ solver(::Output{N,mode}) where {N,mode} = mode
 function velocity(o::Output{N,mode}, F) where {N,mode}
     in_ = ntuple(a -> H+1:o.nl[a]-H, N)
     centred(A, a) = (A[in_...] .+ A[ntuple(b -> b == a ? in_[b] .- 1 : in_[b], N)...]) ./ 2
-    loc = mode === :psv ? (centred(F.Vx, 1), -centred(F.Vz, 2)) :
+    loc = (mode === :psv || mode === :ac) ? (centred(F.Vx, 1), -centred(F.Vz, 2)) :
           mode === :sh ? (F.Vy[in_...],) : (centred(F.Vx, 1), centred(F.Vy, 2), -centred(F.Vz, 3))
     glob = map(loc) do A
         A = Array(A)
@@ -662,7 +734,7 @@ function velocity(o::Output{N,mode}, F) where {N,mode}
     o.me == 0 || return nothing
     f(A) = reshape(reverse(Float64.(A) .* o.scale, dims=N), o.size)
     zero_ = zeros(o.size)
-    V = mode === :psv ? (f(glob[1]), zero_, f(glob[2])) : mode === :sh ? (zero_, f(glob[1]), zero_) : f.(glob)
+    V = (mode === :psv || mode === :ac) ? (f(glob[1]), zero_, f(glob[2])) : mode === :sh ? (zero_, f(glob[1]), zero_) : f.(glob)
     return CartData(coordinates(o.model)..., (; V))
 end
 coordinates(m::CartData) = (m.x.val, m.y.val, m.z.val)

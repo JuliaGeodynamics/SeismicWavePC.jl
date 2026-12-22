@@ -74,6 +74,24 @@ Base.@propagate_inbounds function stretch_s_3d!(Δ, Q, P, dt, i, j, k)
     stretch1!(Δ.azVx, m.azVx, Q.Sxz, P, :azVx, :gze, I, J, k, dt); stretch1!(Δ.ayVz, m.ayVz, Q.Syz, P, :ayVz, :gye, I, J, j, dt)
     stretch1!(Δ.azVy, m.azVy, Q.Syz, P, :azVy, :gze, I, J, k, dt)
 end
+Base.@propagate_inbounds function stretch_v_ac!(Δ, Q, P, dt, i, k)
+    I = CartesianIndex(i, k); J = I - P.lo; m = P.mem
+    stretch1!(Δ.axP, m.axP, Q.Vx, P, :axP, :gxe, I, J, i, dt); stretch1!(Δ.azP, m.azP, Q.Vz, P, :azP, :gze, I, J, k, dt)
+end
+Base.@propagate_inbounds function stretch_s_ac!(Δ, Q, P, dt, i, k)
+    I = CartesianIndex(i, k); J = I - P.lo; m = P.mem
+    stretch1!(Δ.axVx, m.axVx, Q.P, P, :axVx, :gxc, I, J, i, dt); stretch1!(Δ.azVz, m.azVz, Q.P, P, :azVz, :gzc, I, J, k, dt)
+end
+Base.@propagate_inbounds function stretch_v_ac!(Δ, Q, P, dt, i, j, k)
+    I = CartesianIndex(i, j, k); J = I - P.lo; m = P.mem
+    stretch1!(Δ.axP, m.axP, Q.Vx, P, :axP, :gxe, I, J, i, dt); stretch1!(Δ.ayP, m.ayP, Q.Vy, P, :ayP, :gye, I, J, j, dt)
+    stretch1!(Δ.azP, m.azP, Q.Vz, P, :azP, :gze, I, J, k, dt)
+end
+Base.@propagate_inbounds function stretch_s_ac!(Δ, Q, P, dt, i, j, k)
+    I = CartesianIndex(i, j, k); J = I - P.lo; m = P.mem
+    stretch1!(Δ.axVx, m.axVx, Q.P, P, :axVx, :gxc, I, J, i, dt); stretch1!(Δ.ayVy, m.ayVy, Q.P, P, :ayVy, :gyc, I, J, j, dt)
+    stretch1!(Δ.azVz, m.azVz, Q.P, P, :azVz, :gzc, I, J, k, dt)
+end
 
 "Transposed difference of `A` (+ its PML correction `δ`, if any)."
 Base.@propagate_inbounds dt_(d, A, ::Nothing, I, e, a) = d(A, I, e, a)
@@ -104,6 +122,16 @@ Base.@propagate_inbounds function adjoint_strain_3d(d, Q, Δ, I)
             dt_(d, Q.Vz, δof(Δ, Val(:aySyz)), I, ey, 2) + dt_(d, Q.Vy, δof(Δ, Val(:azSyz)), I, ez, 4),
             dt_(d, Q.Vz, δof(Δ, Val(:axSxz)), I, ex, 1) + dt_(d, Q.Vx, δof(Δ, Val(:azSxz)), I, ez, 4),
             dt_(d, Q.Vy, δof(Δ, Val(:axSxy)), I, ex, 1) + dt_(d, Q.Vx, δof(Δ, Val(:aySxy)), I, ey, 2))
+end
+# acoustic: the sum of the normal adjoint strains (σxx = σzz (= σyy) = -P: the adjoint pressure acts on all of them)
+Base.@propagate_inbounds function adjoint_strain_ac(d, Q, Δ, I::CartesianIndex{2})
+    ex, ez = CartesianIndex(1, 0), CartesianIndex(0, 1)
+    return (dt_(d, Q.Vx, δof(Δ, Val(:axP)), I - ex, ex, 1) + dt_(d, Q.Vz, δof(Δ, Val(:azP)), I - ez, ez, 2),)
+end
+Base.@propagate_inbounds function adjoint_strain_ac(d, Q, Δ, I::CartesianIndex{3})
+    ex, ey, ez = CartesianIndex(1, 0, 0), CartesianIndex(0, 1, 0), CartesianIndex(0, 0, 1)
+    return (dt_(d, Q.Vx, δof(Δ, Val(:axP)), I - ex, ex, 1) + dt_(d, Q.Vy, δof(Δ, Val(:ayP)), I - ey, ey, 2) +
+            dt_(d, Q.Vz, δof(Δ, Val(:azP)), I - ez, ez, 3),)
 end
 
 # ------------------------------------------------------------------ adjoint kernels: the transposed velocity and stress
@@ -136,6 +164,23 @@ Base.@propagate_inbounds function vel_3d_adj!(F, M, c, dt, Δ, i, j, k)
 end
 Base.@propagate_inbounds stress_3d_adj!(F, M, c, vc, dt, Δ, i, j, k) =
     stress_update_3d!(F, M, vc, dt, i, j, k, adjoint_strain_3d(AdjD(M, c), F, Δ, CartesianIndex(i, j, k))...)
+
+# acoustic: the elastic adjoint kernels with σxx = σzz (= σyy) = -P and no shear stresses (the adjoint pressure Q.P)
+Base.@propagate_inbounds function vel_ac_adj!(F, M, c, dt, Δ, i, k)
+    d, I = AdjD(M, c), CartesianIndex(i, k)
+    ex, ez = CartesianIndex(1, 0), CartesianIndex(0, 1)
+    vel_update_psv!(F, M, dt, i, k, -dt_(d, F.P, δof(Δ, Val(:axVx)), I, ex, 1), -dt_(d, F.P, δof(Δ, Val(:azVz)), I, ez, 3))
+end
+Base.@propagate_inbounds function vel_ac_adj!(F, M, c, dt, Δ, i, j, k)
+    d, I = AdjD(M, c), CartesianIndex(i, j, k)
+    ex, ey, ez = CartesianIndex(1, 0, 0), CartesianIndex(0, 1, 0), CartesianIndex(0, 0, 1)
+    vel_update_3d!(F, M, dt, i, j, k, -dt_(d, F.P, δof(Δ, Val(:axVx)), I, ex, 1), -dt_(d, F.P, δof(Δ, Val(:ayVy)), I, ey, 2),
+                   -dt_(d, F.P, δof(Δ, Val(:azVz)), I, ez, 4))
+end
+Base.@propagate_inbounds stress_ac_adj!(F, M, c, vc, dt, Δ, i, k) =
+    pressure_update_ac!(F, M, dt, i, k, adjoint_strain_ac(AdjD(M, c), F, Δ, CartesianIndex(i, k))[1])
+Base.@propagate_inbounds stress_ac_adj!(F, M, c, vc, dt, Δ, i, j, k) =
+    pressure_update_ac!(F, M, dt, i, j, k, adjoint_strain_ac(AdjD(M, c), F, Δ, CartesianIndex(i, j, k))[1])
 
 # Unrolled (generated): `map` with a closure over the tuples of arrays would not vectorize.
 "Add `dt * q` to the adjoint strains `E` at `I` and return them."
@@ -263,6 +308,33 @@ Base.@propagate_inbounds function grad_3d!(::Val{false}, G, E, Rb, Q, Δ, Vn, Vp
     G.bz[I] += Q.Vz[I] * (Vn[3][I] - Vp[3][I])
 end
 
+# acoustic (no attenuation): λ from the sum of the normal adjoint strains (E[1]) and the forward divergence; the buoyancy
+Base.@propagate_inbounds function grad_ac!(G, E, Rb, Q, Δ, Vn, Vp, Z, M, c, vc, dt, i, k)
+    I, ex, ez = CartesianIndex(i, k), CartesianIndex(1, 0), CartesianIndex(0, 1)
+    two = M.two[I]
+    η = adjoint_strain!(E, I, adjoint_strain_ac(AdjD(M, c), Q, Δ, I), dt)[1]
+    f = FwdD((fd(c[1], two), fd(coefat(c[2], I), two), fd(coefat(c[3], I), two)))
+    dxVx = fst(Z, Val(:axVx), Val(:gxc), I, i, f(Vp[1], I - ex, ex, 1))
+    dzVz = fst(Z, Val(:azVz), Val(:gzc), I, k, f(Vp[2], I - ez, ez, 3))
+    G.lam[I] += η * dt * (dxVx + dzVz)
+    G.bx[I] += Q.Vx[I] * (Vn[1][I] - Vp[1][I])
+    G.bz[I] += Q.Vz[I] * (Vn[2][I] - Vp[2][I])
+end
+Base.@propagate_inbounds function grad_ac!(G, E, Rb, Q, Δ, Vn, Vp, Z, M, c, vc, dt, i, j, k)
+    I = CartesianIndex(i, j, k)
+    ex, ey, ez = CartesianIndex(1, 0, 0), CartesianIndex(0, 1, 0), CartesianIndex(0, 0, 1)
+    two = M.two[I]
+    η = adjoint_strain!(E, I, adjoint_strain_ac(AdjD(M, c), Q, Δ, I), dt)[1]
+    f = FwdD((fd(c[1], two), fd(c[2], two), fd(coefat(c[3], I), two), fd(coefat(c[4], I), two)))
+    dxVx = fst(Z, Val(:axVx), Val(:gxc), I, i, f(Vp[1], I - ex, ex, 1))
+    dyVy = fst(Z, Val(:ayVy), Val(:gyc), I, j, f(Vp[2], I - ey, ey, 2))
+    dzVz = fst(Z, Val(:azVz), Val(:gzc), I, k, f(Vp[3], I - ez, ez, 4))
+    G.lam[I] += η * dt * (dxVx + dyVy + dzVz)
+    G.bx[I] += Q.Vx[I] * (Vn[1][I] - Vp[1][I])
+    G.by[I] += Q.Vy[I] * (Vn[2][I] - Vp[2][I])
+    G.bz[I] += Q.Vz[I] * (Vn[3][I] - Vp[3][I])
+end
+
 # ------------------------------------------------------------------ adjoint sources: q -= B r (transpose of the recording)
 "Velocity component `V` staggered along `e` (between the cells `I` and `I + e`): `q -= B r` at the two points around `I`."
 Base.@propagate_inbounds function residual!(V, ρ, I, e, r)
@@ -315,6 +387,9 @@ Base.@propagate_inbounds function mt_3d(E, Q, M, I)
     ex, ey, ez = CartesianIndex(1, 0, 0), CartesianIndex(0, 1, 0), CartesianIndex(0, 0, 1)
     return (-ov(E[1], I), -ov(E[2], I), -ov(E[3], I), -avg4(E[4], I, ey, ez), -avg4(E[5], I, ex, ez), -avg4(E[6], I, ex, ey))
 end
+# acoustic: an explosion adds the mean of the diagonal to P (`inject_ac!`); ∂J/∂P = -E[1]
+Base.@propagate_inbounds mt_ac(E, Q, M, I::CartesianIndex{2}) = (e = -ov(E[1], I) / 2; z = zero(e); (e, z, e, z, z, z))
+Base.@propagate_inbounds mt_ac(E, Q, M, I::CartesianIndex{3}) = (e = -ov(E[1], I) / 3; z = zero(e); (e, e, e, z, z, z))
 Base.@propagate_inbounds function f_psv(E, Q, M, I)
     ρ, ex, ez = M.rho, CartesianIndex(1, 0), CartesianIndex(0, 1)
     lam(V, J, e) = owned(V, J) ? V[J] * (ρ[J] + ρ[J+e]) / 2 : zero(eltype(V))      # q / B
@@ -353,6 +428,10 @@ adjoint_setup(::Val{:p3d}) = (mt_3d, f_3d, vel_3d_adj!, stress_3d_adj!, grad_3d!
                               (:axVx, :ayVy, :azVz, :axVy, :ayVx, :axVz, :azVx, :ayVz, :azVy), (:lam, :mu, :yz, :xz, :xy, :tp, :ts, :bx, :by, :bz), 6,
                               (yz=(O3(0, 0, 0), O3(0, 0, 1), O3(0, 1, 0), O3(0, 1, 1)), xz=(O3(0, 0, 0), O3(0, 0, 1), O3(1, 0, 0), O3(1, 0, 1)),
                                xy=(O3(0, 0, 0), O3(1, 0, 0), O3(0, 1, 0), O3(1, 1, 0))), (bx=O3(1, 0, 0), by=O3(0, 1, 0), bz=O3(0, 0, 1)))
+adjoint_setup(::Val{:ac}) = (mt_ac, f_psv, vel_ac_adj!, stress_ac_adj!, grad_ac!, residual_psv!, stretch_v_ac!, stretch_s_ac!, (:axVx, :azVz),
+                             (:lam, :bx, :bz), 1, (;), (bx=O2(1, 0), bz=O2(0, 1)))
+adjoint_setup(::Val{:ac3d}) = (mt_ac, f_3d, vel_ac_adj!, stress_ac_adj!, grad_ac!, residual_3d!, stretch_v_ac!, stretch_s_ac!, (:axVx, :ayVy, :azVz),
+                               (:lam, :bx, :by, :bz), 1, (;), (bx=O3(1, 0, 0), by=O3(0, 1, 0), bz=O3(0, 0, 1)))
 
 "∂ havg(m...) / ∂ m[a] of the harmonic average of the moduli `m` (as `havg2`, `havg4`)."
 function dhavg(m::NTuple{K}, a) where {K}
@@ -396,7 +475,7 @@ function assemble_gradient(G, mu, mode, rule=Val(:openswpc))
             grho[I+e] += G[name][I] / 2
         end
     end
-    return (; rho=grho, lam=glam, mu=gmu, taup=haskey(G, :tp) ? G.tp : z, taus=G.ts)
+    return (; rho=grho, lam=glam, mu=gmu, taup=haskey(G, :tp) ? G.tp : z, taus=haskey(G, :ts) ? G.ts : z)
 end
 
 # ------------------------------------------------------------------ driver
@@ -454,7 +533,7 @@ function (d::AdjointDriver)(s)
     sg = stagger(Val(s.mode))
     V = velocities(F)
     new(A) = fill!(similar(A), 0)
-    attenuation = maximum(abs, M.taup) > 0 || maximum(abs, M.taus) > 0
+    attenuation = haskey(M, :taup) && (maximum(abs, M.taup) > 0 || maximum(abs, M.taus) > 0)      # (acoustic: none)
     state = attenuation ? (values(F)..., pml_state(regions)...) : (V..., stresses(F)..., pml_state(regions)...)
     zones = Base.tail(regions)                                  # the PML zones (none with the Cerjan absorber)
     # forward PML memory of the stress kernel, kept for every step of a segment (stretched strain rates in the gradient)

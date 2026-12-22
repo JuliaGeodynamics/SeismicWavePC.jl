@@ -20,6 +20,15 @@ result = simulate(model; dt, nt, sources, stations, stf=:kupper, absorber=:pml, 
   leaving on one side enter on the other (no absorbing layers there; the bottom still absorbs), e.g. for plane waves
   through random media, as SOFI's periodic boundaries. Staggered grid, simulations (with MPI and on GPUs as usual); not yet
   for misfit gradients, Born modelling, a `DistributedModel` or teleseismic waves.
+- **Acoustic media:** `wave = :acoustic` (2D and 3D, on the staggered grid and on both curvilinear solvers) solves for the
+  pressure and the velocity only: faster and with less memory than the elastic solvers (see [Performance](@ref)), and the same
+  seismograms as an elastic run with `vs = 0`. The model needs `rho` and `vp` (`vs`, `Qs` and `gamma` are ignored; finite
+  `Qp` and anisotropy are errors). Sources: `ExplosionSource` (or an isotropic `MomentTensorSource`: a positive moment gives
+  a positive pressure), `ForceSource`, `TeleseismicWave(:p)` and, on the staggered grid, `PlaneWave(:p)`. The pressure [Pa,
+  positive in compression] is `result.stress[:, 1, :]` (`result.tensor_components == (:p,)`). The absorbers, MPI, GPUs, a
+  `DistributedModel`, [`born`](@ref) (δm: `rho`, `vp`), [`reciprocal_green`](@ref) and [`misfit_gradient`](@ref) (fields
+  `rho` and `vp`; also with a teleseismic wave) work as for elastic media; not yet attenuation, `method = :ad`,
+  `derivatives`, netCDF `snapshots`, checkpoints, `periodic` and `interpolation = :sinc`.
 - **Precision:** `T = Float32` (default) or `Float64`.
 - **CPU threads:** start Julia with `-t auto` (or `-t n`).
 - **GPUs:** `backend = CUDABackend()`, `ROCBackend()` or `MetalBackend()` (after `using CUDA`, `AMDGPU` or `Metal`).

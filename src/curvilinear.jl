@@ -244,7 +244,7 @@ are limited (Metal: 4 kB; with attenuation and VTI a 3D block has ~40 arrays).
 """
 slim(blocks, names) = map(B -> NamedTuple{Tuple(k for k in names if haskey(B, k))}(B), blocks)
 const CV_VEL = (:V1, :V2, :V3)
-const CV_STRESS = (:S11, :S22, :S33, :S23, :S13, :S12, :S1, :S2)
+const CV_STRESS = (:S11, :S22, :S33, :S23, :S13, :S12, :S1, :S2, :P)
 const CV_RECORD = (CV_VEL..., CV_STRESS..., :lam, :mu, :mu66)                       # (stations)
 const CV_FORCE = (CV_VEL..., :iρJ)                                                  # (forces)
 const CV_METRIC = (:J, :Jx, :Jy, :hξ, :hψ, :hη, :ox, :oy)
@@ -707,6 +707,137 @@ Base.@propagate_inbounds function record_cv!(rec, acc, prev, blocks, St, itw, dt
     acc[2, n] += v2 * dt
 end
 
+# ------------------------------------------------------------------ acoustic (wave = :acoustic): v1, v2 (V1, V2), pressure P
+# The P-SV kernels with σxx = σzz = -P and σxz = 0 (all blocks fluid, welded interfaces): the derivatives and SAT terms of
+# `momentum_cv!` for S11 = S22 = P, S12 = 0, subtracted; the pressure from the divergence of `stress_cv!` (no σxz: no Dξ v2).
+neighbour_ac(B) = (; V1=B.V1, V2=B.V2, P=B.P, Jx=B.Jx)
+neighbour_ac(::Nothing) = nothing
+@inline Base.@propagate_inbounds function momentum_ac_cv!(B, Bd, Bu, dt, damp, ::Val{F}, i, k) where {F}
+    xint, px, pz = flags(F)
+    (; V1, V2, P, J, Jx, iρJ, a1, a2, hξ, hη, ox, nxg) = B
+    nz = size(V1, 2)
+    T = eltype(V1)
+    w = T(SBP_W[1])
+    g1 = j -> @inbounds(J[j, k] * P[j, k])
+    x1 = (xint ? dminus_int(g1, i, T) : dminus(q -> g1(q - ox), i + ox, nxg)) / hξ
+    if xint
+    elseif i + ox == 1
+        x1 += J[i, k] * P[i, k] / (w * hξ)
+    elseif i + ox == nxg
+        x1 -= J[i, k] * P[i, k] / (w * hξ)
+    end
+    z1 = dminus(j -> @inbounds(Jx[i, j] * P[i, j]), k, nz) / hη
+    z2 = dminus(j -> @inbounds(P[i, j]), k, nz) / hη
+    if k == nz
+        if Bu === nothing                                    # (free surface, P = 0)
+            z1 -= Jx[i, k] * P[i, k] / (w * hη); z2 -= P[i, k] / (w * hη)
+        else
+            z1 -= (Jx[i, k] * P[i, k] - Bu.Jx[i, 1] * Bu.P[i, 1]) / (2w * hη); z2 -= (P[i, k] - Bu.P[i, 1]) / (2w * hη)
+        end
+    end
+    if k == 1
+        if Bd === nothing
+            z1 += Jx[i, k] * P[i, k] / (w * hη); z2 += P[i, k] / (w * hη)
+        else
+            n = size(Bd.V1, 2)
+            z1 += (Jx[i, k] * P[i, k] - Bd.Jx[i, n] * Bd.P[i, n]) / (2w * hη); z2 += (P[i, k] - Bd.P[i, n]) / (2w * hη)
+        end
+    end
+    p = part(B)
+    usexi(p) || (x1 = zero(T))
+    useeta(p) || (z1 = z2 = zero(T))
+    L = pmlof(B)                                             # (PML: the parts stretched, memory xv1, zv1, zv2)
+    if px && L !== nothing
+        x1 = pml_stretch(pml_xmem(L, Val(:xv1), Val(:xv1b), i, i + ox, k)..., pml_xgamma(L, i + ox, k, dt), x1, dt)
+    end
+    if pz && L !== nothing
+        γ = pml_zgamma(L, i + ox, k, dt)
+        z1 = pml_stretch(pml_zmem(L, Val(:zv1), Val(:zv1s), i, i + ox, k)..., γ, z1, dt)
+        z2 = pml_stretch(pml_zmem(L, Val(:zv2), Val(:zv2s), i, i + ox, k)..., γ, z2, dt)
+    end
+    b1, b2 = damp ? (a1[i, k] * dt / 2, a2[i, k] * dt / 2) : (zero(T), zero(T))
+    V1[i, k] = ((1 - b1) * V1[i, k] - dt * iρJ[i, k] * (x1 + z1)) / (1 + b1)
+    V2[i, k] = ((1 - b2) * V2[i, k] - dt * iρJ[i, k] * z2) / (1 + b2)
+end
+@inline Base.@propagate_inbounds function momentum_ac_cv!(B, Bd, Bu, dt, damp, ::Val{:int}, i, k)
+    (; V1, V2, P, J, Jx, iρJ, hξ, hη) = B
+    T = eltype(V1)
+    p = part(B)
+    d1 = (usexi(p) ? dminus_int(j -> @inbounds(J[j, k] * P[j, k]), i, T) / hξ : zero(T)) +
+         (useeta(p) ? dminus_int(j -> @inbounds(Jx[i, j] * P[i, j]), k, T) / hη : zero(T))
+    d2 = useeta(p) ? dminus_int(j -> @inbounds(P[i, j]), k, T) / hη : zero(T)
+    V1[i, k] -= dt * iρJ[i, k] * d1
+    V2[i, k] -= dt * iρJ[i, k] * d2
+end
+@inline Base.@propagate_inbounds function pressure_ac_cv!(B, Bd, Bu, vc, dt, ::Val{F}, i, k) where {F}
+    xint, px, pz = flags(F)
+    (; V1, V2, hξ, hη, ox, nxg) = B
+    nz = size(V1, 2)
+    T = eltype(V1)
+    w = T(SBP_W[1])
+    g1 = j -> @inbounds(V1[j, k])
+    a = (xint ? dplus_int(g1, i, T) : dplus(q -> g1(q - ox), i + ox, nxg)) / hξ
+    b = dplus(j -> @inbounds(V1[i, j]), k, nz) / hη
+    e = dplus(j -> @inbounds(V2[i, j]), k, nz) / hη
+    if k == nz && Bu !== nothing
+        b -= (V1[i, k] - Bu.V1[i, 1]) / (2w * hη); e -= (V2[i, k] - Bu.V2[i, 1]) / (2w * hη)
+    end
+    if k == 1 && Bd !== nothing
+        n = size(Bd.V1, 2)
+        b += (V1[i, k] - Bd.V1[i, n]) / (2w * hη); e += (V2[i, k] - Bd.V2[i, n]) / (2w * hη)
+    end
+    p = part(B)
+    usexi(p) || (a = zero(T))
+    useeta(p) || (b = e = zero(T))
+    L = pmlof(B)                                             # (PML: memory xa, zb, ze)
+    if px && L !== nothing
+        a = pml_stretch(pml_xmem(L, Val(:xa), Val(:xab), i, i + ox, k)..., pml_xgamma(L, i + ox, k, dt), a, dt)
+    end
+    if pz && L !== nothing
+        γ = pml_zgamma(L, i + ox, k, dt)
+        b = pml_stretch(pml_zmem(L, Val(:zb), Val(:zbs), i, i + ox, k)..., γ, b, dt)
+        e = pml_stretch(pml_zmem(L, Val(:ze), Val(:zes), i, i + ox, k)..., γ, e, dt)
+    end
+    pressure_update_cv!(B, dt, i, k, a, b, e)
+end
+@inline Base.@propagate_inbounds function pressure_ac_cv!(B, Bd, Bu, vc, dt, ::Val{:int}, i, k)
+    (; V1, V2, hξ, hη) = B
+    T = eltype(V1)
+    p = part(B)
+    pressure_update_cv!(B, dt, i, k, usexi(p) ? dplus_int(j -> @inbounds(V1[j, k]), i, T) / hξ : zero(T),
+                        useeta(p) ? dplus_int(j -> @inbounds(V1[i, j]), k, T) / hη : zero(T),
+                        useeta(p) ? dplus_int(j -> @inbounds(V2[i, j]), k, T) / hη : zero(T))
+end
+"P -= dt λ ∇·v from Dξ v1, Dη v1, Dη v2 (as `stress_update_cv!`)."
+@inline Base.@propagate_inbounds function pressure_update_cv!(B, dt, i, k, a, b, e)
+    I = CartesianIndex(i, k)
+    J = B.J[I]
+    q = B.Jx[I] / J
+    B.P[I] -= B.lam[I] * ((a + q * b) + e / J) * dt
+end
+"Explosions on the pressure (`S.M`: the isotropic moment)."
+Base.@propagate_inbounds function moment_ac_cv!(blocks, S, it, u)
+    for m in S.seg[u]:S.seg[u+1]-1
+        B = blocks[S.b[m]]
+        n = S.n[m]
+        B.P[S.i[m], S.k[m]] += S.M[n, 1] * (S.c[m] * S.s[n, it])
+    end
+end
+"Acoustic stations: v (centred in time), u, the pressure and the volumetric strain -P/λ."
+Base.@propagate_inbounds function record_ac_cv!(rec, acc, prev, blocks, St, itw, dt, n)
+    B = blocks[St.b[n]]
+    v1, v2 = sample_cv(B.V1, St, n), sample_cv(B.V2, St, n)
+    if itw > 0
+        p = sample_cv(B.P, St, n)
+        q = ((prev[1, n] + v1) / 2, (prev[2, n] + v2) / 2, acc[1, n], acc[2, n], p, -p / sample_cv(B.lam, St, n))
+        for j in 1:6
+            rec[itw, j, n] = q[j]
+        end
+    end
+    acc[1, n] += v1 * dt
+    acc[2, n] += v2 * dt
+end
+
 # ------------------------------------------------------------------ the solver
 
 "Lagrange weights of the `np` nodes of the grid `g` around `x0`: first index and weights."
@@ -892,8 +1023,9 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         return simulate_ssbp(model; dims=2, wave, nproc, dt, nt, tmax, sources, stations, stf, tbeg, absorber, na, fq_min, fq_max, fq_ref, record_every,
                              density_unit, snapshot_every, snapshot_dir, callback, snapshots, checkpoint, checkpoint_every, restart, backend, T, verbose, wavefield, jump, driver, mpml_ratio)
     end
-    wave in (:psv, :sh) || error("curvilinear grids: wave = :psv or :sh")
+    wave in (:psv, :sh, :acoustic) || error("curvilinear grids: wave = :psv, :sh or :acoustic")
     sh = wave === :sh                                         # SH: vy (V1), σxy (S1), σyz (S2)
+    ac = wave === :acoustic                                   # acoustic: v1, v2 (V1, V2), pressure P
     absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||
         error("curvilinear grids: absorber = :impedance, :pml, :mpml (multiaxial PML), :cerjan (with a sponge) or :none")
     absorber in (:pml, :mpml) && na < SBP_NB && error("curvilinear grids: the PML needs na >= $SBP_NB nodes (the boundary closures), got na = $na")
@@ -1036,7 +1168,10 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         z() = KernelAbstractions.zeros(backend, FT, nl, H.nz)
         zs(n...) = KernelAbstractions.zeros(backend, FT, n...)
         nzp = bi == 1 ? na : 0
-        player = !pml ? (;) : sh ? (; pml=(; gx=dev(fill(ident, nx)), gz=dev(fill(ident, H.nz)), np=na, nxg=nx, xv1=zs(2na, H.nz),
+        player = !pml ? (;) : ac ? (; pml=(; gx=dev(fill(ident, nx)), gz=dev(fill(ident, H.nz)), np=na, nxg=nx, xv1=zs(2na, H.nz), xa=zs(2na, H.nz),
+                                             zv1=zs(nl, nzp), zv2=zs(nl, nzp), zb=zs(nl, nzp), ze=zs(nl, nzp),
+                                             (mp ? (; xv1b=zs(nl, nzp), xab=zs(nl, nzp), zv1s=zs(2na, H.nz), zv2s=zs(2na, H.nz), zbs=zs(2na, H.nz),
+                                                    zes=zs(2na, H.nz), mpml=FT(mpml_ratio), mdt=zs(1)) : (;))...)) : sh ? (; pml=(; gx=dev(fill(ident, nx)), gz=dev(fill(ident, H.nz)), np=na, nxg=nx, xv1=zs(2na, H.nz),
                                              xa=zs(2na, H.nz), zv1=zs(nl, nzp), zb=zs(nl, nzp),
                                              (mp ? (; xv1b=zs(nl, nzp), xab=zs(nl, nzp), zv1s=zs(2na, H.nz), zbs=zs(2na, H.nz),
                                                     mpml=FT(mpml_ratio), mdt=zs(1)) : (;))...)) :
@@ -1051,6 +1186,8 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         tiltf = tti ? (; tilt=loc(H.θ)) : general ? (; cij=map(loc, H.C)) : (;)
         r0 = H.kmap[1, 2] - 2                                       # (the mesh row of node k: r0 + k)
         sponge = absorber === :cerjan ? (; gs=loc([cerjan_factor(i + ow, nx, na) * cerjan_factor(r0 + k, typemax(Int), na) for i in 1:nw, k in 1:H.nz])) : (;)
+        ac && return merge((; V1=z(), V2=z(), P=z(), J=loc(H.J), Jx=loc(H.Jx), iρJ=loc(1 ./ (H.ρ .* H.J)), lam=loc(H.lam), a1=loc(H.a1),
+                            a2=loc(H.a2), hξ=FT(hξ), hη=FT(H.hη), ox, nxg=nx), sponge, player)
         sh && return merge((; V1=z(), S1=z(), S2=z(), J=loc(H.J), Jx=loc(H.Jx), iρJ=loc(1 ./ (H.ρ .* H.J)), mu=loc(H.mu55), mu66=loc(H.mu66),
                             ts=attenuation ? loc(H.taus) : nothing, a1=loc(H.a1), hξ=FT(hξ), hη=FT(H.hη), ox, nxg=nx, fluid=H.fluid), tiltf,
                            attenuation ? (; R1=KernelAbstractions.zeros(backend, FT, NM, nl, H.nz), R2=KernelAbstractions.zeros(backend, FT, NM, nl, H.nz)) : (;),
@@ -1093,7 +1230,8 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         Tuple(R)
     end
     # (on `blks`: the blocks, or blocks of other arrays with the same mesh: the operators of the adjoint)
-    mom_k, str_k, nbr = sh ? (momentum_sh!, stress_sh!, neighbour_sh) : (momentum_cv!, stress_cv!, neighbour)
+    mom_k, str_k, nbr = sh ? (momentum_sh!, stress_sh!, neighbour_sh) : ac ? (momentum_ac_cv!, pressure_ac_cv!, neighbour_ac) :
+                        (momentum_cv!, stress_cv!, neighbour)
     momentum!(dtT, damp, blks=blocks) = for b in 1:nb
         foreach_region!(backend, mom_k, (blks[b], nbr(b > 1 ? blks[b-1] : nothing), nbr(b < nb ? blks[b+1] : nothing), dtT, damp), regions[b])
     end
@@ -1101,7 +1239,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         foreach_region!(backend, str_k, (blks[b], nbr(b > 1 ? blks[b-1] : nothing), nbr(b < nb ? blks[b+1] : nothing), vc, dtT), regions[b])
     end
     vel(B) = sh ? (B.V1,) : (B.V1, B.V2)                       # the velocities and stresses of a block
-    str(B) = sh ? (B.S1, B.S2) : (B.S11, B.S22, B.S12)
+    str(B) = sh ? (B.S1, B.S2) : ac ? (B.P,) : (B.S11, B.S22, B.S12)
     exv, exs = cv_exchanger(par, backend, map(vel, blocks)), cv_exchanger(par, backend, map(str, blocks))
     exchange_v!() = cv_exchange!(exv)
     exchange_s!() = cv_exchange!(exs)
@@ -1190,7 +1328,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), 0.0) for q in axes(cz[1], 2)]))
     TW, ntw, clock = isempty(tws) ? (nothing, 0, nothing) :
               teleseismic_cv(tws[1], 2, sh, (; hostblocks, gx, nx, ia, ib, ow, ox, dev, FT, dt, nt, tbeg, stf, blocks, na, pml, column, aniso=aniso || general,
-                                              rows, par, loc=A -> A[xr .- ow, :])) |> r -> (r[1], r[2], r[3].clock)
+                                              rows, par, acoustic=ac, loc=A -> A[xr .- ow, :])) |> r -> (r[1], r[2], r[3].clock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)
     # the nodes of this process, in local indices
@@ -1206,7 +1344,8 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
           F=dev(FT[s.F[c] for s in forces, c in (sh ? (2,) : (1, 3))]),
           s=Wf.s)
     MS = (; b=dev(mt.b), i=dev(mt.i), k=dev(mt.k), c=dev(FT.(mt.c)), n=dev(mt.n), seg=dev(mt.seg),
-          M=dev(FT[s.M0 * s.M[c] for s in moments, c in (sh ? (6, 4) : (1, 3, 5))]),        # (SH: σxy, σyz)
+          M=dev(ac ? FT[s.M0 * isotropic_moment(s.M, 2) for s in moments, _ in 1:1] :          # (acoustic: P)
+                FT[s.M0 * s.M[c] for s in moments, c in (sh ? (6, 4) : (1, 3, 5))]),        # (SH: σxy, σyz)
           s=Wm.s)
     # stations
     nst = length(stations)
@@ -1231,7 +1370,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     St = (; b=dev([s[1] for s in st]), i0=dev([s[2] - ox for s in st]), k0=dev([s[3] for s in st]),
           wx=dev(FT[s[4][a] for a in 1:6, s in st]), wz=dev(FT[s[5][a] for a in 1:6, s in st]))
     nrec = cld(nt, record_every)
-    ncol = sh ? 6 : 10                                          # (v, u, stress, strain)
+    ncol = sh || ac ? 6 : 10                                    # (v, u, stress, strain)
     rec = KernelAbstractions.zeros(backend, FT, nrec, ncol, nst)
     acc = KernelAbstractions.zeros(backend, FT, sh ? 1 : 2, nst)
     prev = KernelAbstractions.zeros(backend, FT, sh ? 1 : 2, nst)
@@ -1263,8 +1402,8 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
             movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     verbose &= me == 0
     if verbose
-        @printf("SeismicWavePC: PSV on a curvilinear grid, %d × %d nodes in %d block(s) (interfaces at rows %s), %d steps of %.4g s%s%s\n",
-                nx, nzt, nb, isempty(rows) ? "–" : join(rows, ", "), nt, dt, attenuation ? ", attenuation" : "",
+        @printf("SeismicWavePC: %s on a curvilinear grid, %d × %d nodes in %d block(s) (interfaces at rows %s), %d steps of %.4g s%s%s\n",
+                ac ? "acoustic" : sh ? "SH" : "PSV", nx, nzt, nb, isempty(rows) ? "–" : join(rows, ", "), nt, dt, attenuation ? ", attenuation" : "",
                 absorber === :none ? "" : absorber === :cerjan ? ", absorbing sides and bottom (sponge of $na nodes)" : ", absorbing sides and bottom")
     end
     # one step: v^{n+1/2} = v^{n-1/2} + dt M(σⁿ, tₙ), σ^{n+1} = σⁿ + dt S(v^{n+1/2}) (n = it - 1); recording if `record`
@@ -1273,16 +1412,16 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         itw = record && n % record_every == 0 ? n ÷ record_every + 1 : 0
         itw > 0 && nst > 0 && foreach_item!(backend, sh ? vprev_sh_cv! : vprev_cv!, (prev, recB, St), nst)
         momentum!(dtT, true)
-        ntw > 0 && foreach_item!(backend, sh ? tf_momentum_sh! : tf_momentum_psv!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, sh ? tf_momentum_sh! : ac ? tf_momentum_ac! : tf_momentum_psv!, (tfB, TW, tf_time(clock, tbeg + n * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(V -> V .*= B.gs, vel(B)), blocks)
         length(FS.seg) > 1 && foreach_item!(backend, sh ? force_sh_cv! : force_cv!, (forceB, FS, window_step!(Wf, it), dtT), length(FS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)     # (the halos: MPI reads finished fields)
         exchange_v!()
-        record && nst > 0 && foreach_item!(backend, sh ? record_sh_cv! : record_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
+        record && nst > 0 && foreach_item!(backend, sh ? record_sh_cv! : ac ? record_ac_cv! : record_cv!, (rec, acc, prev, recB, St, itw, dtT), nst)
         stress!(vc, dtT)
-        ntw > 0 && foreach_item!(backend, sh ? tf_stress_sh! : tf_stress_psv!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
+        ntw > 0 && foreach_item!(backend, sh ? tf_stress_sh! : ac ? tf_stress_ac! : tf_stress_psv!, (updB, TW, vc, tf_time(clock, tbeg + (n + 0.5) * dt, FT), dtT), ntw)
         absorber === :cerjan && foreach(B -> foreach(S -> S .*= B.gs, str(B)), blocks)
-        length(MS.seg) > 1 && foreach_item!(backend, sh ? moment_sh_cv! : moment_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
+        length(MS.seg) > 1 && foreach_item!(backend, sh ? moment_sh_cv! : ac ? moment_ac_cv! : moment_cv!, (momB, MS, window_step!(Wm, it)), length(MS.seg) - 1)
         par === nothing || KernelAbstractions.synchronize(backend)
         exchange_s!()
     end
@@ -1295,7 +1434,9 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
     end
     seismograms(traces, wf=nothing) = sh ?
         Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:1, :], traces[:, 2:2, :], traces[:, 3:4, :],
-                    traces[:, 5:6, :], collect(stations), (:y,), (:yz, :xy), wf) :
+                    traces[:, 5:6, :], collect(stations), (:y,), (:yz, :xy), wf) : ac ?
+        Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:2, :], traces[:, 3:4, :], traces[:, 5:5, :],
+                    traces[:, 6:6, :], collect(stations), (:x, :z), (:p,), wf) :
         Seismograms(collect(tbeg .+ (0:nrec-1) .* (record_every * dt)), traces[:, 1:2, :], traces[:, 3:4, :],
                     traces[:, 5:7, :], traces[:, 8:10, :], collect(stations), (:x, :z), (:xx, :zz, :xz), wf)
     # a driver (misfit gradients) takes over
@@ -1303,7 +1444,7 @@ function simulate_curvilinear(model::Union{CartData,DistributedModel}; dt=nothin
         par, me, dt, dtT, nt, nrec, record_every, momentum!, stress!, step!, exchange_v!, exchange_s!, owned, St, nst, FS, forces,
         Hξ, hξ, tbeg, attenuation, dev, model, all_traces, stations, density_unit, vc, own_stations=own, sponge=absorber === :cerjan, nsrc=length(allsrcs), st_all,
         seismograms, ts, fq_ref, loc=A -> A[xr .- ow, :], ftab=ft, mtab=mt, MS, moments, srcs=allsrcs, stf, tables, ow, owy=0, Wf, Wm, amp_f, amp_m,
-        TW, ntw, clock, tfkind=sh ? Val(:sh) : Val(:psv)))
+        TW, ntw, clock, tfkind=sh ? Val(:sh) : ac ? Val(:ac) : Val(:psv)))
     # checkpoints (one file per process): the wavefield and memory variables, the recording and the plane accumulators
     ckp = checkpoint === nothing ? nothing : par !== nothing ? "$(checkpoint)_rank$me.jls" : "$checkpoint.jls"
     # (MPI: a missing or unreadable file of one process raises the error on all (`ss_collective`), and their steps must agree)

@@ -234,7 +234,7 @@ r = simulate(model; grid=:curvilinear, tmax=6.0, sources=ForceSource(0.0, 0.0, -
   horizontally layered in all constants. In 2D the background is solved in 3D: the column outside the box needs a
   positive definite 6×6 tensor, also the constants out of the x-z plane (c22, c12, c23, c25, c44, c46, c66 for P-SV).
 - **Not yet** (errors): attenuation (`Qp`, `Qs`; a `DistributedModel` with `attenuation = false`), misfit gradients and
-  Born modelling, fluids (c44 = c55 = c66 = 0: the tensor must be positive definite at every node), Cartesian grids, the
+  Born modelling, fluids (c44 = c55 = c66 = 0: the tensor must be positive definite at every node), Cartesian grids, `wave = :acoustic`, the
   resolution warning of `simulate` (skipped). A `DistributedModel` returns `rho` and the constants and is created with
   `anisotropy = true`.
 
