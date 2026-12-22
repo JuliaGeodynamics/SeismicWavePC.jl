@@ -87,6 +87,8 @@ pml_memory(::Val{:psv}, z) = (; axSxx=z(), azSzz=z(), axSxz=z(), azSxz=z(), axVx
 pml_memory(::Val{:sh}, z) = (; azSyz=z(), axSxy=z(), axVy=z(), azVy=z())
 pml_memory(::Val{:p3d}, z) = (; axSxx=z(), aySxy=z(), azSxz=z(), axSxy=z(), aySyy=z(), azSyz=z(), axSxz=z(), aySyz=z(), azSzz=z(),
                                 axVx=z(), ayVy=z(), azVz=z(), axVy=z(), ayVx=z(), axVz=z(), azVx=z(), ayVz=z(), azVy=z())
+pml_memory(::Val{:ac}, z) = (; axP=z(), azP=z(), axVx=z(), azVz=z())
+pml_memory(::Val{:ac3d}, z) = (; axP=z(), ayP=z(), azP=z(), axVx=z(), ayVy=z(), azVz=z())
 
 """
 Cell ranges `(offset, size, zone)` of this rank for the PML: the interior (zone `nothing`) and the PML zones with their

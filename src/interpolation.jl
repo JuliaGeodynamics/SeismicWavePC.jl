@@ -37,6 +37,8 @@ stagger(::Val{:p3d}) = (velocity=((C3(0, 0, 0), C3(1, 0, 0)), (C3(0, 0, 0), C3(0
                                 (C3(0, 0, 0), C3(1, 0, 0), C3(0, 0, 1), C3(1, 0, 1)),               # Sxz
                                 (C3(0, 0, 0), C3(1, 0, 0), C3(0, 1, 0), C3(1, 1, 0))),              # Sxy
                         shear=(false, false, false, true, true, true), mcols=(1, 2, 3, 4, 5, 6), fcols=(1, 2, 3))
+stagger(::Val{:ac}) = (velocity=stagger(Val(:psv)).velocity, stress=((C2(0, 0),),), shear=(false,))           # Vx, Vz; P
+stagger(::Val{:ac3d}) = (velocity=stagger(Val(:p3d)).velocity, stress=((C3(0, 0, 0),),), shear=(false,))
 
 """
 Points (global array indices), weights and their derivatives with respect to the position (per km, internal axes x, [y,]

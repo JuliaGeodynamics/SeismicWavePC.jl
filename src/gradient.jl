@@ -143,7 +143,7 @@ function model_gradient(s, dM)
         dqs = isfinite(qs[I]) ? -dts * taus[I] / qs[I] : 0.0
         (drho / s.rho_unit, dvp, dvs, dqp, dqs)
     end
-    return unpad_gradient(s, G, (:rho, :vp, :vs, :Qp, :Qs))
+    return unpad_gradient(s, G, s.mode in (:ac, :ac3d) ? (:rho, :vp) : (:rho, :vp, :vs, :Qp, :Qs))     # (acoustic: rho, vp)
 end
 
 """

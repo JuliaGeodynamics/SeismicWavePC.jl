@@ -91,7 +91,8 @@ const MPML_PARALLEL = (axSxx=(:gyc, :gzc), aySxy=(:gxe, :gzc), azSxz=(:gxe, :gyc
                        axVx=(:gyc, :gzc), ayVy=(:gxc, :gzc), azVz=(:gxc, :gyc),        # at Sxx, Syy, Szz
                        axVy=(:gye, :gzc), ayVx=(:gxe, :gzc),                           # at Sxy
                        axVz=(:gyc, :gze), azVx=(:gxe, :gyc),                           # at Sxz
-                       ayVz=(:gxc, :gze), azVy=(:gxc, :gye))                           # at Syz
+                       ayVz=(:gxc, :gze), azVy=(:gxc, :gye),                           # at Syz
+                       axP=(:gyc, :gzc), ayP=(:gxc, :gzc), azP=(:gxc, :gyc))           # acoustic: at Vx, Vy, Vz
 "Sum of the damping d∥ of the other axes at the point of the derivative with the memory variable `a`, at the cell `I`."
 @generated function parallel_damping(P::NamedTuple{K}, ::Val{a}, I::CartesianIndex{N}) where {K,a,N}
     terms = map(Base.Fix2(damping_term, N), filter(in(K), getfield(MPML_PARALLEL, a)))
@@ -354,6 +355,82 @@ Base.@propagate_inbounds function force_3d!(F, M, S, it)
 end
 
 
+# ------------------------------------------------------------------ acoustic (wave = :acoustic; 2D and 3D by the arity)
+# The elastic scheme with μ = 0: the pressure P (positive in compression) where the normal stresses are (σxx = σzz = -P), no
+# shear stresses; ∂t P = -λ ∇·v, ρ ∂t v = -∇P, the same differences, PML terms and sponge. (`Pr`: `P` is the PML zone.)
+
+Base.@propagate_inbounds function vel_ac!(F, M, c, dt, P, i, k)
+    Pr = F.P
+    two = twoflag(P, M, k, i)
+    ax, bx = fd(c[1], two)
+    azc, bzc = fd(coefat(c[2], CartesianIndex(i, k)), two)
+    J = zone_index(P, CartesianIndex(i, k))
+    dxP = ade(P, :axP, :gxe, J, i, (Pr[i+1, k] - Pr[i, k]) * ax - (Pr[i+2, k] - Pr[i-1, k]) * bx, dt)
+    dzP = ade(P, :azP, :gze, J, k, (Pr[i, k+1] - Pr[i, k]) * azc - (Pr[i, k+2] - Pr[i, k-1]) * bzc, dt)
+    vel_update_psv!(F, M, dt, i, k, -dxP, -dzP)
+end
+
+Base.@propagate_inbounds function vel_ac!(F, M, c, dt, P, i, j, k)
+    Pr = F.P
+    two = twoflag(P, M, k, i, j)
+    ax, bx = fd(c[1], two)
+    ay, by = fd(c[2], two)
+    azc, bzc = fd(coefat(c[3], CartesianIndex(i, j, k)), two)
+    J = zone_index(P, CartesianIndex(i, j, k))
+    dxP = ade(P, :axP, :gxe, J, i, (Pr[i+1, j, k] - Pr[i, j, k]) * ax - (Pr[i+2, j, k] - Pr[i-1, j, k]) * bx, dt)
+    dyP = ade(P, :ayP, :gye, J, j, (Pr[i, j+1, k] - Pr[i, j, k]) * ay - (Pr[i, j+2, k] - Pr[i, j-1, k]) * by, dt)
+    dzP = ade(P, :azP, :gze, J, k, (Pr[i, j, k+1] - Pr[i, j, k]) * azc - (Pr[i, j, k+2] - Pr[i, j, k-1]) * bzc, dt)
+    vel_update_3d!(F, M, dt, i, j, k, -dxP, -dyP, -dzP)
+end
+
+Base.@propagate_inbounds function stress_ac!(F, M, c, vc, dt, P, i, k)
+    (; Vx, Vz) = F
+    two = twoflag(P, M, k, i)
+    ax, bx = fd(c[1], two)
+    azf, bzf = fd(coefat(c[3], CartesianIndex(i, k)), two)
+    J = zone_index(P, CartesianIndex(i, k))
+    dxVx = ade(P, :axVx, :gxc, J, i, (Vx[i, k] - Vx[i-1, k]) * ax - (Vx[i+1, k] - Vx[i-2, k]) * bx, dt)
+    dzVz = ade(P, :azVz, :gzc, J, k, (Vz[i, k] - Vz[i, k-1]) * azf - (Vz[i, k+1] - Vz[i, k-2]) * bzf, dt)
+    pressure_update_ac!(F, M, dt, i, k, dxVx + dzVz)
+end
+"P -= dt λ div (with the sponge factors of the PML zone)."
+Base.@propagate_inbounds function pressure_update_ac!(F, M, dt, i, k, div)
+    I = CartesianIndex(i, k)
+    gc = M.gx_c[i] * M.gz_c[k]
+    F.P[I] = (F.P[I] - M.lam[I] * div * dt) * gc
+end
+
+Base.@propagate_inbounds function stress_ac!(F, M, c, vc, dt, P, i, j, k)
+    (; Vx, Vy, Vz) = F
+    two = twoflag(P, M, k, i, j)
+    ax, bx = fd(c[1], two)
+    ay, by = fd(c[2], two)
+    azf, bzf = fd(coefat(c[4], CartesianIndex(i, j, k)), two)
+    J = zone_index(P, CartesianIndex(i, j, k))
+    dxVx = ade(P, :axVx, :gxc, J, i, (Vx[i, j, k] - Vx[i-1, j, k]) * ax - (Vx[i+1, j, k] - Vx[i-2, j, k]) * bx, dt)
+    dyVy = ade(P, :ayVy, :gyc, J, j, (Vy[i, j, k] - Vy[i, j-1, k]) * ay - (Vy[i, j+1, k] - Vy[i, j-2, k]) * by, dt)
+    dzVz = ade(P, :azVz, :gzc, J, k, (Vz[i, j, k] - Vz[i, j, k-1]) * azf - (Vz[i, j, k+1] - Vz[i, j, k-2]) * bzf, dt)
+    pressure_update_ac!(F, M, dt, i, j, k, dxVx + dyVy + dzVz)
+end
+Base.@propagate_inbounds function pressure_update_ac!(F, M, dt, i, j, k, div)
+    I = CartesianIndex(i, j, k)
+    gc = M.gx_c[i] * M.gy_c[j] * M.gz_c[k]
+    F.P[I] = (F.P[I] - M.lam[I] * div * dt) * gc
+end
+
+# explosions (isotropic moment tensors, the mean of the diagonal) add to the pressure
+Base.@propagate_inbounds inject_ac!(F, S, it) = inject_ac!(F.P, S, it)
+Base.@propagate_inbounds function inject_ac!(Pr::AbstractArray{<:Any,2}, S, it)
+    for n in 1:length(S.i)
+        Pr[S.i[n], S.k[n]] += (S.M[n, 1] + S.M[n, 3]) / 2 * S.s[n, it]
+    end
+end
+Base.@propagate_inbounds function inject_ac!(Pr::AbstractArray{<:Any,3}, S, it)
+    for n in 1:length(S.i)
+        Pr[S.i[n], S.j[n], S.k[n]] += (S.M[n, 1] + S.M[n, 2] + S.M[n, 3]) / 3 * S.s[n, it]
+    end
+end
+
 # ------------------------------------------------------------------ stations (OpenSWPC m_wav)
 # Every step: displacement and strain are integrated from the velocity (`acc`). At the recording steps (`itw > 0`) velocity,
 # displacement, stress and strain at the cell centre are stored in `rec[itw, :, n]` (z positive up: z-shear components flip).
@@ -424,6 +501,33 @@ Base.@propagate_inbounds function record_3d!(rec, acc, F, st, c, dt, itw, n)
          station_value(st, Val(:s), Szz, 3, n, () -> @inbounds(Szz[I])), -station_value(st, Val(:s), Syz, 4, n, () -> avg(Syz, ey, ez)),
          -station_value(st, Val(:s), Sxz, 5, n, () -> avg(Sxz, ex, ez)), station_value(st, Val(:s), Sxy, 6, n, () -> avg(Sxy, ex, ey)))
     itw > 0 && store!(rec, itw, n, (v..., a[1], a[2], a[3], σ..., a[4], a[5], a[6], a[7], a[8], a[9]))
+end
+
+# acoustic: velocity, displacement, pressure and volumetric strain (the divergence of the displacement)
+Base.@propagate_inbounds record_ac!(rec, acc, F, st, c, dt, itw, n) = record_ac!(F.P, rec, acc, F, st, c, dt, itw, n)
+Base.@propagate_inbounds function record_ac!(Pr::AbstractArray{<:Any,2}, rec, acc, F, st, c, dt, itw, n)
+    (; Vx, Vz) = F
+    I, ex, ez = CartesianIndex(st.i[n], st.k[n]), CartesianIndex(1, 0), CartesianIndex(0, 1)
+    v = (station_value(st, Val(:v), Vx, 1, n, () -> @inbounds((Vx[I] + Vx[I-ex]) / 2)),
+         -station_value(st, Val(:v), Vz, 2, n, () -> @inbounds((Vz[I] + Vz[I-ez]) / 2)))
+    θ = (Dp(Vx, I - ex, ex, c[1]) + Dp(Vz, I - ez, ez, coefat(c[3], I))) * owner(st, n)
+    a = (acc[1, n] + v[1] * dt, acc[2, n] + v[2] * dt, acc[3, n] + θ * dt)
+    acc[1, n], acc[2, n], acc[3, n] = a
+    p = station_value(st, Val(:s), Pr, 1, n, () -> @inbounds(Pr[I]))
+    itw > 0 && store!(rec, itw, n, (v..., a[1], a[2], p, a[3]))
+end
+Base.@propagate_inbounds function record_ac!(Pr::AbstractArray{<:Any,3}, rec, acc, F, st, c, dt, itw, n)
+    (; Vx, Vy, Vz) = F
+    I = CartesianIndex(st.i[n], st.j[n], st.k[n])
+    ex, ey, ez = CartesianIndex(1, 0, 0), CartesianIndex(0, 1, 0), CartesianIndex(0, 0, 1)
+    v = (station_value(st, Val(:v), Vx, 1, n, () -> @inbounds((Vx[I] + Vx[I-ex]) / 2)),
+         station_value(st, Val(:v), Vy, 2, n, () -> @inbounds((Vy[I] + Vy[I-ey]) / 2)),
+         -station_value(st, Val(:v), Vz, 3, n, () -> @inbounds((Vz[I] + Vz[I-ez]) / 2)))
+    θ = (Dp(Vx, I - ex, ex, c[1]) + Dp(Vy, I - ey, ey, c[2]) + Dp(Vz, I - ez, ez, coefat(c[4], I))) * owner(st, n)
+    a = (acc[1, n] + v[1] * dt, acc[2, n] + v[2] * dt, acc[3, n] + v[3] * dt, acc[4, n] + θ * dt)
+    acc[1, n], acc[2, n], acc[3, n], acc[4, n] = a
+    p = station_value(st, Val(:s), Pr, 1, n, () -> @inbounds(Pr[I]))
+    itw > 0 && store!(rec, itw, n, (v..., a[1], a[2], a[3], p, a[4]))
 end
 
 # ------------------------------------------------------------------ snapshot planes (OpenSWPC m_snap)

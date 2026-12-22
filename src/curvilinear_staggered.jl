@@ -264,6 +264,75 @@ end
     return -(ss_dvcT(a -> @inbounds(G.AWv[a, k] * Sxz[a, k]), i, nx, T) + ss_dcvT(b -> @inbounds(Qz[i, b]), k, nz, T))
 end
 
+# Acoustic (wave = :acoustic): the P-SV layout with μ = 0, the pressure P (positive in compression) in the cells (σxx = σzz
+# = -P), no σxz; Ṗ = -K (exx + ezz), M v̇ = 𝔅ₙᵀ W P (the normal-strain part of 𝔅). K: the cell modulus of the P-SV kernels.
+"The pressure update P -= dt K (exx + ezz) in the cell (i, k) (`_pml!`: the strain rates stretched in a region `L` of the PML)."
+@inline Base.@propagate_inbounds ssac_pressure!(F, G, dt, i, k) = ssac_pressure_pml!(F, G, dt, nothing, i, k)
+@inline Base.@propagate_inbounds function ssac_pressure_pml!(F, G, dt, L, i, k)
+    exx, ezz = ss_normal_strain(F, G, L, i, k)
+    F.P[i, k] -= G.K[i, k] * (exx + ezz) * dt
+    return nothing
+end
+"The load of the W-weighted pressure on ∂η vx (`Qx`, vertices): as `ssbp_q!` with σxx = -P (the sign in `ssac_momentum!`)."
+@inline Base.@propagate_inbounds function ssac_q!(F, G, i, k)
+    (; P, Qx) = F
+    nx, nz = size(Qx)
+    s = zero(eltype(Qx))
+    for b in max(k - 1, 1):min(k, nz - 1), a in max(i - 1, 1):min(i, nx - 1)
+        s += G.BWc[a, b] * P[a, b]
+    end
+    Qx[i, k] = s / 4
+    return nothing
+end
+"The momentum update M v̇ = 𝔅ₙᵀ W P, with the impedance damping implicit (as `ssbp_momentum!`; `_pml!`: in a region `L`)."
+@inline Base.@propagate_inbounds ssac_momentum!(F, G, dt, damp, i, k) = ssac_momentum_pml!(F, G, dt, damp, nothing, i, k)
+@inline Base.@propagate_inbounds function ssac_momentum_pml!(F, G, dt, damp, L, i, k)
+    (; Vx, Vz, Qx) = F
+    nx, nz = size(Qx)
+    T = eltype(Vx)
+    if k < nz
+        r = ssac_rx(F, G, L, i, k, T)
+        d = damp ? ss_edge(G.ax, i, k, nx) * dt / 2 : zero(T)
+        Vx[i, k] = ((1 - d) * Vx[i, k] + dt * G.iMx[i, k] * r) / (1 + d)
+    end
+    if i < nx
+        r = ssac_rz(F, G, L, i, k, T)
+        d = damp ? ss_edge(G.az, i, k, nx - 1) * dt / 2 : zero(T)
+        Vz[i, k] = ((1 - d) * Vz[i, k] + dt * G.iMz[i, k] * r) / (1 + d)
+    end
+    return nothing
+end
+"𝔅ₙᵀ W P at the vx point (i, k) (`L`: stretched along x in a region of the PML, memory `vxx`)."
+@inline Base.@propagate_inbounds function ssac_rx(F, G, ::Nothing, i, k, ::Type{T}) where {T}
+    (; P, Qx) = F
+    nx, nz = size(Qx)
+    return ss_dcvT(a -> @inbounds(G.AWc[a, k] * P[a, k]), i, nx, T) + ss_dvcT(q -> @inbounds(Qx[i, q]), k, nz, T)
+end
+@inline Base.@propagate_inbounds function ssac_rx(F, G, L, i, k, ::Type{T}) where {T}
+    P = F.P
+    nx, nz = size(F.Qx)
+    BW = L.q.BWc
+    X = ss_dcvT(a -> @inbounds(G.AWc[a, k] * P[a, k]), i, nx, T) + ss_dvcT(b -> @inbounds(ss_qxx(BW, P, i, b, nx, nz)), k, nz, T)
+    gx, gz = L.px[i], ss_zp(L, i, k, 0, 1)
+    return ss_stretch(L.vxx, ss_mem(L, i, k), gx, gz[1], L, X)
+end
+"𝔅ₙᵀ W P at the vz point (i, k) (`L`: stretched along z, memory `vzz`)."
+@inline Base.@propagate_inbounds function ssac_rz(F, G, ::Nothing, i, k, ::Type{T}) where {T}
+    P = F.P
+    return ss_dcvT(q -> @inbounds(G.CWc[i, q] * P[i, q]), k, size(F.Qx, 2), T)
+end
+@inline Base.@propagate_inbounds function ssac_rz(F, G, L, i, k, ::Type{T}) where {T}
+    Z = ssac_rz(F, G, nothing, i, k, T)
+    gx, gz = L.pxc[i], ss_zp(L, i, k, 1, 0)
+    return ss_stretch(L.vzz, ss_mem(L, i, k), gz, gx[1], L, Z)
+end
+"The volumetric strain of the stations, -P/K."
+@inline ss_strain_ac(σ, g) = (-σ[1] / g[1],)
+"The source component of the moment tensor `M` on a stress field of the staggered SBP operators (`mcol`): a component, or
+(acoustic) minus the mean of the diagonal components `c` (a tuple): the pressure."
+ss_mcomp(M, c::Int) = M[c]
+ss_mcomp(M, c::Tuple) = -sum(M[i] for i in c) / length(c)
+
 """
 The impedance coefficients `A` (nonzero on the first and last columns and the bottom row only) as `(sides, bottom)`: the
 columns 1 and n (2 × rows), the bottom row (`ss_edge`); `loc`: to the device.
@@ -672,7 +741,8 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     me = par === nothing ? 0 : par.me
     verbose = verbose && me == 0
     kw = (; absorber, na, fq_min, fq_max, fq_ref, density_unit, backend, T, jump, par, δm, tilted)
-    O = dims == 3 ? ssbp3_operators(model; kw...) : wave === :sh ? ssbp_sh_operators(model; kw...) : ssbp_operators(model; kw...)
+    O = dims == 3 ? ssbp3_operators(model; kw..., acoustic=wave === :acoustic) : wave === :sh ? ssbp_sh_operators(model; kw...) :
+        wave === :acoustic ? ssbp_acoustic_operators(model; kw...) : ssbp_operators(model; kw...)
     (; N, gax, Zm, F, vel, str, momentum!, stress!, off, gsz, ownr) = O
     sz = size(Zm)                                    # (the local nodes; global: gsz)
     exv, exs = ss_exchanger(par, backend, vel, ownr), ss_exchanger(par, backend, str, ownr)
@@ -759,7 +829,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     # (MPI: a point outside the model at depth is found by the processes near it only; their error on all)
     ft, mt = ss_collective(par) do
         (device_table(source_table(forces, O.velk, (s, q, L) -> s.F[O.fcol[q]] * O.iM[q][L])),
-         device_table(source_table(moments, O.strk, (s, q, L) -> s.M0 * s.M[O.mcol[q]] * O.iW[q][L])))
+         device_table(source_table(moments, O.strk, (s, q, L) -> s.M0 * ss_mcomp(s.M, O.mcol[q]) * O.iW[q][L])))
     end
     amp_f(n) = (s = forces[n]; amp_row(source_stf(s, stf), 1, 1, 1, tbeg, 1, Δt, s.t0, s.trise))
     amp_m(n) = (s = moments[n]; amp_row(source_stf(s, stf), 1, Δt, 1, tbeg, 0.5, Δt, s.t0, s.trise))
@@ -807,7 +877,7 @@ function ssbp_setup(model::Union{CartData,DistributedModel}; dims=2, wave=:psv, 
     movie = (snapshot_every > 0 && callback === nothing && planes === nothing && me == 0) ? movie_paraview(name=joinpath(mkpath(snapshot_dir), "wavefield")) : nothing
     if verbose
         @printf("SeismicWavePC: %s on a curvilinear grid, staggered SBP 2/1, %s nodes (interfaces at rows %s)%s, %d steps of %.4g s%s%s%s%s\n",
-                N == 3 ? "3D" : uppercase(string(wave)), join(gsz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "),
+                wave === :acoustic ? "acoustic $(N)D" : N == 3 ? "3D" : uppercase(string(wave)), join(gsz, " × "), isempty(O.rows) ? "–" : join(O.rows, ", "),
                 par === nothing ? "" : " on $(join(par.dims, " × ")) processes", nt, Δt,
                 O.attenuation ? ", attenuation" : "", O.tti ? ", TTI" : has_anisotropy(model) ? ", VTI" : "",
                 absorber === :none ? "" :
@@ -1150,6 +1220,59 @@ function ssbp_operators(model::Union{CartData,DistributedModel}; absorber=:imped
                           host=(; S2, Wx, Wz, absorber),
                           nd, divrot, nodemed, dev, loc, z), ss_layout(part))
 end
+
+"""
+    ops = ssbp_acoustic_operators(model; kwargs...)
+
+The staggered SBP 2/1 discretisation of a 2D acoustic model (`wave = :acoustic`; the model has `vs = 0`): the P-SV layout
+and coefficients of `ssbp_operators` without the shear stress (keywords as there).
+"""
+function ssbp_acoustic_operators(model::Union{CartData,DistributedModel}; absorber=:impedance, na=20, fq_min=0.05, fq_max=5.0, fq_ref=1.0,
+                                 density_unit=:kg_m3, backend=CPU(), T::Type{FT}=Float64, jump=0.05, par=nothing, δm=nothing, tilted=false) where {FT}
+    ss_absorber_check(absorber)
+    dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
+    loc(A) = dev(FT.(A))
+    S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm)
+    (; nx, nz, gx, gxg, Zw, Zm, rows, ts, dn, cellv, xptv, zptv, xξc, zξc, zηc, Jc, Wv, nodemed, part) = S2
+    E = eltype(dn(1))                                         # (the node moduli: Float64, or Tan (Born))
+    Wx = [sum(Jc[a, c] for a in max(i - 1, 1):min(i, nx - 1)) / 2 for i in 1:nx, c in 1:nz-1]
+    Wz = [sum(Jc[c, b] for b in max(k - 1, 1):min(k, nz - 1)) / 2 for c in 1:nx-1, k in 1:nz]
+    Ac, Bc, Cc = 1 ./ xξc, -zξc ./ (xξc .* zηc), 1 ./ zηc
+    ax, az = zeros(E, nx, nz - 1), zeros(E, nx - 1, nz)
+    if absorber !== :none                                     # (as P-SV; the terms of vs vanish)
+        Imp, Spd = (; ax, az), (; vhx=xptv(11), vsx=xptv(3), vpz=zptv(2), vsz=zptv(3))
+        ss_impedance2d((a, v, I, f) -> (getfield(Imp, a)[I...] += f(getfield(Spd, v)[I...]); nothing), part, gx, Zm, Wx, Wz)
+    end
+    iMx, iMz = 1 ./ (xptv(1) .* Wx), 1 ./ (zptv(1) .* Wz)
+    K = cellv(5) .^ 2                                         # (λ = wz² of the cells, as the P-SV kernels)
+    z(s...) = KernelAbstractions.zeros(backend, FT, s...)
+    Gp = (; Ac=loc(Ac[:, 1]), Bc=loc(Bc), Cc=loc(Cc), K=loc(K))
+    Gq = (; BWc=loc(Bc .* Jc))
+    Gm = (; AWc=loc(Ac .* Jc), CWc=loc(Cc .* Jc), iMx=loc(iMx), iMz=loc(iMz), ax=ss_edges(ax, loc), az=ss_edges(az, loc))
+    F = (; Vx=z(nx, nz - 1), Vz=z(nx - 1, nz), P=z(nx - 1, nz - 1), Qx=z(nx, nz))
+    vel, str = (F.Vx, F.Vz), (F.P,)
+    nd = (nx, nz)
+    G = (; Gq, Gm, Gp)
+    own = part.own                                            # (MPI: the stages on the own nodes ± their level)
+    momentum!(dtT, damp, sp=nothing) = ssac_momentum_on!(backend, F, G, dtT, damp, nd, own)
+    stress!(vc, dtT, sp=nothing) = ssac_stress_on!(backend, F, G, dtT, nd, own)
+    ranges(R) = ((dtT, damp, sp=nothing) -> ssac_momentum_on!(backend, F, G, dtT, damp, nd, R),       # (the PML, `ssbp_pml`)
+                 (vc, dtT, sp=nothing) -> ssac_stress_on!(backend, F, G, dtT, nd, R))
+    tc = (true, true)
+    return merge((; N=2, gax=(gxg,), velk=((false, true), (true, false)), strk=(tc,), fcol=(1, 3), iM=(iMx, iMz), mcol=((1, 3),),
+                  iW=(1 ./ Jc,), grec=(loc(K),), greck=(tc,), rec_strain=ss_strain_ac, vnames=(:x, :z), snames=(:p,), ksponge=nothing,
+                  nx, nz, gx, Zm, Zw, rows, attenuation=false, tti=false, ts, F, G, vel, str, ckfields=(:Vx, :Vz, :P), momentum!, stress!,
+                  ranges, pmlmem=(s=(:exx, :ezz), m=(:vxx, :vzz)), iMx, iMz, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z,
+                  host=(; S2, Wx, Wz, absorber)), ss_layout(part))
+end
+"Acoustic: v += dt M⁻¹ 𝔅ₙᵀ W P (`damp`: with the impedance terms; on the whole grid, `R = nothing`, or the ranges `R`)."
+function ssac_momentum_on!(backend, F, G, dtT, damp, nd, R=nothing)
+    ssbp_launch!(backend, ssac_q!, (F, G.Gq), nd, R, false)
+    ssbp_launch!(backend, ssac_momentum!, (F, G.Gm, dtT, damp), nd, R, false)
+end
+"Acoustic: P -= dt K 𝔅ₙ v."
+ssac_stress_on!(backend, F, G, dtT, nd, R=nothing) = ssbp_launch!(backend, ssac_pressure!, (F, G.Gp, dtT), nd, R, true)
+ssac_stress_on!(backend, F, G, ::Nothing, dtT, nd, R) = ssac_stress_on!(backend, F, G, dtT, nd, R)    # (TF/SF: as `ssbp_stress_on!`)
 
 "The absorbers of the staggered SBP solvers."
 ss_absorber_check(absorber) = absorber in (:impedance, :pml, :mpml, :cerjan, :none) ||

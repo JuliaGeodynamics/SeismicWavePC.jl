@@ -159,7 +159,10 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     an = N == 2 ? (:a1, :a2) : (:a1, :a2, :a3)
     sh = haskey(blocks[1], :S1)                                      # SH: vy, σxy, σyz (2D)
     sh && ((vn, sn, rn, an) = ((:V1,), (:S1, :S2), (:R1, :R2), (:a1,)))
-    nV, nN = length(vn), sh ? 0 : N                                   # velocity components, normal stresses
+    # acoustic: the pressure P (σ = -P I; the identity holds with the pairing P (-∇·v)), no attenuation
+    ac = haskey(blocks[1], :P)
+    ac && ((sn, rn) = ((:P,), ()))
+    nV, nN = length(vn), sh ? 0 : ac ? 1 : N                          # velocity components, normal stresses
     nS = length(sn)
     comps(B, names) = map(k -> getfield(B, k), names)
     zero_(b, n...) = KernelAbstractions.zeros(backend, FT, n..., size(blocks[b].J)...)
@@ -220,7 +223,8 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     Mv = Tuple(map(A -> dev(FT.(loc(A))), (H.wx, H.wz, H.s13, H.mu55, H.mu66)) for H in hostblocks)
     tilted_ = haskey(blocks[1], :tilt)                               # TTI: rotate into the frame of the axis
     tilt3 = tilted_ && N == 3
-    Grad = Tuple(merge((; wx=zero_(b), wz=zero_(b), s13=zero_(b), mu=zero_(b), m66=zero_(b), tp=zero_(b), ts=zero_(b), iρJ=zero_(b),
+    Grad = ac ? Tuple((; lam=zero_(b), iρJ=zero_(b), a=ntuple(_ -> zero_(b), nV)) for b in 1:nb) :
+           Tuple(merge((; wx=zero_(b), wz=zero_(b), s13=zero_(b), mu=zero_(b), m66=zero_(b), tp=zero_(b), ts=zero_(b), iρJ=zero_(b),
                           a=ntuple(_ -> zero_(b), nV)), tilted_ ? (; tilt=zero_(b), azim=tilt3 ? zero_(b) : nothing) : (;)) for b in 1:nb)
     # (TTI: P, Q and the strains in the frame of the axis; the stress arrays of the 3D components)
     Loc = tilted_ ? Tuple(ntuple(_ -> ntuple(_ -> zero_(b), nS), 3) for b in 1:nb) : nothing
@@ -232,8 +236,8 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     Aout = Tuple(ntuple(_ -> zero_(b), nV) for b in 1:nb)       # A y
     nomem = attenuation ? NamedTuple{rn}(ntuple(_ -> nothing, nS)) : (;)
     Gblk = Tuple(merge(Base.structdiff(blocks[b], NamedTuple{(:wx, :wz, :s13, :mu66, :tilt, :azim)}), NamedTuple{vn}(Win[b]), NamedTuple{sn}(Gout[b]), nomem,
-                       (; lam=zero_(b), mu=fill_(b, 0.5), mu66=fill_(b, 0.5), tp=nothing, ts=nothing, pml=nothing)) for b in 1:nb)
-    tractions(b) = N == 3 ? (; G1=zero_(b), G2=zero_(b), G3=zero_(b)) : (;)                 # (3D: the η tractions of A)
+                       (; lam=ac ? fill_(b, 1) : zero_(b), mu=fill_(b, 0.5), mu66=fill_(b, 0.5), tp=nothing, ts=nothing, pml=nothing)) for b in 1:nb)
+    tractions(b) = N == 3 && !ac ? (; G1=zero_(b), G2=zero_(b), G3=zero_(b)) : (;)          # (3D: the η tractions of A)
     Ablk = Tuple(merge(blocks[b], NamedTuple{sn}(Yin[b]), NamedTuple{vn}(Aout[b]), (; iρJ=fill_(b, 1), pml=nothing), tractions(b)) for b in 1:nb)
     # PML: the forward memory variables (copies: `scratch`) make the operators give the stretched strains and divergences of
     # the forward; the adjoint applies the parts of the operators of the stretched directions separately (`part`)
@@ -328,7 +332,7 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     collect_gm(gm) = (outs, steps, _) -> (gm[:, steps] .+= view(outs[1], :, 1:length(steps)))
     Wfb = source_window(c.amp_f, nF, nt, c.dev, FT, backend; outputs=((nF,),), reduce=collect_gm(gmF))
     Wmb = source_window(c.amp_m, nM, nt, c.dev, FT, backend; outputs=((nM,),), reduce=collect_gm(gmM))
-    FSb, MSb = merge(FS, (; s=Wfb.s)), merge(MS, (; s=Wmb.s))
+    FSb, MSb = merge(FS, (; s=Wfb.s)), merge(MS, (; s=Wmb.s), ac ? (; M=-MS.M) : (;))      # (acoustic: P += M s, σ -= M s)
     AF = KernelAbstractions.zeros(backend, FT, length(c.ftab.i), nV)
     AM = KernelAbstractions.zeros(backend, FT, length(c.mtab.i), nS)
     L = d.illumination ? Tuple(zero_(b) for b in 1:nb) : nothing                              # Σₙ |v^{n+1/2}|²
@@ -368,6 +372,11 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
                     @. Q[k] += c2[j] * R
                 end
             end
+            return nothing
+        end
+        if ac                          # acoustic: P += dt λ e (e = -∇·v)
+            @. gr.lam += dtT * P[1] * e[1]
+            @. Y[1] = B.lam * P[1] / HJ[b]
             return nothing
         end
         if sh                          # SH: σxy (C66) and σyz (C44), both shear (e: γ/2)
@@ -566,13 +575,18 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
         for Il in own
             Ig, I = Il + off, Il + offw
             node = N == 2 ? CartesianIndex(Ig[1], 1, H.kmap[I]) : CartesianIndex(Ig[1], Ig[2], H.kmap[I])
-            gm = (g.wx[Il], g.wz[Il], g.s13[Il], g.mu[Il], g.m66[Il])
-            # directions (ρ, vp, vs, ε, δ, γ, τp, τs) through the moduli; the damping (vp, vs, ε, γ); 1/(ρJ)
-            dir(j) = (t = vti_tangent(hf, I, ntuple(q -> Float64(q == j), 8), ts, fq_ref); sum(gm[q] * t[q] for q in 1:5))
             da(q) = sum(k -> g.a[k][Il] * H.da[k][q][I], 1:nV)
-            gρ[node] += dir(1) - g.iρJ[Il] / (H.ρ[I]^2 * H.J[I])
-            gvp[node] += dir(2) + da(1)
-            gvs[node] += dir(3) + da(2)
+            if ac                                      # acoustic: λ = ρ vp²
+                gρ[node] += g.lam[Il] * H.vp[I]^2 - g.iρJ[Il] / (H.ρ[I]^2 * H.J[I])
+                gvp[node] += g.lam[Il] * 2H.ρ[I] * H.vp[I] + da(1)
+            else
+                gm = (g.wx[Il], g.wz[Il], g.s13[Il], g.mu[Il], g.m66[Il])
+                # directions (ρ, vp, vs, ε, δ, γ, τp, τs) through the moduli; the damping (vp, vs, ε, γ); 1/(ρJ)
+                dir(j) = (t = vti_tangent(hf, I, ntuple(q -> Float64(q == j), 8), ts, fq_ref); sum(gm[q] * t[q] for q in 1:5))
+                gρ[node] += dir(1) - g.iρJ[Il] / (H.ρ[I]^2 * H.J[I])
+                gvp[node] += dir(2) + da(1)
+                gvs[node] += dir(3) + da(2)
+            end
             if aniso
                 gε[node] += dir(4) + da(3); gδ[node] += dir(5); gγ[node] += dir(6) + da(4)
             end
@@ -595,9 +609,13 @@ function curvilinear_gradient(d::CurvilinearGradient, c, N)
     rho_unit = density_unit === :g_cm3 ? 1e3 : 1.0
     ill = L === nothing ? (;) : (; illumination=gL)
     vti = merge(aniso ? (; epsilon=gε, delta=gδ, gamma=gγ) : (;), tilted_ ? (tilt3 ? (; tilt=gθ, azimuth=gφ) : (; tilt=gθ)) : (;))
-    grad = CartData(model.x.val, model.y.val, model.z.val, merge((; rho=gρ .* rho_unit, vp=gvp .* 1e3, vs=gvs .* 1e3), vti, (; Qp=gqp, Qs=gqs), ill))
+    grad = CartData(model.x.val, model.y.val, model.z.val, ac ? merge((; rho=gρ .* rho_unit, vp=gvp .* 1e3), ill) :
+                    merge((; rho=gρ .* rho_unit, vp=gvp .* 1e3, vs=gvs .* 1e3), vti, (; Qp=gqp, Qs=gqs), ill))
     flush!(Wfb); flush!(Wmb)
-    return J, grad, curvilinear_source_gradients(c, sh ? 1 : N, Array(AF) ./ sR, gmF ./ sR, Array(AM) ./ sR, gmM ./ sR)
+    AMh = Array(AM) ./ sR
+    # (acoustic: the moment adds its isotropic part to P; as the diagonal components (1, 3) / (1, 2, 3) of σ -= M s)
+    ac && (AMh = hcat(ntuple(_ -> -AMh ./ N, N)..., zeros(size(AMh, 1), N == 2 ? 1 : 3)))
+    return J, grad, curvilinear_source_gradients(c, sh ? 1 : N, Array(AF) ./ sR, gmF ./ sR, AMh, gmM ./ sR)
 end
 
 """
@@ -716,6 +734,7 @@ function born_curvilinear(d::BornDriver, c)
             δ[Symbol(:a, m)] = @. d[1] * δvp + d[2] * δvs + d[3] * δε + d[4] * δγ
         end
         for (k, δk) in δ
+            haskey(B, k) || continue                    # (acoustic: no mu)
             A = getfield(B, k)
             copyto!(A, Tan.(value.(Array(A)), F0.(loc(δk))))
         end

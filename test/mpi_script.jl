@@ -1,5 +1,5 @@
 # Started by test_mpi.jl with 4 MPI processes. Exits with an error if a parallel run differs from the serial one.
-# The argument selects a part (forward, gradient, born, vti, mpml, other, curvilinear, curvilinear3d, staggered, staggered3d; default all): test_mpi.jl starts each part in fresh processes, so that
+# The argument selects a part (forward, gradient, born, vti, mpml, other, curvilinear, curvilinear3d, staggered, staggered3d, acoustic; default all): test_mpi.jl starts each part in fresh processes, so that
 # the code compiled for one part does not stay in memory for the next (4 processes compiling everything need ~15 GB).
 using MPI, NCDatasets                                           # (NCDatasets: the snapshot planes of several parts)
 MPI.Init()
@@ -708,3 +708,40 @@ if runs("staggered3d")
     MPI.Barrier(MPI.COMM_WORLD)
 end
 MPI.Barrier(MPI.COMM_WORLD)
+
+# the acoustic solver (wave = :acoustic), 2D on the three grids: the fluid of the test models, an explosion and a force
+if runs("acoustic")
+    fluid(m) = CartData(m.x.val, m.y.val, m.z.val, (; rho=m.fields.rho, vp=m.fields.vp, vs=zero(m.fields.vp)))
+    srcs = [ExplosionSource(-0.3, 0.0, -1.0; M0=1e12, trise=0.3), ForceSource(0.4, 0.0, -1.2; fz=1e9, trise=0.3)]
+    kw = (; wave=:acoustic, dt=DT, nt=200, sources=srcs, stations=[test_stations(:psv); Station("S", 1.6, 0.0, 0.0; surface=true)], T=Float64, verbose=false)
+    m = fluid(test_model(:psv))
+    s1, s2 = simulate(m; kw...), simulate(m; kw..., nproc=4)
+    e = maximum(abs, s1.v .- s2.v) / maximum(abs, s1.v)
+    rank == 0 && println("MPI acoustic Cartesian nproc=4: seismograms $e")
+    e == 0 || error("MPI acoustic Cartesian differs on rank $rank")
+    s3 = simulate(distributed(m); kw..., nproc=4)
+    e = maximum(abs, s1.v .- s3.v) / maximum(abs, s1.v)
+    rank == 0 && println("MPI acoustic Cartesian DistributedModel nproc=4: seismograms $e")
+    e == 0 || error("MPI acoustic Cartesian DistributedModel differs on rank $rank")
+    topo(x) = 1.5 * exp(-x^2 / 18)
+    moho(x) = -5.0 + 0.8 * sin(2π * x / 16)
+    srcc = [ExplosionSource(-2.0, 0.0, -7.0; M0=1e15, trise=1.0), ForceSource(4.5, 0.0, -3.0; fz=1e14, trise=1.0)]
+    sts = [[Station("s$x", Float64(x), 0.0, 0.0; surface=true) for x in -9:3:9]; Station("d", 0.1, 0.0, -6.0)]
+    # (the stable time step of the serial run, the same on all ranks)
+    adt(m, sbp) = MPI.bcast((r = simulate(m; grid=:curvilinear, sbp, wave=:acoustic, tmax=0.05, sources=srcc, T=Float64, verbose=false); r.t[2] - r.t[1]),
+                            MPI.COMM_WORLD; root=0)
+    for sbp in (:collocated, :staggered), absorber in (:impedance, :cerjan)
+        local mesh, mc, kc, a, b, c, dm, e
+        mesh = curvilinear_mesh(range(-12, 12, length=97), [topo, moho]; dz=0.4, bottom=-15, sbp)
+        low = mesh.z.val .< moho.(mesh.x.val)
+        mc = addfield(mesh, (; rho=ifelse.(low, 2900.0, 2600.0), vp=ifelse.(low, 6.5, 5.5)))
+        kc = (; grid=:curvilinear, sbp, wave=:acoustic, dt=adt(mc, sbp), tmax=5.0, sources=srcc, stations=sts, absorber, na=10, T=Float64, verbose=false)
+        a, b = simulate(mc; kc...), simulate(mc; kc..., nproc=4)
+        dm = DistributedModel((ix, iy) -> merge(map(A -> A[ix, iy, :], mc.fields), (; Z=mc.z.val[ix, iy, :])), mc.x.val[:, 1, 1], [0.0], size(mc)[3])
+        c = simulate(dm; kc..., nproc=4)
+        e = (maximum(abs, a.v .- b.v) / maximum(abs, a.v), maximum(abs, b.v .- c.v) / maximum(abs, a.v))
+        rank == 0 && println("MPI acoustic $sbp SBP 2D, $absorber, nproc=4: seismograms, DistributedModel $e")
+        (e[1] < 1e-10 && e[2] == 0) || error("MPI acoustic $sbp SBP 2D ($absorber) differs on rank $rank")
+    end
+    MPI.Barrier(MPI.COMM_WORLD)
+end
