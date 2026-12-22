@@ -917,6 +917,14 @@ cvpart(k) = !isdefined(Main, :TEST_PARTS) || isempty(Main.TEST_PARTS[]) || strin
             fd = (Jof(addfield(mesh, merge(base, (; f => base[f] .+ ε .* δ)))) - Jof(addfield(mesh, merge(base, (; f => base[f] .- ε .* δ))))) / 2ε
             @test sum(g.fields[f] .* δ) ≈ fd rtol = 1e-5
         end
+        # Born (the incoming field fixed: its tables are read at the values of the Born numbers) against central differences,
+        # inside the box and on its strips
+        sim(m) = simulate(m; kw..., stations=sts, verbose=false).v
+        for (f, δ, ε) in ((:vs, 0.05 .* bump((0, -2), 2), 1e-3), (:vs, 0.05 .* bump((6, -4), 0.3), 1e-6), (:rho, 50 .* bump((0, -9), 0.3), 1e-6))
+            _, δd = born(addfield(mesh, base), addfield(mesh, NamedTuple{(f,)}((δ,))); kw..., stations=sts)
+            fd = (sim(addfield(mesh, merge(base, (; f => base[f] .+ ε .* δ)))) .- sim(addfield(mesh, merge(base, (; f => base[f] .- ε .* δ))))) ./ 2ε
+            @test maximum(abs, fd .- δd.v) < (ε > 1e-4 ? 1e-6 : 1e-5) * maximum(abs, δd.v)
+        end
     end
     cvpart(3) && @testset "staggered SBP 2/1 (sbp = :staggered)" begin
         hill(x) = 1.2 * exp(-x^2 / 12)
