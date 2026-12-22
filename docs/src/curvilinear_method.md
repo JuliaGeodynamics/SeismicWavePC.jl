@@ -106,7 +106,8 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   is positive definite, the second by Jensen's inequality. So the scheme stays energy stable for any tilt. In a cell
   without coupling (no tilt) the cross terms vanish and Ĉ_ss (Πγ)² cancels, so an edge whose cells are all of that kind
   may take any C̄ ≥ 0: it takes the modulus of the VTI form (the weighted harmonic mean at an interface row), and a tilt of
-  zero is exactly the VTI scheme. Where tilted cells lie on both sides of an interface row, C̄ there is their arithmetic
+  zero is exactly the VTI scheme. A general elastic tensor (`c11` … `c66`) takes the same path with the cell means of C
+  for Ĉ (a cell couples where an off-diagonal constant of a shear row is nonzero). Where tilted cells lie on both sides of an interface row, C̄ there is their arithmetic
   mean, not the harmonic one: a limitation for tilted layers that meet at an interface row (the arithmetic mean at an
   interface row of untilted layers changes the results by 2 % at 200 m, 1 % at 100 m). Attenuation uses the same operator with the moduli times τ (generalized Zener body).
 - **Teleseismic waves** (2D P-SV and SH, and 3D). A `TeleseismicWave` is injected with the total-field / scattered-field method of the
@@ -143,7 +144,7 @@ the discretisation of the staggered solver of MechanicsSBP, in 2D (P-SV and SH) 
   `callback` frames): the velocity v(t + dt/2), the displacement u(t + dt) (the stations: v(t), u(t)). The medium in the
   files is in g/cm³ and GPa (as the Cartesian solver). A restart (`restart = true`) appends to the files of the
   interrupted run, which keep the earlier snapshots.
-- **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, force and moment-tensor sources, teleseismic waves (2D
+- **Scope.** P-SV and SH in 2D, and 3D; attenuation, VTI and TTI, a general elastic tensor (elastic), force and moment-tensor sources, teleseismic waves (2D
   P-SV and SH, 3D), stations, the wavefield, snapshots (`snapshot_every`), snapshot planes and checkpoints (`checkpoint`,
   `checkpoint_every`, `restart`: a restart continues bit for bit). The kernels run on GPUs (KernelAbstractions; checked on
   Metal in 2D and 3D). MPI in 2D and 3D (below). Born modelling

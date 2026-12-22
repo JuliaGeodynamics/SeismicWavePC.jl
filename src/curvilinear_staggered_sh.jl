@@ -43,18 +43,23 @@ end
     I = CartesianIndex(i, k)
     gxy = (F.Exy[i, k] + F.Exy[i, k+1]) / 2
     gyz = (F.Eyz[i, k] + F.Eyz[i+1, k]) / 2
-    s, c = sincos(G.tilt[I])
-    m6, m4 = G.m66[I], G.m44[I]
-    d1, d2 = m6 * (c * gxy - s * gyz), m4 * (s * gxy + c * gyz)          # (in the frame of the axis)
     q = G.J2[I]
-    yxy = q * (c * d1 + s * d2 - (c * c * m6 + s * s * m4) * gxy)
-    yyz = q * (c * d2 - s * d1 - (s * s * m6 + c * c * m4) * gyz)
+    a, b = sssh_cross(isgeneral(G), G, I, gxy, gyz)
+    yxy, yyz = q * a, q * b
     F.Yxy[I], F.Yyz[I] = yxy, yyz
     ts = orzero(G.ts, I)
     ss_cross!(memory(F, Val(:Hxy)), I, ts * yxy)                      # (SH relaxes with Qs only)
     ss_cross!(memory(F, Val(:Hyz)), I, ts * yyz)
     return nothing
 end
+"The cross terms (all but the diagonal) of the stiffness of a cell for the strains (gxy, gyz): TTI, or a general tensor (c46)."
+@inline Base.@propagate_inbounds function sssh_cross(::Val{false}, G, I, gxy, gyz)
+    s, c = sincos(G.tilt[I])
+    m6, m4 = G.m66[I], G.m44[I]
+    d1, d2 = m6 * (c * gxy - s * gyz), m4 * (s * gxy + c * gyz)          # (in the frame of the axis)
+    return c * d1 + s * d2 - (c * c * m6 + s * s * m4) * gxy, c * d2 - s * d1 - (s * s * m6 + c * c * m4) * gyz
+end
+@inline Base.@propagate_inbounds sssh_cross(::Val{true}, G, I, gxy, gyz) = (G.cij[2][I] * gyz, G.cij[2][I] * gxy)
 "TTI, stress points: σ = C̄ γ + the cross terms of the (up to 2) adjacent cells / W."
 @inline Base.@propagate_inbounds function sssh_tti_points!(F, G, vc, dt, i, k)
     nx, nz = size(F.Vy)
@@ -129,8 +134,8 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     ss_absorber_check(absorber)
     dev(A) = (B = KernelAbstractions.allocate(backend, eltype(A), size(A)); copyto!(B, A); B)
     loc(A) = dev(FT.(A))
-    S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm, tilted)
-    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, ts, dn, up, cellv, d1, Jc, Wv, nodemed, part) = S2
+    S2 = ssbp_setup2d(model; fq_min, fq_max, fq_ref, density_unit, jump, par, δm, tilted, names=CIJ_SH)
+    (; nx, nz, gx, gxg, Zw, Zm, rows, attenuation, tti, general, ts, dn, up, cellv, d1, Jc, Wv, nodemed, part) = S2
     E = eltype(dn(1))                                         # (the node moduli: Float64, or Tan (Born))
     # the metric: (c, v) points (σxy), (v, c) points (σyz)
     xξ = diff(gx)
@@ -167,14 +172,15 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     metric = (; Axy=loc(Axy), Bxy=loc(Bxy), Cyz=loc(Cyz))
     Gs = merge(metric, (; m66=loc(m66), m44=loc(m44), tsxy=att(xyp(10)), tsyz=att(yzp(10))))
     z(s...) = KernelAbstractions.zeros(backend, FT, s...)
-    if tti
+    if tti || general
         θc, m6c, m4c, tsc = cellv(12), cellv(8), cellv(7), cellv(10)
-        Kxy = @. cos(θc)^2 * m6c + sin(θc)^2 * m4c
-        Kyz = @. sin(θc)^2 * m6c + cos(θc)^2 * m4c
+        Ĉ = general ? ntuple(q -> cellv(12 + q), 3) : nothing           # (a general tensor: c66, c46, c44 of the cells)
+        Kxy = general ? Ĉ[1] : @. cos(θc)^2 * m6c + sin(θc)^2 * m4c
+        Kyz = general ? Ĉ[3] : @. sin(θc)^2 * m6c + cos(θc)^2 * m4c
         J2 = Jc ./ 2
         # a point whose cells all have no tilt coupling (sin θ cos θ (C44 - C66) = 0, e.g. no tilt) takes the modulus of the
         # VTI form: there the cross terms vanish, any C̄ ≥ 0 keeps the energy form, and tilt = 0 is the VTI scheme exactly
-        coupled = @. value(sin(θc) * cos(θc) * (m4c - m6c)) != 0            # (Born: at the background)
+        coupled = general ? Ĉ[2] .!= 0 : @. value(sin(θc) * cos(θc) * (m4c - m6c)) != 0            # (Born: at the background)
         cxy(i, k) = max(k - 1, 1):min(k, nz - 1)
         cyz(i) = max(i - 1, 1):min(i, nx - 1)
         vxy(i, k) = !any(coupled[i, b] for b in cxy(i, k))
@@ -184,7 +190,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
         Cxyt = [vxy(i, k) ? tsxy[i, k] * m66[i, k] : sum(J2[i, b] * tsc[i, b] * Kxy[i, b] for b in cxy(i, k)) / Wxy[i, k] for i in 1:nx-1, k in 1:nz]
         Cyz4 = [vyz(i, c) ? m44[i, c] : sum(J2[a, c] * Kyz[a, c] for a in cyz(i)) / Wyz[i, c] for i in 1:nx, c in 1:nz-1]
         Cyzt = [vyz(i, c) ? tsyz[i, c] * m44[i, c] : sum(J2[a, c] * tsc[a, c] * Kyz[a, c] for a in cyz(i)) / Wyz[i, c] for i in 1:nx, c in 1:nz-1]
-        Gt = (; tilt=loc(θc), m66=loc(m6c), m44=loc(m4c), J2=loc(J2), ts=att(tsc))
+        Gt = general ? (; cij=map(loc, Ĉ), J2=loc(J2), ts=nothing) : (; tilt=loc(θc), m66=loc(m6c), m44=loc(m4c), J2=loc(J2), ts=att(tsc))
         Gp = (; Cxy=loc(Cxy), Cxyt=att(Cxyt), Cyz4=loc(Cyz4), Cyzt=att(Cyzt), iWxy=loc(1 ./ Wxy), iWyz=loc(1 ./ Wyz))
         xymean = [!vxy(i, k) for i in 1:nx-1, k in 1:nz]
         tfields = merge((; Exy=z(nx - 1, nz), Eyz=z(nx, nz - 1), Yxy=z(nx - 1, nz - 1), Yyz=z(nx - 1, nz - 1)),
@@ -214,7 +220,7 @@ function ssbp_sh_operators(model::Union{CartData,DistributedModel}; absorber=:im
     tyz, txy = (false, true), (true, false)
     return merge((; N=2, gax=(gxg,), velk=((false, false),), strk=(tyz, txy), fcol=(2,), iM=(iMy,), mcol=(4, 6), iW=(1 ./ Wyz, 1 ./ Wxy),
             grec=(loc(m44), loc(m66)), greck=(tyz, txy), rec_strain=ss_strain_sh, vnames=(:y,), snames=(:yz, :xy),
-            ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
+            ksponge=nothing, nx, nz, gx, Zm, Zw, rows, attenuation, tti, general, ts, F, G, Gs, Gq, Gm, metric, Gt, Gp, vel, str, ckfields,
             host=(; S2, Wxy, Wyz, absorber),
             momentum!, stress!, ranges, pmlmem=(s=(:exy, :eyz), m=(:vyx, :vyz)), iMy, Jc, Wv, nd, divrot=nothing, nodemed, dev, loc, z, xymean), ss_layout(part))
 end

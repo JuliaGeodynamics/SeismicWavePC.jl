@@ -78,7 +78,8 @@ The same for a curvilinear grid (see [`curvilinear_mesh`](@ref)): `x`, `y` are t
 e.g. `sbp_nodes(a, b, n)` of GMG), `nz` the number of nodes in every column, and `f(ix, iy)` returns the deformed
 `CartData` of the columns `x[ix]`, `y[iy]` (size `(length(ix), length(iy), nz)`, e.g. made with GMG's `curvilinear_grid`
 and a fixed number of cells per layer) with the fields `rho`, `vp`, `vs` (optionally `Qp`, `Qs`, `epsilon`, `delta`,
-`gamma`, `tilt`), or a `NamedTuple` with these and the heights `Z` [km]. Every process asks for its columns and a few more
+`gamma`, `tilt`; or `rho` and a general elastic tensor `c11` … `c66` [GPa], with `anisotropy = true` and
+`attenuation = false`), or a `NamedTuple` with these and the heights `Z` [km]. Every process asks for its columns and a few more
 (both operators, `sbp = :collocated` and `:staggered`).
 """
 struct DistributedModel{F}
@@ -208,6 +209,7 @@ function model_block(model::DistributedModel, S::NTuple{M,UnitRange{Int}}, ::Val
         return fill(Inf, sz)
     end
     any(f -> haskey(fields, f), (:tilt, :azimuth)) && error("a tilted symmetry axis (TTI) needs a curvilinear DistributedModel")
+    has_cij(fields) && error("a general elastic tensor (c11 … c66) needs a curvilinear DistributedModel")
     !aniso && any(f -> haskey(fields, f), (:epsilon, :delta, :gamma)) &&
         error("the DistributedModel returns Thomsen parameters: create it with `anisotropy = true`")
     rho = field(:rho)

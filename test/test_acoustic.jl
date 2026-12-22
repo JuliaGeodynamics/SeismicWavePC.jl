@@ -56,6 +56,7 @@ end
         f = fluid(m)
         src = ExplosionSource(0.0, 0.0, -1.0; M0=1e12)
         @test_throws "interpolation" simulate(f; kw..., sources=src, interpolation=:sinc)
+        @test_throws "no general elastic tensor" simulate(CartData(f.x.val, f.y.val, f.z.val, merge(f.fields, (; c11=f.fields.vp))); kw..., sources=src)
         @test_throws "δm may have the fields rho and vp" born(f, f; kw..., sources=src)
         @test_throws "derivatives" simulate(f; kw..., sources=src, derivatives=true)
         @test_throws "periodic" simulate(f; kw..., sources=src, periodic=(true, false))

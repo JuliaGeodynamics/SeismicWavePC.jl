@@ -90,7 +90,8 @@ Run a visco-elastic wave propagation simulation (OpenSWPC algorithm) on the velo
 `model` is a `CartData` (coordinates in km, z up; constant spacing in x and y, constant or smoothly varying in z) with
 fields `rho` [kg/m³], `vp`, `vs` [km/s] and optionally `Qp`, `Qs` (default: no attenuation) and the Thomsen parameters
 `epsilon`, `delta`, `gamma` (VTI anisotropy; `vp`, `vs` are then vertical velocities; on curvilinear grids also `tilt`,
-`azimuth` [°]: a tilted symmetry axis, TTI). Cells with `vp = vs = 0` are
+`azimuth` [°]: a tilted symmetry axis, TTI; or, on curvilinear grids, instead of `vp`, `vs` a general elastic tensor `c11`
+… `c66` [GPa], elastic: see [`thomsen_cij`](@ref) and the documentation of the models). Cells with `vp = vs = 0` are
 air: the free surface and topography follow from that. Cells with `vs = 0` and `vp > 0` are water. A `CartData` of size
 `(nx, 1, nz)` gives a 2D simulation in the x-z plane. A model too large to hold as a whole is given as a
 [`DistributedModel`](@ref), of which every MPI process builds only its own subdomain.
@@ -160,6 +161,7 @@ function simulate(model::Union{CartData,DistributedModel}; wave=:psv, interpolat
         return size(model)[2] == 1 ? simulate_curvilinear(model; wave, kwargs...) : simulate_curvilinear3d(model; kwargs...)
     end
     has_tilt(model) && error("a tilted symmetry axis (`tilt`, `azimuth`: TTI) needs grid = :curvilinear (also for flat surfaces)")
+    model isa CartData && has_cij(model.fields) && error("a general elastic tensor (c11 … c66) needs grid = :curvilinear (also for flat surfaces)")
     mode = size(model)[2] == 1 ? wave : :p3d
     mode in (:psv, :sh, :p3d) || error("wave must be :psv or :sh, got :$wave")
     interpolation in (:cell, :sinc) || error("interpolation must be :cell or :sinc, got :$interpolation")
@@ -188,6 +190,7 @@ acoustic_model(m::DistributedModel) = DistributedModel((ix, iy) -> acoustic_colu
 acoustic_columns(b::CartData) = acoustic_model(b)
 acoustic_columns(b::NamedTuple) = haskey(b, :Z) ? merge(acoustic_fields(b), (; Z=b.Z)) : acoustic_fields(b)
 function acoustic_fields(f)
+    has_cij(f) && error("wave = :acoustic: no general elastic tensor (c11 … c66)")
     haskey(f, :rho) && haskey(f, :vp) || error("wave = :acoustic: the model needs fields `rho` and `vp`")
     haskey(f, :Qp) && any(isfinite, f.Qp) && error("wave = :acoustic: no attenuation (finite Qp) (yet)")
     for k in (:epsilon, :delta, :tilt, :azimuth)

@@ -229,6 +229,19 @@ end
             @test isempty(reports)
         end
     end
+    # a general elastic tensor (c11 … c66): the cell kernels of P-SV, SH and 3D (the other stages are those of TTI)
+    g2 = addfield(mesh, merge((; rho=2600 .* o), thomsen_cij(2600 .* o, 5.5 .* o, 3.2 .* o; epsilon=0.2, delta=0.1, gamma=0.1, tilt=30.0)))
+    g3 = addfield(mesh3, merge((; rho=2600 .* o3), thomsen_cij(2600 .* o3, 5.5 .* o3, 3.2 .* o3; epsilon=0.2, delta=0.1, gamma=0.1, tilt=30.0, azimuth=20.0)))
+    for T in (Float32, Float64)
+        O, S, O3 = SW.ssbp_operators(g2; T), SW.ssbp_sh_operators(g2; T), SW.ssbp3_operators(g3; T)
+        @test O.general && S.general && O3.general
+        for (f, args) in ((SW.ssbp_tti_cells!, (O.F, O.G.Gt, nothing, T(0.01), nothing, 3, 4)), (SW.sssh_tti_cells!, (S.F, S.Gt, 3, 4)),
+                          (SW.ssbp3_tti_cells!, (O3.F, O3.G.Gt, nothing, T(0.01), 3, 4, 2)))
+            reports = JET.get_reports(@report_opt target_modules=(SeismicWavePC,) f(args...))
+            foreach(r -> println(sprint(show, r)), reports)
+            @test isempty(reports)
+        end
+    end
     # SH (isotropic, TTI), and the generic source and station kernels of simulate_ssbp (P-SV, SH, 3D)
     for T in (Float32, Float64), vcq in (true, false)
         vc = vcq ? SW.memory_coefficients(SW.relaxation_times(0.05, 5.0), 0.01, T) : nothing

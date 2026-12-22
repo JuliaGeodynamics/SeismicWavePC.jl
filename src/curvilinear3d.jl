@@ -506,7 +506,9 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     # CV_WINDOW more around them
     wa, wb, va, vb = max(1, ia - CV_WINDOW), min(nx, ib + CV_WINDOW), max(1, ja - CV_WINDOW), min(ny, jb + CV_WINDOW)
     ow, owy, nwx, nwy = wa - 1, va - 1, wb - wa + 1, vb - va + 1
-    Zw, f = model_columns(model, wa:wb, va:vb, 3)
+    Zw, f0 = model_columns(model, wa:wb, va:vb, 3)
+    f, cij = cij_columns(f0, Zw, CIJ, density_unit, has_anisotropy(model))       # (a general tensor, anisotropy.jl)
+    general = cij !== nothing
     Zm = 1e3 .* Zw
     all(>(0), diff(Zm; dims=3)) || error("curvilinear grid: z must increase with the row index (and rows must not touch)")
     haskey(f, :rho) && haskey(f, :vp) && haskey(f, :vs) || error("the model needs fields rho, vp and vs")
@@ -518,7 +520,9 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     qp = haskey(f, :Qp) ? Float64.(f.Qp) : fill(Inf, size(Zw))
     qs = haskey(f, :Qs) ? Float64.(f.Qs) : fill(Inf, size(Zw))
     attenuation = model isa CartData ? any(k -> haskey(model.fields, k) && any(isfinite, model.fields[k]), (:Qp, :Qs)) : model.attenuation
-    aniso = has_anisotropy(model)                               # VTI: Thomsen ε, δ, γ
+    general && attenuation && error("a general elastic tensor (c11 … c66) is elastic: no Qp, Qs (a DistributedModel: attenuation = false)")
+    general && driver !== nothing && error("a general elastic tensor (c11 … c66): no misfit gradients or Born modelling (yet)")
+    aniso = has_anisotropy(model) && !general                   # VTI: Thomsen ε, δ, γ
     thomsen(k) = haskey(f, k) ? Float64.(f[k]) : zeros(size(Zw))
     ε, δ, γ = thomsen(:epsilon), thomsen(:delta), thomsen(:gamma)
     tti = haskey(f, :tilt) || haskey(f, :azimuth)               # TTI: the tilt θ and azimuth φ of the symmetry axis
@@ -536,7 +540,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     Hξ, Hψ = sbp_weights(nx, hξ), sbp_weights(ny, hψ)
     hostblocks = map(1:length(edges)-1) do b
         r = edges[b]:edges[b+1]
-        m = map(A -> copy(A[:, :, r]), (ρ, vp, vs, qp, qs, ε, δ, γ, θ, φ))
+        m = map(A -> copy(A[:, :, r]), (ρ, vp, vs, qp, qs, ε, δ, γ, θ, φ, something(cij, ())...))
         kmap = [r[k] for i in 1:nwx, j in 1:nwy, k in eachindex(r)]       # the model row of the material of each node
         for (q, side, src) in ((b - 1, false, 2), (b, true, length(r) - 1))
             1 <= q <= length(rows) || continue
@@ -599,7 +603,7 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
             end
         end
         (; nz, hη, Z=Zb, J, Jx, Jy, ρ=bρ, lam, mu, taup, taus, a1, a2, a3, vp=bvp, vs=bvs, ε=bε, δ=bδ, γ=bγ, wx, wz, s13, mu55, mu66,
-           θ=bθ, φ=bφ, kmap, da, fluid=block_fluid(bvs[ia-ow:ib-ow, ja-owy:jb-owy, :], b, par))
+           θ=bθ, φ=bφ, kmap, da, fluid=block_fluid(bvs[ia-ow:ib-ow, ja-owy:jb-owy, :], b, par), C=m[11:end])
     end
     nb = length(hostblocks)
     # PML: profiles (identity until the time step is known) and memory variables (x, y layers: 2na columns, 2na rows; bottom: na)
@@ -630,7 +634,8 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
         R() = KernelAbstractions.zeros(backend, FT, NM, nlx, nly, H.nz)
         loc(A) = dev(FT.(A[xr .- ow, yr .- owy, :]))
         mem = attenuation ? (; R11=R(), R22=R(), R33=R(), R23=R(), R13=R(), R12=R()) : (;)
-        vti = aniso ? merge((; wx=loc(H.wx), wz=loc(H.wz), s13=loc(H.s13), mu66=loc(H.mu66)), tti ? (; tilt=loc(H.θ), azim=loc(H.φ)) : (;)) : (;)
+        vti = aniso ? merge((; wx=loc(H.wx), wz=loc(H.wz), s13=loc(H.s13), mu66=loc(H.mu66)), tti ? (; tilt=loc(H.θ), azim=loc(H.φ)) : (;)) :
+              general ? (; cij=map(loc, H.C)) : (;)
         r0 = H.kmap[1, 1, 2] - 2                                    # (the mesh row of node k: r0 + k)
         sponge = absorber === :cerjan ? (; gs=loc([cerjan_factor(i + ow, nx, na) * cerjan_factor(j + owy, ny, na) * cerjan_factor(r0 + k, typemax(Int), na)
                                                    for i in 1:nwx, j in 1:nwy, k in 1:H.nz])) : (;)
@@ -770,10 +775,11 @@ function simulate_curvilinear3d(model::Union{CartData,DistributedModel}; dt=noth
     end
     # teleseismic wave: total-field / scattered-field corrections at the nodes near the box boundary
     column(ig, jg) = (cz = model_columns(model, ig:ig, jg:jg, 3); fz(k, q) = haskey(cz[2], k) ? Float64(cz[2][k][1, 1, q]) : 0.0;
-                      (vec(1e3 .* cz[1]), [(Float64(cz[2].rho[1, 1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, 1, q], 1e3cz[2].vs[1, 1, q],
+                      (vec(1e3 .* cz[1]), general ? [cij_material(cz[2], CartesianIndex(1, 1, q), density_unit) for q in axes(cz[1], 3)] :
+                                          [(Float64(cz[2].rho[1, 1, q]) * (density_unit === :g_cm3 ? 1e3 : 1.0), 1e3cz[2].vp[1, 1, q], 1e3cz[2].vs[1, 1, q],
                                             fz(:epsilon, q), fz(:delta, q), fz(:gamma, q), deg2rad(fz(:tilt, q)), deg2rad(fz(:azimuth, q))) for q in axes(cz[1], 3)]))
     TW, ntw, clock, TWb = isempty(tws) ? (nothing, 0, nothing, ()) :
-              teleseismic_cv(tws[1], 3, false, (; hostblocks, gx, nx, ia, ib, ow, ox, gy, ny, ja, jb, owy, oy, dev, FT, dt, nt, tbeg, stf, aniso,
+              teleseismic_cv(tws[1], 3, false, (; hostblocks, gx, nx, ia, ib, ow, ox, gy, ny, ja, jb, owy, oy, dev, FT, dt, nt, tbeg, stf, aniso=aniso || general,
                                                  blocks, na, pml, column, rows, par, acoustic=ac, loc=A -> A[xr .- ow, yr .- owy, :])) |> r -> (r[1], r[2], r[3].clock, r[3].perblock)
     forces = filter(s -> s isa ForceSource, srcs)
     moments = filter(s -> s isa MomentTensorSource, srcs)

@@ -276,6 +276,14 @@ if runs("curvilinear")
     eV = rank == 0 ? maximum(i -> maximum(abs, s1.wavefield.fields.V[i] .- s2.wavefield.fields.V[i]), 1:3) / maximum(abs, s1.wavefield.fields.V[3]) : 0.0
     rank == 0 && println("MPI curvilinear 2D nproc=4: seismograms $e, wavefield $eV")
     (e < 1e-10 && eV < 1e-10) || error("MPI curvilinear 2D result differs on rank $rank")
+    # a general elastic tensor (c11 … c66: a TTI medium from thomsen_cij, elastic)
+    mg = addfield(mesh, merge((; rho=m.fields.rho), thomsen_cij(m.fields.rho, m.fields.vp, m.fields.vs; epsilon=0.1, delta=0.05, gamma=0.08,
+                                                                tilt=ifelse.(low, 20.0, -30.0))))
+    kwg = (; dt=stable_dt(mg, srcs), tmax=4.0, sources=srcs, stations=sts, T=Float64, verbose=false)
+    s1, s2 = simulate(mg; kwg...), simulate(mg; kwg..., nproc=4)
+    e = maximum(abs, s1.v .- s2.v) / maximum(abs, s1.v)
+    rank == 0 && println("MPI curvilinear 2D general elastic tensor nproc=4: seismograms $e")
+    e < 1e-10 || error("MPI curvilinear 2D general elastic tensor differs on rank $rank")
     # the same model built per process (DistributedModel: the columns of each process), with a PML
     s1, s2 = simulate(m; kw..., absorber=:pml, na=10, nproc=4), simulate(dmodel(m); kw..., absorber=:pml, na=10, nproc=4)
     e = maximum(abs, s1.v .- s2.v) / maximum(abs, s1.v)
@@ -524,6 +532,17 @@ if runs("staggered")
         e = alldiffs(s1, s2)
         rank == 0 && println("MPI staggered $wave $name nproc=4: v, u, stresses, strains, wavefield $e")
         all(==(0), e) || error("MPI staggered $wave $name differs on rank $rank")
+    end
+    # a general elastic tensor (c11 … c66: the TTI medium from thomsen_cij, elastic)
+    mg = addfield(mesh, merge((; rho=f.rho), thomsen_cij(f.rho, f.vp, f.vs; epsilon=f.epsilon, delta=f.delta, gamma=f.gamma, tilt=f.tilt)))
+    for wave in (:psv, :sh)
+        local kw, s1, s2, e
+        kw = (; wave, dt=0.01, nt=300, sources=srcs[wave], stations=sts, T=Float64, wavefield=true)
+        s1 = simulate(mg; grid=:curvilinear, sbp=:staggered, verbose=false, kw...)
+        s2 = poisoned(mg, (; kw..., nproc=4))
+        e = alldiffs(s1, s2)
+        rank == 0 && println("MPI staggered $wave general elastic tensor nproc=4: v, u, stresses, strains, wavefield $e")
+        all(==(0), e) || error("MPI staggered $wave general elastic tensor differs on rank $rank")
     end
     # the time step from the model (MPI: the power iteration from another start vector than on one process): close to the serial one
     dts = [SW.ssbp_setup(m; setup_kw(m, (; tmax=1.0, sources=srcs[:psv], nproc))...).dt for nproc in (1, 4)]

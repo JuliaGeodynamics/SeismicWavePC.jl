@@ -53,7 +53,9 @@ function teleseismic_cv(w::TeleseismicWave, N, sh, c)
             dn = zs - H.Z[Iw]
             kg == length(Zcol) && abs(dn) > 1e-3 * hz &&
                 error("TeleseismicWave: the free surface must be flat along the box boundary (at the height of the column $(ir) outside it)")
-            tf_layered(bg, (H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0), dn, hz) ||
+            m = isempty(H.C) ? (H.ρ[Iw], H.vp[Iw], H.vs[Iw], H.ε[Iw], H.δ[Iw], H.γ[Iw], H.θ[Iw], N == 3 ? H.φ[Iw] : 0.0) :
+                merge((; rho=H.ρ[Iw]), NamedTuple{N == 3 ? CIJ : sh ? CIJ_SH : CIJ_PSV}(map(A -> A[Iw], H.C)))    # (a general tensor)
+            tf_layered(bg, m, dn, hz) ||
                 error("TeleseismicWave: the model must be horizontally layered along the box boundary (it differs at the node $((ig, jg, kg)))")
             push!(band.b, b); push!(band.i, ig - ox); push!(band.j, jg - oy); push!(band.k, k)
         end
@@ -145,10 +147,9 @@ function tf_background(w::TeleseismicWave, Zcol, mat, rows, aniso)
     kB = argmin(abs.(Zcol .- 1e3w.box[end]))
     # layers of the background: a change between two rows lies at the interface row if one is (blocks), else halfway
     depth = zs .- Zcol
-    tops, ρs, λs, μs, mats = Float64[], Float64[], Float64[], Float64[], NTuple{8,Float64}[]
+    tops, ρs, λs, μs, mats = Float64[], Float64[], Float64[], Float64[], eltype(mat)[]
     for q in length(depth):-1:1                        # from the surface down
-        ρ, vp, vs = mat[q]
-        λ, μ = ρ * (vp^2 - 2vs^2), ρ * vs^2
+        ρ, λ, μ = tf_lame(mat[q])
         if isempty(ρs) || !(aniso ? tf_same(mat[q], mats[end]) : (ρ ≈ ρs[end] && λ ≈ λs[end] && μ ≈ μs[end]))
             top = isempty(ρs) ? 0.0 : q + 1 in rows ? depth[q+1] : q in rows ? depth[q] : (depth[q] + depth[q+1]) / 2
             push!(tops, top); push!(ρs, ρ); push!(λs, λ); push!(μs, μ); push!(mats, mat[q])
@@ -156,13 +157,32 @@ function tf_background(w::TeleseismicWave, Zcol, mat, rows, aniso)
     end
     # an isotropic background (anisotropy only inside the box) takes the isotropic layers: the same field, much faster (the
     # anisotropic global matrix is solved per frequency, `aniso_layers.jl`)
-    isobg = aniso && all(m -> all(iszero, m[4:8]), mats)
+    isobg = aniso && all(tf_iso, mats)
     al = aniso && !isobg                               # anisotropic layers
-    L = al ? AnisoLayers(tops, ρs, [tti_voigt(m...) for m in mats]) : Layers(tops, ρs, λs, μs)
+    L = al ? AnisoLayers(tops, ρs, [tf_voigt(m) for m in mats]) : Layers(tops, ρs, λs, μs)
     return (; Zcol, zs, kB, L, al, isobg, mats)
 end
-"The same material (ρ, vp, vs, ε, δ, γ, θ, φ)?"
+"The same material (ρ, vp, vs, ε, δ, γ, θ, φ)? (A general tensor (`cij_material`): ρ and the constants of both, to 1e-6.)"
 tf_same(a, b) = all(isapprox.(a[1:3], b[1:3]; rtol=1e-6)) && all(abs.(a[4:8] .- b[4:8]) .< 1e-6)
+function tf_same(a::NamedTuple, b::NamedTuple)
+    k = filter(q -> q !== :rho && haskey(b, q), keys(a))        # (a node of a 2D solver: the constants it takes)
+    ca, cb = map(q -> a[q], k), map(q -> b[q], k)
+    return isapprox(a.rho, b.rho; rtol=1e-6) && maximum(abs, ca .- cb) <= 1e-6 * maximum(abs, cb)
+end
+"ρ, λ, μ of a material (ρ, vp, vs, …); a general tensor has no isotropic moduli (NaN: its layers are always `AnisoLayers`)."
+tf_lame(m) = (m[1], m[1] * (m[2]^2 - 2m[3]^2), m[1] * m[3]^2)
+tf_lame(m::NamedTuple) = (m.rho, NaN, NaN)
+"Isotropic (ε = δ = γ = 0)? (A general tensor: taken as anisotropic.)"
+tf_iso(m) = all(iszero, m[4:8])
+tf_iso(::NamedTuple) = false
+"The stiffness (Voigt, z down, SI) of the material of a layer (`AnisoLayers`)."
+tf_voigt(m) = tti_voigt(m...)
+function tf_voigt(m::NamedTuple)
+    C = [m[Symbol(:c, minmax(a, b)...)] for a in 1:6, b in 1:6]
+    LinearAlgebra.isposdef(C) || error("TeleseismicWave: the elastic tensor of the background (the column outside the box) is not positive " *
+                                       "definite: $(C ./ 1e9) GPa (2D: give also the constants out of the x-z plane)")
+    return flip_z(C)
+end
 "Has a node at the depth `dn` [m] with the material `m` (ρ, vp, vs, ε, δ, γ, θ, φ) that of the background (`tf_background`)?
 (Within 0.6 `hz` of a layer boundary: any.)"
 function tf_layered(bg, m, dn, hz)
@@ -170,7 +190,7 @@ function tf_layered(bg, m, dn, hz)
     jl = max(searchsortedlast(L.top, dn), 1)          # (a node above zs: the surface row below errors)
     all(t -> abs(dn - t) > 0.6 * hz, L.top[2:end]) || return true
     al && return tf_same(m, mats[jl])
-    ρ, λ, μ = m[1], m[1] * (m[2]^2 - 2m[3]^2), m[1] * m[3]^2
+    ρ, λ, μ = tf_lame(m)
     return (isapprox(ρ, L.rho[jl]; rtol=1e-6) && isapprox(λ, L.lam[jl]; rtol=1e-6) && isapprox(μ, L.mu[jl]; rtol=1e-6)) &&
            (!isobg || all(iszero, m[4:8]))
 end
